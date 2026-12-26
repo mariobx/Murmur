@@ -43,7 +43,7 @@ fn next_random_u64(salt: u64) -> u64 {
     }
 }
 
-fn generate_trace_id() -> [u8; 16] {
+pub(crate) fn generate_trace_id() -> [u8; 16] {
     let hi = next_random_u64(0x517c_c1b7_2722_0a95);
     let lo = next_random_u64(0x2545_f491_4f6c_dd1d);
     let mut id = [0u8; 16];
@@ -52,11 +52,11 @@ fn generate_trace_id() -> [u8; 16] {
     id
 }
 
-fn generate_span_id() -> [u8; 8] {
+pub(crate) fn generate_span_id() -> [u8; 8] {
     next_random_u64(0x9e37_79b9_7f4a_7c15).to_be_bytes()
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {

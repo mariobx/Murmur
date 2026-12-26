@@ -36,10 +36,14 @@ pub(super) struct ReplaySchedule {
 
 impl ReplaySchedule {
     pub(super) fn build(spans: &[LlmSpanSummary]) -> Self {
-        if spans.is_empty() {
+        let mut sorted: Vec<LlmSpanSummary> = spans
+            .iter()
+            .filter(|s| !s.span_kind.eq_ignore_ascii_case("TOOL"))
+            .cloned()
+            .collect();
+        if sorted.is_empty() {
             return Self::default();
         }
-        let mut sorted: Vec<LlmSpanSummary> = spans.to_vec();
         sorted.sort_by_key(|s| s.started_at_ms);
 
         // Merge overlapping active intervals so any silent gap > 2.5s collapses to 0.5s,

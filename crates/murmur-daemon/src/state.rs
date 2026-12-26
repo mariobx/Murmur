@@ -1373,6 +1373,290 @@ pub struct ExternalSubagentEntry {
     pub last_activity_ms: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct VendorTurnParams {
+    pub session_key: String,
+    pub orchestrator: String,
+    pub harness: String,
+    pub node: String,
+    pub model: String,
+    pub workspace: Option<String>,
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VendorToolStartParams {
+    pub session_key: String,
+    pub subagent_request_id: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub orchestrator: String,
+    pub harness: String,
+    pub node: String,
+    pub model: String,
+    pub workspace: Option<String>,
+    pub prompt: Option<String>,
+    pub tool_label: String,
+    pub detail: Option<String>,
+    pub args_preview: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VendorSubagentStartParams {
+    pub request_id: String,
+    pub parent_session_key: Option<String>,
+    pub parent_subagent_request_id: Option<String>,
+    pub orchestrator: String,
+    pub harness: String,
+    pub node: String,
+    pub model: String,
+    pub role: String,
+    pub workspace: Option<String>,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveVendorTurn {
+    trace_id_bytes: [u8; 16],
+    trace_id_hex: String,
+    root_span_id: String,
+    orchestrator: String,
+    harness: String,
+    node: String,
+    model: String,
+    project_name: String,
+    prompt: String,
+    started_at_ms: i64,
+    last_activity_ms: i64,
+    active_tool_span_id: Option<String>,
+    steps: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveVendorSubagent {
+    trace_id_bytes: [u8; 16],
+    trace_id_hex: String,
+    span_id: String,
+    parent_span_id: Option<String>,
+    orchestrator: String,
+    harness: String,
+    node: String,
+    model: String,
+    role: String,
+    project_name: String,
+    prompt: String,
+    started_at_ms: i64,
+    last_activity_ms: i64,
+    active_tool_span_id: Option<String>,
+    steps: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveVendorTool {
+    trace_id_hex: String,
+    span_id: String,
+    parent_span_id: String,
+    owner_session_key: String,
+    owner_subagent_id: Option<String>,
+    harness: String,
+    node: String,
+    model: String,
+    project_name: String,
+    tool_label: String,
+    detail: Option<String>,
+    args_preview: Option<String>,
+    started_at_ms: i64,
+}
+
+#[derive(Debug, Default)]
+struct VendorTraceTracker {
+    turns: HashMap<String, ActiveVendorTurn>,
+    subagents: HashMap<String, ActiveVendorSubagent>,
+    tools: HashMap<String, ActiveVendorTool>,
+}
+
+impl ActiveVendorTurn {
+    fn to_span(&self, ended_at_ms: i64, status_ok: bool) -> LlmSpanRecord {
+        let input_messages_json = if self.prompt.trim().is_empty() {
+            "[]".to_string()
+        } else {
+            serde_json::json!([{ "role": "user", "content": self.prompt }]).to_string()
+        };
+        let output_content = if self.steps.is_empty() {
+            format!("{} turn", self.harness)
+        } else {
+            self.steps.join("\n")
+        };
+        let attributes_json = serde_json::json!({
+            "harness": self.harness,
+            "orchestrator": self.orchestrator,
+            "workspace": self.project_name,
+            "step_count": self.steps.len(),
+            "telemetry_kind": "vendor_turn",
+        })
+        .to_string();
+        LlmSpanRecord {
+            span_id: self.root_span_id.clone(),
+            trace_id: self.trace_id_hex.clone(),
+            parent_span_id: None,
+            span_name: self.harness.clone(),
+            span_kind: "AGENT".to_string(),
+            project_name: self.project_name.clone(),
+            started_at_ms: self.started_at_ms,
+            ended_at_ms: ended_at_ms.max(self.started_at_ms),
+            latency_ms: ended_at_ms.saturating_sub(self.started_at_ms).max(1) as f64,
+            ttft_ms: None,
+            decode_tps: None,
+            node: self.node.clone(),
+            provider: self.harness.to_ascii_lowercase().replace(' ', "-"),
+            model: self.model.clone(),
+            asked_model: self.model.clone(),
+            status_code: Some(if status_ok { 200 } else { 500 }),
+            status_ok,
+            error_message: None,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 0,
+            input_messages_json,
+            output_content,
+            reasoning_content: String::new(),
+            tool_calls_json: "[]".to_string(),
+            attributes_json,
+            source: "hook".to_string(),
+        }
+    }
+}
+
+impl ActiveVendorSubagent {
+    fn to_span(
+        &self,
+        ended_at_ms: i64,
+        status_ok: bool,
+        error_message: Option<String>,
+    ) -> LlmSpanRecord {
+        let input_messages_json = if self.prompt.trim().is_empty() {
+            "[]".to_string()
+        } else {
+            serde_json::json!([{ "role": "user", "content": self.prompt }]).to_string()
+        };
+        let output_content = if !self.steps.is_empty() {
+            self.steps.join("\n")
+        } else if let Some(ref err) = error_message {
+            err.clone()
+        } else {
+            format!("{} subagent", self.role)
+        };
+        let attributes_json = serde_json::json!({
+            "harness": self.harness,
+            "orchestrator": self.orchestrator,
+            "role": self.role,
+            "workspace": self.project_name,
+            "step_count": self.steps.len(),
+            "telemetry_kind": "vendor_subagent",
+        })
+        .to_string();
+        LlmSpanRecord {
+            span_id: self.span_id.clone(),
+            trace_id: self.trace_id_hex.clone(),
+            parent_span_id: self.parent_span_id.clone(),
+            span_name: self.role.clone(),
+            span_kind: "AGENT".to_string(),
+            project_name: self.project_name.clone(),
+            started_at_ms: self.started_at_ms,
+            ended_at_ms: ended_at_ms.max(self.started_at_ms),
+            latency_ms: ended_at_ms.saturating_sub(self.started_at_ms).max(1) as f64,
+            ttft_ms: None,
+            decode_tps: None,
+            node: self.node.clone(),
+            provider: self.harness.to_ascii_lowercase().replace(' ', "-"),
+            model: self.model.clone(),
+            asked_model: self.model.clone(),
+            status_code: Some(if status_ok { 200 } else { 500 }),
+            status_ok,
+            error_message,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 0,
+            input_messages_json,
+            output_content,
+            reasoning_content: String::new(),
+            tool_calls_json: "[]".to_string(),
+            attributes_json,
+            source: "hook".to_string(),
+        }
+    }
+}
+
+impl ActiveVendorTool {
+    fn to_span(
+        &self,
+        ended_at_ms: i64,
+        status_ok: bool,
+        error_message: Option<String>,
+    ) -> LlmSpanRecord {
+        let input_text = self
+            .detail
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(self.args_preview.as_deref())
+            .unwrap_or(&self.tool_label);
+        let input_messages_json =
+            serde_json::json!([{ "role": "tool_call", "content": truncate_utf8(input_text, 1024) }])
+                .to_string();
+        let tool_calls_json = serde_json::json!([{
+            "name": self.tool_label,
+            "arguments": self.args_preview.as_deref().or(self.detail.as_deref()).unwrap_or(""),
+        }])
+        .to_string();
+        let output_content = if let Some(ref err) = error_message {
+            err.clone()
+        } else if let Some(ref detail) = self.detail {
+            format!("{} ({})", self.tool_label, detail)
+        } else {
+            self.tool_label.clone()
+        };
+        let attributes_json = serde_json::json!({
+            "harness": self.harness,
+            "tool_name": self.tool_label,
+            "workspace": self.project_name,
+            "detail": self.detail,
+            "telemetry_kind": "vendor_tool",
+        })
+        .to_string();
+        LlmSpanRecord {
+            span_id: self.span_id.clone(),
+            trace_id: self.trace_id_hex.clone(),
+            parent_span_id: Some(self.parent_span_id.clone()),
+            span_name: self.tool_label.clone(),
+            span_kind: "TOOL".to_string(),
+            project_name: self.project_name.clone(),
+            started_at_ms: self.started_at_ms,
+            ended_at_ms: ended_at_ms.max(self.started_at_ms),
+            latency_ms: ended_at_ms.saturating_sub(self.started_at_ms).max(1) as f64,
+            ttft_ms: None,
+            decode_tps: None,
+            node: self.node.clone(),
+            provider: self.harness.to_ascii_lowercase().replace(' ', "-"),
+            model: self.model.clone(),
+            asked_model: self.model.clone(),
+            status_code: Some(if status_ok { 200 } else { 500 }),
+            status_ok,
+            error_message,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 0,
+            input_messages_json,
+            output_content,
+            reasoning_content: String::new(),
+            tool_calls_json,
+            attributes_json,
+            source: "hook".to_string(),
+        }
+    }
+}
+
 pub struct DaemonState {
     pub config: AppConfig,
     pub config_path: Option<PathBuf>,
@@ -1399,6 +1683,7 @@ pub struct DaemonState {
     subagent_convs: Mutex<HashMap<String, ActiveSubagentConv>>,
     known_parent_convs: Mutex<HashMap<String, i64>>,
     external_subagents: Mutex<HashMap<String, ExternalSubagentEntry>>,
+    vendor_traces: Mutex<VendorTraceTracker>,
     tasks_global_paused: AtomicBool,
     external_tasks: Mutex<HashMap<String, ScheduledTaskRecord>>,
     pub orchestrate_jobs: Arc<crate::orchestrator::jobs::OrchestrateJobRegistry>,
@@ -1526,6 +1811,7 @@ impl DaemonState {
             subagent_convs: Mutex::new(HashMap::new()),
             known_parent_convs: Mutex::new(HashMap::new()),
             external_subagents: Mutex::new(HashMap::new()),
+            vendor_traces: Mutex::new(VendorTraceTracker::default()),
             tasks_global_paused: AtomicBool::new(false),
             external_tasks: Mutex::new(initial_external_tasks),
             orchestrate_jobs: Arc::new(crate::orchestrator::jobs::OrchestrateJobRegistry::new()),
@@ -2407,6 +2693,468 @@ impl DaemonState {
             .and_then(|mut m| m.remove(conv_id))
     }
 
+    /// Non-blocking span persistence onto the background SQLite trace writer channel
+    /// (falls back to direct SQLite insert only in headless unit tests without a Tokio runtime).
+    pub fn emit_trace_span(&self, span: LlmSpanRecord) {
+        if let Err(tokio::sync::mpsc::error::TrySendError::Closed(rec)) =
+            self.trace_tx.try_send(span)
+            && let Ok(mut guard) = self.store.lock()
+        {
+            let _ = guard.insert_llm_spans_batch(&[rec]);
+        }
+    }
+
+    fn ensure_vendor_turn_locked(
+        tracker: &mut VendorTraceTracker,
+        params: &VendorTurnParams,
+        now_ms: i64,
+    ) -> (Vec<LlmSpanRecord>, [u8; 16], String, String) {
+        const TURN_IDLE_ROTATE_MS: i64 = 300_000;
+        let mut to_emit = Vec::new();
+        let project_name = params
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("murmur")
+            .to_string();
+        let incoming_prompt = params
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8(s, 2048));
+        let clean_model = if params.model.trim().is_empty() {
+            params.harness.clone()
+        } else {
+            params.model.trim().to_string()
+        };
+
+        let should_rotate = tracker.turns.get(&params.session_key).is_some_and(|existing| {
+            let idle_expired = now_ms.saturating_sub(existing.last_activity_ms) > TURN_IDLE_ROTATE_MS;
+            let prompt_changed = incoming_prompt.as_deref().is_some_and(|p| {
+                !existing.prompt.is_empty() && existing.prompt != p
+            });
+            idle_expired || prompt_changed
+        });
+        if should_rotate
+            && let Some(prev) = tracker.turns.remove(&params.session_key)
+        {
+            let end_ts = prev.last_activity_ms.max(prev.started_at_ms);
+            to_emit.push(prev.to_span(end_ts, true));
+        }
+
+        if let Some(existing) = tracker.turns.get_mut(&params.session_key) {
+            existing.last_activity_ms = now_ms;
+            if existing.prompt.is_empty()
+                && let Some(p) = incoming_prompt
+            {
+                existing.prompt = p;
+            }
+            if !params.model.trim().is_empty()
+                && (existing.model.eq_ignore_ascii_case(&existing.harness)
+                    || existing.model.is_empty())
+            {
+                existing.model = clean_model;
+            }
+            if existing.project_name == "murmur" && project_name != "murmur" {
+                existing.project_name = project_name;
+            }
+            to_emit.push(existing.to_span(now_ms, true));
+            return (
+                to_emit,
+                existing.trace_id_bytes,
+                existing.trace_id_hex.clone(),
+                existing.root_span_id.clone(),
+            );
+        }
+
+        let trace_id_bytes = crate::otlp::generate_trace_id();
+        let trace_id_hex = crate::otlp::hex_encode(&trace_id_bytes);
+        let root_span_id = crate::otlp::hex_encode(&crate::otlp::generate_span_id());
+        let turn = ActiveVendorTurn {
+            trace_id_bytes,
+            trace_id_hex: trace_id_hex.clone(),
+            root_span_id: root_span_id.clone(),
+            orchestrator: params.orchestrator.clone(),
+            harness: params.harness.clone(),
+            node: params.node.clone(),
+            model: clean_model,
+            project_name,
+            prompt: incoming_prompt.unwrap_or_default(),
+            started_at_ms: now_ms,
+            last_activity_ms: now_ms,
+            active_tool_span_id: None,
+            steps: Vec::new(),
+        };
+        to_emit.push(turn.to_span(now_ms, true));
+        tracker.turns.insert(params.session_key.clone(), turn);
+        (to_emit, trace_id_bytes, trace_id_hex, root_span_id)
+    }
+
+    pub fn vendor_turn_touch(&self, params: VendorTurnParams, now_ms: i64) {
+        let spans = {
+            let Ok(mut tracker) = self.vendor_traces.lock() else {
+                return;
+            };
+            let (spans, _, _, _) = Self::ensure_vendor_turn_locked(&mut tracker, &params, now_ms);
+            spans
+        };
+        for sp in spans {
+            self.emit_trace_span(sp);
+        }
+    }
+
+    pub fn vendor_turn_finish(&self, session_key: &str, now_ms: i64) {
+        let span = {
+            let Ok(mut tracker) = self.vendor_traces.lock() else {
+                return;
+            };
+            tracker
+                .tools
+                .retain(|_, t| t.owner_session_key != session_key);
+            tracker
+                .turns
+                .remove(session_key)
+                .map(|turn| turn.to_span(now_ms, true))
+        };
+        if let Some(sp) = span {
+            self.emit_trace_span(sp);
+        }
+    }
+
+    pub fn vendor_tool_start(&self, params: VendorToolStartParams, now_ms: i64) {
+        let spans = {
+            let Ok(mut tracker) = self.vendor_traces.lock() else {
+                return;
+            };
+            let mut out = Vec::new();
+            let tool_span_id = crate::otlp::hex_encode(&crate::otlp::generate_span_id());
+            let step_line = match params.detail.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(d) => format!("• {} — {}", params.tool_label, truncate_utf8(d, 96)),
+                None => format!("• {}", params.tool_label),
+            };
+
+            let (trace_id_hex, parent_span_id, project_name, node, model, owner_sub) =
+                if let Some(ref sub_id) = params.subagent_request_id
+                    && let Some(sub) = tracker.subagents.get_mut(sub_id)
+                {
+                    sub.last_activity_ms = now_ms;
+                    sub.active_tool_span_id = Some(tool_span_id.clone());
+                    if sub.steps.len() < 48 {
+                        sub.steps.push(step_line);
+                    }
+                    out.push(sub.to_span(now_ms, true, None));
+                    (
+                        sub.trace_id_hex.clone(),
+                        sub.span_id.clone(),
+                        sub.project_name.clone(),
+                        sub.node.clone(),
+                        sub.model.clone(),
+                        Some(sub_id.clone()),
+                    )
+                } else {
+                    let turn_params = VendorTurnParams {
+                        session_key: params.session_key.clone(),
+                        orchestrator: params.orchestrator.clone(),
+                        harness: params.harness.clone(),
+                        node: params.node.clone(),
+                        model: params.model.clone(),
+                        workspace: params.workspace.clone(),
+                        prompt: params.prompt.clone(),
+                    };
+                    let (mut turn_spans, _, tid_hex, root_id) =
+                        Self::ensure_vendor_turn_locked(&mut tracker, &turn_params, now_ms);
+                    if let Some(turn) = tracker.turns.get_mut(&params.session_key) {
+                        turn.active_tool_span_id = Some(tool_span_id.clone());
+                        if turn.steps.len() < 48 {
+                            turn.steps.push(step_line);
+                        }
+                        if let Some(last) = turn_spans.last_mut() {
+                            *last = turn.to_span(now_ms, true);
+                        }
+                    }
+                    out.extend(turn_spans);
+                    let proj = tracker
+                        .turns
+                        .get(&params.session_key)
+                        .map(|t| t.project_name.clone())
+                        .unwrap_or_else(|| "murmur".to_string());
+                    let m = tracker
+                        .turns
+                        .get(&params.session_key)
+                        .map(|t| t.model.clone())
+                        .unwrap_or_else(|| params.model.clone());
+                    (tid_hex, root_id, proj, params.node.clone(), m, None)
+                };
+
+            let tool_key = match params.tool_call_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(id) => format!(
+                    "{}:{}:{id}",
+                    params.session_key,
+                    owner_sub.as_deref().unwrap_or("")
+                ),
+                None => format!(
+                    "{}:{}:{}",
+                    params.session_key,
+                    owner_sub.as_deref().unwrap_or(""),
+                    params.tool_label
+                ),
+            };
+            let tool = ActiveVendorTool {
+                trace_id_hex,
+                span_id: tool_span_id,
+                parent_span_id,
+                owner_session_key: params.session_key.clone(),
+                owner_subagent_id: owner_sub,
+                harness: params.harness,
+                node,
+                model,
+                project_name,
+                tool_label: params.tool_label,
+                detail: params.detail,
+                args_preview: params.args_preview,
+                started_at_ms: now_ms,
+            };
+            out.push(tool.to_span(now_ms, true, None));
+            if tracker.tools.len() > 512 {
+                tracker
+                    .tools
+                    .retain(|_, t| now_ms.saturating_sub(t.started_at_ms) < 600_000);
+            }
+            tracker.tools.insert(tool_key, tool);
+            out
+        };
+        for sp in spans {
+            self.emit_trace_span(sp);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn vendor_tool_finish(
+        &self,
+        session_key: &str,
+        subagent_request_id: Option<&str>,
+        tool_call_id: Option<&str>,
+        tool_label: &str,
+        error: Option<String>,
+        now_ms: i64,
+    ) {
+        let spans = {
+            let Ok(mut tracker) = self.vendor_traces.lock() else {
+                return;
+            };
+            let sub_part = subagent_request_id.unwrap_or("");
+            let exact_key = tool_call_id
+                .filter(|s| !s.trim().is_empty())
+                .map(|id| format!("{session_key}:{sub_part}:{id}"));
+            let fallback_key = format!("{session_key}:{sub_part}:{tool_label}");
+            let popped = exact_key
+                .as_deref()
+                .and_then(|k| tracker.tools.remove(k))
+                .or_else(|| tracker.tools.remove(&fallback_key));
+            let Some(tool) = popped else {
+                return;
+            };
+            let mut out = Vec::new();
+            let ok = error.is_none();
+            out.push(tool.to_span(now_ms, ok, error));
+
+            if let Some(ref sub_id) = tool.owner_subagent_id
+                && let Some(sub) = tracker.subagents.get_mut(sub_id)
+            {
+                sub.last_activity_ms = now_ms;
+                if sub.active_tool_span_id.as_deref() == Some(tool.span_id.as_str()) {
+                    sub.active_tool_span_id = None;
+                }
+                out.push(sub.to_span(now_ms, true, None));
+            } else if let Some(turn) = tracker.turns.get_mut(&tool.owner_session_key) {
+                turn.last_activity_ms = now_ms;
+                if turn.active_tool_span_id.as_deref() == Some(tool.span_id.as_str()) {
+                    turn.active_tool_span_id = None;
+                }
+                out.push(turn.to_span(now_ms, true));
+            }
+            out
+        };
+        for sp in spans {
+            self.emit_trace_span(sp);
+        }
+    }
+
+    pub fn vendor_subagent_start(&self, params: VendorSubagentStartParams, now_ms: i64) {
+        let spans = {
+            let Ok(mut tracker) = self.vendor_traces.lock() else {
+                return;
+            };
+            let mut out = Vec::new();
+            let project_name = params
+                .workspace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("murmur")
+                .to_string();
+            let step_line = format!("• subagent: {} ({})", params.role, params.model);
+
+            let (trace_id_bytes, trace_id_hex, parent_span_id, resolved_project) =
+                if let Some(ref p_sub_id) = params.parent_subagent_request_id
+                    && let Some(p_sub) = tracker.subagents.get_mut(p_sub_id)
+                {
+                    p_sub.last_activity_ms = now_ms;
+                    if p_sub.steps.len() < 48 {
+                        p_sub.steps.push(step_line);
+                    }
+                    out.push(p_sub.to_span(now_ms, true, None));
+                    (
+                        p_sub.trace_id_bytes,
+                        p_sub.trace_id_hex.clone(),
+                        Some(p_sub.span_id.clone()),
+                        p_sub.project_name.clone(),
+                    )
+                } else if let Some(ref sk) = params.parent_session_key {
+                    let turn_params = VendorTurnParams {
+                        session_key: sk.clone(),
+                        orchestrator: params.orchestrator.clone(),
+                        harness: params.harness.clone(),
+                        node: params.harness.to_ascii_lowercase().replace(' ', "-"),
+                        model: params.harness.clone(),
+                        workspace: params.workspace.clone(),
+                        prompt: None,
+                    };
+                    let (mut turn_spans, tid_bytes, tid_hex, root_id) =
+                        Self::ensure_vendor_turn_locked(&mut tracker, &turn_params, now_ms);
+                    if let Some(turn) = tracker.turns.get_mut(sk) {
+                        if turn.steps.len() < 48 {
+                            turn.steps.push(step_line);
+                        }
+                        if let Some(last) = turn_spans.last_mut() {
+                            *last = turn.to_span(now_ms, true);
+                        }
+                    }
+                    out.extend(turn_spans);
+                    let proj = tracker
+                        .turns
+                        .get(sk)
+                        .map(|t| t.project_name.clone())
+                        .unwrap_or(project_name);
+                    (tid_bytes, tid_hex, Some(root_id), proj)
+                } else {
+                    let tid_bytes = crate::otlp::generate_trace_id();
+                    let tid_hex = crate::otlp::hex_encode(&tid_bytes);
+                    (tid_bytes, tid_hex, None, project_name)
+                };
+
+            let span_id = crate::otlp::hex_encode(&crate::otlp::generate_span_id());
+            let sub = ActiveVendorSubagent {
+                trace_id_bytes,
+                trace_id_hex,
+                span_id,
+                parent_span_id,
+                orchestrator: params.orchestrator,
+                harness: params.harness,
+                node: params.node,
+                model: params.model,
+                role: params.role,
+                project_name: resolved_project,
+                prompt: truncate_utf8(&params.prompt, 2048),
+                started_at_ms: now_ms,
+                last_activity_ms: now_ms,
+                active_tool_span_id: None,
+                steps: Vec::new(),
+            };
+            out.push(sub.to_span(now_ms, true, None));
+            if tracker.subagents.len() > 256 {
+                tracker
+                    .subagents
+                    .retain(|_, s| now_ms.saturating_sub(s.last_activity_ms) < 900_000);
+            }
+            tracker.subagents.insert(params.request_id, sub);
+            out
+        };
+        for sp in spans {
+            self.emit_trace_span(sp);
+        }
+    }
+
+    pub fn vendor_subagent_finish(
+        &self,
+        request_id: &str,
+        ok: bool,
+        error: Option<String>,
+        now_ms: i64,
+    ) {
+        let span = {
+            let Ok(mut tracker) = self.vendor_traces.lock() else {
+                return;
+            };
+            tracker
+                .tools
+                .retain(|_, t| t.owner_subagent_id.as_deref() != Some(request_id));
+            tracker
+                .subagents
+                .remove(request_id)
+                .map(|sub| sub.to_span(now_ms, ok, error))
+        };
+        if let Some(sp) = span {
+            self.emit_trace_span(sp);
+        }
+    }
+
+    /// Returns `(trace_id_bytes, Some(parent_span_id))` for the most recent active vendor
+    /// turn/subagent matching `orchestrator` (or its workspace) so proxied local/cloud/MCP
+    /// LLM calls attach cleanly as child spans inside the vendor's trace waterfall.
+    pub fn active_vendor_trace_context(
+        &self,
+        orchestrator: &str,
+        now_ms: i64,
+    ) -> Option<([u8; 16], Option<String>)> {
+        const ACTIVE_LINK_TTL_MS: i64 = 300_000;
+        let tracker = self.vendor_traces.lock().ok()?;
+        let trimmed = orchestrator.trim();
+        let (_, req_ws) = split_orchestrator_id(trimmed);
+
+        let matching_turn = tracker
+            .turns
+            .values()
+            .filter(|t| now_ms.saturating_sub(t.last_activity_ms) <= ACTIVE_LINK_TTL_MS)
+            .filter(|t| {
+                (!trimmed.is_empty() && t.orchestrator.eq_ignore_ascii_case(trimmed))
+                    || req_ws
+                        .as_deref()
+                        .is_some_and(|w| t.project_name.eq_ignore_ascii_case(w))
+            })
+            .max_by_key(|t| t.last_activity_ms);
+
+        if let Some(turn) = matching_turn {
+            let parent = turn
+                .active_tool_span_id
+                .clone()
+                .unwrap_or_else(|| turn.root_span_id.clone());
+            return Some((turn.trace_id_bytes, Some(parent)));
+        }
+
+        let matching_sub = tracker
+            .subagents
+            .values()
+            .filter(|s| now_ms.saturating_sub(s.last_activity_ms) <= ACTIVE_LINK_TTL_MS)
+            .filter(|s| {
+                (!trimmed.is_empty() && s.orchestrator.eq_ignore_ascii_case(trimmed))
+                    || req_ws
+                        .as_deref()
+                        .is_some_and(|w| s.project_name.eq_ignore_ascii_case(w))
+            })
+            .max_by_key(|s| s.last_activity_ms);
+
+        matching_sub.map(|s| {
+            let parent = s
+                .active_tool_span_id
+                .clone()
+                .unwrap_or_else(|| s.span_id.clone());
+            (s.trace_id_bytes, Some(parent))
+        })
+    }
+
     pub fn register_external_subagent(&self, key: String, entry: ExternalSubagentEntry) {
         if let Ok(mut map) = self.external_subagents.lock() {
             if map.len() > 256 {
@@ -2550,7 +3298,19 @@ impl DaemonState {
 
         let count = expired_events.len();
         for ev in expired_events {
+            if let SwarmEvent::Complete { ref request_id, .. } = ev {
+                self.vendor_subagent_finish(request_id, true, None, now_ms);
+            }
             self.record_swarm_event(ev);
+        }
+        if let Ok(mut vt) = self.vendor_traces.lock() {
+            const VENDOR_TRACE_GC_MS: i64 = 900_000;
+            vt.turns
+                .retain(|_, t| now_ms.saturating_sub(t.last_activity_ms) < VENDOR_TRACE_GC_MS);
+            vt.subagents
+                .retain(|_, s| now_ms.saturating_sub(s.last_activity_ms) < VENDOR_TRACE_GC_MS);
+            vt.tools
+                .retain(|_, t| now_ms.saturating_sub(t.started_at_ms) < VENDOR_TRACE_GC_MS);
         }
         count
     }

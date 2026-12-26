@@ -639,8 +639,27 @@ pub fn show_traces_tab(
 
                 let time_txt = format_short_time(span.started_at_ms);
                 let is_remote = !span.node.eq_ignore_ascii_case("local");
+                let is_tool = span.span_kind.eq_ignore_ascii_case("TOOL");
+                let is_agent = span.span_kind.eq_ignore_ascii_case("AGENT")
+                    || span.span_kind.eq_ignore_ascii_case("CHAIN");
+                let is_hook_flow = span.source.eq_ignore_ascii_case("hook")
+                    && span.prompt_tokens == 0
+                    && span.completion_tokens == 0;
                 let node_txt = truncate_chars(&span.node, 11);
-                let model_txt = truncate_chars(&span.model, 28);
+                let raw_title = if is_tool {
+                    format!("TOOL · {}", span.span_name)
+                } else if is_agent {
+                    if span.model.trim().is_empty()
+                        || span.model.eq_ignore_ascii_case(&span.span_name)
+                    {
+                        format!("AGENT · {}", span.span_name)
+                    } else {
+                        format!("{} · {}", span.span_name, span.model)
+                    }
+                } else {
+                    span.model.clone()
+                };
+                let model_txt = truncate_chars(&raw_title, 28);
                 let preview = if !span.input_preview.is_empty() {
                     truncate_chars(&span.input_preview, 36)
                 } else {
@@ -657,16 +676,24 @@ pub fn show_traces_tab(
                     .filter(|&v| v > 0.0)
                     .map(format_tps)
                     .unwrap_or_else(|| "—".to_string());
-                let tok_txt = format!(
-                    "{} / {}{}",
-                    format_compact_tokens(span.prompt_tokens),
-                    format_compact_tokens(span.completion_tokens),
-                    if span.reasoning_tokens > 0 {
-                        format!(" ({}r)", format_compact_tokens(span.reasoning_tokens))
+                let tok_txt = if is_hook_flow {
+                    if is_tool {
+                        "tool".to_string()
                     } else {
-                        String::new()
+                        "flow".to_string()
                     }
-                );
+                } else {
+                    format!(
+                        "{} / {}{}",
+                        format_compact_tokens(span.prompt_tokens),
+                        format_compact_tokens(span.completion_tokens),
+                        if span.reasoning_tokens > 0 {
+                            format!(" ({}r)", format_compact_tokens(span.reasoning_tokens))
+                        } else {
+                            String::new()
+                        }
+                    )
+                };
                 let status_txt = if span.status_ok {
                     span.status_code
                         .map(|c| format!("OK {c}"))
@@ -716,13 +743,16 @@ pub fn show_traces_tab(
                         vec2(x0 + col_time, cy - 10.0),
                         vec2((node_lay.size.x + 22.0).min(col_node - 8.0), 20.0),
                     );
-                    draw_rfc_pill_at(
-                        &mut p,
-                        n_rect,
-                        &node_lay,
-                        Some(if is_remote { SEMANTIC_TEAL } else { DOT_OK }),
-                        is_selected,
-                    );
+                    let node_dot = if is_tool {
+                        SEMANTIC_AMBER
+                    } else if is_agent {
+                        SEMANTIC_PURPLE
+                    } else if is_remote {
+                        SEMANTIC_TEAL
+                    } else {
+                        DOT_OK
+                    };
+                    draw_rfc_pill_at(&mut p, n_rect, &node_lay, Some(node_dot), is_selected);
 
                     let mx = x0 + col_time + col_node;
                     p.text(vec2(mx, row_rect.min.y + 5.0), &model_lay, TEXT_PRIMARY);
@@ -1029,14 +1059,14 @@ fn draw_waterfall_tree(
 
         let bar_color = if !sp.status_ok {
             DOT_BAD
-        } else if !sp.node.eq_ignore_ascii_case("local") {
-            SEMANTIC_TEAL
         } else if sp.span_kind.eq_ignore_ascii_case("TOOL") {
             SEMANTIC_AMBER
         } else if sp.span_kind.eq_ignore_ascii_case("CHAIN")
             || sp.span_kind.eq_ignore_ascii_case("AGENT")
         {
             SEMANTIC_PURPLE
+        } else if !sp.node.eq_ignore_ascii_case("local") {
+            SEMANTIC_TEAL
         } else {
             DOT_OK
         };

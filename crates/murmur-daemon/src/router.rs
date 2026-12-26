@@ -1480,6 +1480,14 @@ async fn proxy_openai_request(
         .unwrap_or_else(|| "local".to_string());
 
     // Always capture and persist spans locally into SQLite; external OTLP export is optional.
+    // When no explicit W3C `traceparent` was supplied, link into the active vendor hook turn
+    // (Antigravity / Claude Code / Codex / Kimi / Cursor / Hermes) owning this orchestrator so
+    // delegated local & cloud LLM calls appear as child spans in the vendor's trace waterfall.
+    let effective_parent_ctx = parent_ctx.or_else(|| {
+        swarm_hdrs
+            .as_ref()
+            .and_then(|h| state.active_vendor_trace_context(&h.orchestrator, dispatch_now_ms))
+    });
     let mut tracer = if is_llm_endpoint {
         payload.as_object().map(|map| {
             LlmTraceCollector::new(
@@ -1492,7 +1500,7 @@ async fn proxy_openai_request(
                 &target_model,
                 trace_node.clone(),
                 provider_label.clone(),
-                parent_ctx,
+                effective_parent_ctx,
                 map,
             )
         })

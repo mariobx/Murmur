@@ -6183,3 +6183,349 @@ async fn orchestrate_file_uses_another_machine_unless_one_is_named() {
     let history = named["history"].as_array().unwrap();
     assert!(history.iter().all(|h| h["node"] == "gpu-a"), "{named}");
 }
+
+/// Verifies Antigravity & Claude Code hook flows (turns, tools, subagents) persist into SQLite
+/// `/api/v1/traces` with parent-child waterfall linkage and automatically link proxied LLM calls.
+#[tokio::test]
+async fn vendor_hooks_persist_hierarchical_traces_and_link_proxied_llm_calls() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let mock_llm = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { Json(json!({ "data": [{ "id": "worker-coder" }] })) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "id": "cmpl-linked",
+                    "choices": [{ "message": { "role": "assistant", "content": "linked ok" }, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16 }
+                }))
+            }),
+        );
+    let (mock_url, _mock_task) = spawn_axum(mock_llm).await;
+
+    let base = build_test_daemon(
+        closed_local_url(),
+        closed_local_url(),
+        closed_local_url(),
+        dir.path().join("secrets.env"),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind daemon");
+    let addr = listener.local_addr().expect("local addr");
+    let mut cfg = base.config.clone();
+    cfg.port = addr.port();
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(cfg, store, TelemetryCollector::new()));
+    state.upsert_remote_node(murmur_core::RemoteNode {
+        name: "gpu-worker".to_string(),
+        url: format!("{mock_url}/v1"),
+        ephemeral: true,
+        api_key_env: None,
+        protocol: murmur_core::RemoteProtocol::OpenAi,
+    });
+    let app = build_router(state);
+    let _daemon = tokio::spawn(async move { axum::serve(listener, app).await });
+    let daemon_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Antigravity parent turn -> read_file -> call_mcp_tool (with proxied LLM call) -> subagent -> Stop
+    let post_hook = |path: &'static str, body: Value| {
+        let (client, daemon_url) = (&client, &daemon_url);
+        async move {
+            let r = client
+                .post(format!("{daemon_url}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .expect("hook post");
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+    };
+
+    post_hook(
+        "/api/v1/hooks/antigravity",
+        json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-agy-1",
+            "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+            "modelName": "Gemini Neon (High)",
+            "lastUserInput": "Fix vendor trace capture"
+        }),
+    )
+    .await;
+
+    post_hook(
+        "/api/v1/hooks/antigravity",
+        json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-agy-1",
+            "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+            "toolCall": { "id": "tc-read", "name": "read_file", "args": { "Path": "crates/murmur-daemon/src/hooks.rs" } }
+        }),
+    )
+    .await;
+    post_hook(
+        "/api/v1/hooks/antigravity",
+        json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-agy-1",
+            "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+            "toolCall": { "id": "tc-read", "name": "read_file", "args": { "Path": "crates/murmur-daemon/src/hooks.rs" } }
+        }),
+    )
+    .await;
+
+    post_hook(
+        "/api/v1/hooks/antigravity",
+        json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-agy-1",
+            "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+            "toolCall": {
+                "id": "tc-mcp",
+                "name": "call_mcp_tool",
+                "args": { "ServerName": "murmur", "ToolName": "delegate" }
+            }
+        }),
+    )
+    .await;
+
+    // Proxied LLM call with NO explicit traceparent header — must inherit active Antigravity trace!
+    let llm_resp = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .header("X-Murmur-Orchestrator", "Antigravity")
+        .header("X-Murmur-Workspace", "/home/mario/Work/Local-AI-Dash")
+        .json(&json!({
+            "model": "gpu-worker/worker-coder",
+            "messages": [{ "role": "user", "content": "hello" }],
+            "stream": false
+        }))
+        .send()
+        .await
+        .expect("proxy llm");
+    assert_eq!(llm_resp.status(), StatusCode::OK);
+
+    post_hook(
+        "/api/v1/hooks/antigravity",
+        json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-agy-1",
+            "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+            "toolCall": {
+                "id": "tc-mcp",
+                "name": "call_mcp_tool",
+                "args": { "ServerName": "murmur", "ToolName": "delegate" }
+            }
+        }),
+    )
+    .await;
+
+    // Spawn Antigravity child subagent, run a tool inside it, and finish both subagent & parent turn.
+    post_hook(
+        "/api/v1/hooks/antigravity",
+        json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-agy-1",
+            "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+            "toolCall": {
+                "id": "tc-sub-1",
+                "name": "invoke_subagent",
+                "args": { "Role": "Trace Auditor", "Model": "Gemini Helium (Low)", "Prompt": "Audit spans" }
+            }
+        }),
+    )
+    .await;
+    post_hook(
+        "/api/v1/hooks/antigravity",
+        json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-agy-sub-1",
+            "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+            "lastUserInput": "Audit spans",
+            "toolCall": { "id": "tc-sub-cmd", "name": "run_command", "args": { "CommandLine": "cargo test" } }
+        }),
+    )
+    .await;
+    post_hook(
+        "/api/v1/hooks/antigravity",
+        json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-agy-sub-1",
+            "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+            "toolCall": { "id": "tc-sub-cmd", "name": "run_command", "args": { "CommandLine": "cargo test" } }
+        }),
+    )
+    .await;
+    post_hook(
+        "/api/v1/hooks/antigravity",
+        json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv-agy-sub-1",
+            "workspacePaths": ["/home/mario/Work/Local-AI-Dash"]
+        }),
+    )
+    .await;
+    post_hook(
+        "/api/v1/hooks/antigravity",
+        json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv-agy-1",
+            "workspacePaths": ["/home/mario/Work/Local-AI-Dash"]
+        }),
+    )
+    .await;
+
+    // 2. Claude Code turn -> Bash tool -> SubagentStart -> SubagentStop -> Stop
+    post_hook(
+        "/api/v1/hooks/claude-code",
+        json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "cc-sess-1",
+            "cwd": "/home/mario/Work/Local-AI-Dash",
+            "prompt": "Check parser edge cases",
+            "model": "claude-sonnet-4.6"
+        }),
+    )
+    .await;
+    post_hook(
+        "/api/v1/hooks/claude-code",
+        json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "cc-sess-1",
+            "cwd": "/home/mario/Work/Local-AI-Dash",
+            "tool_use_id": "cc-bash-1",
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo check" }
+        }),
+    )
+    .await;
+    post_hook(
+        "/api/v1/hooks/claude-code",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "cc-sess-1",
+            "cwd": "/home/mario/Work/Local-AI-Dash",
+            "tool_use_id": "cc-bash-1",
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo check" }
+        }),
+    )
+    .await;
+    post_hook(
+        "/api/v1/hooks/claude-code",
+        json!({
+            "hook_event_name": "Stop",
+            "session_id": "cc-sess-1",
+            "cwd": "/home/mario/Work/Local-AI-Dash"
+        }),
+    )
+    .await;
+
+    // Allow background SQLite batch writer a brief moment to flush.
+    let mut list_json = json!({});
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        list_json = client
+            .get(format!("{daemon_url}/api/v1/traces?limit=50"))
+            .send()
+            .await
+            .expect("list traces")
+            .json()
+            .await
+            .expect("json");
+        if list_json["total"].as_u64().unwrap_or(0) >= 8 {
+            break;
+        }
+    }
+
+    let nodes: Vec<&str> = list_json["facets"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        nodes.contains(&"antigravity") && nodes.contains(&"anthropic") && nodes.contains(&"gpu-worker"),
+        "expected antigravity, anthropic, and gpu-worker in trace facets, got {nodes:?}"
+    );
+
+    let spans = list_json["spans"].as_array().unwrap();
+    let agy_root = spans
+        .iter()
+        .find(|s| s["node"] == "antigravity" && s["span_kind"] == "AGENT" && s["parent_span_id"].is_null())
+        .expect("Antigravity root AGENT span must exist");
+    let agy_trace_id = agy_root["trace_id"].as_str().unwrap();
+
+    // Fetch full waterfall detail for Antigravity's trace_id
+    let detail: Value = client
+        .get(format!("{daemon_url}/api/v1/traces/{agy_trace_id}"))
+        .send()
+        .await
+        .expect("trace detail")
+        .json()
+        .await
+        .expect("detail json");
+    let tree = detail["spans"].as_array().unwrap();
+    assert!(
+        tree.len() >= 6,
+        "expected root AGENT + read_file + mcp tool + linked LLM + subagent AGENT + subagent tool, got {}: {tree:?}",
+        tree.len()
+    );
+
+    let mcp_tool = tree
+        .iter()
+        .find(|s| s["span_kind"] == "TOOL" && s["span_name"] == "mcp:murmur.delegate")
+        .expect("mcp:murmur.delegate TOOL span");
+    let linked_llm = tree
+        .iter()
+        .find(|s| s["node"] == "gpu-worker" && s["span_kind"] == "LLM")
+        .expect("proxied LLM call must attach into active Antigravity trace_id");
+    assert_eq!(
+        linked_llm["parent_span_id"].as_str(),
+        mcp_tool["span_id"].as_str(),
+        "proxied LLM span should parent directly under active mcp:murmur.delegate TOOL span"
+    );
+
+    let sub_agent = tree
+        .iter()
+        .find(|s| s["span_kind"] == "AGENT" && s["span_name"] == "Trace Auditor")
+        .expect("Trace Auditor subagent AGENT span");
+    assert_eq!(
+        sub_agent["parent_span_id"].as_str(),
+        agy_root["span_id"].as_str()
+    );
+    let sub_tool = tree
+        .iter()
+        .find(|s| s["span_kind"] == "TOOL" && s["span_name"] == "run_command")
+        .expect("subagent run_command TOOL span");
+    assert_eq!(
+        sub_tool["parent_span_id"].as_str(),
+        sub_agent["span_id"].as_str()
+    );
+
+    // Claude Code trace also persisted cleanly with AGENT root + Bash TOOL child
+    let cc_root = spans
+        .iter()
+        .find(|s| s["node"] == "anthropic" && s["span_kind"] == "AGENT")
+        .expect("Claude Code AGENT span must exist");
+    let cc_trace_id = cc_root["trace_id"].as_str().unwrap();
+    let cc_detail: Value = client
+        .get(format!("{daemon_url}/api/v1/traces/{cc_trace_id}"))
+        .send()
+        .await
+        .expect("cc detail")
+        .json()
+        .await
+        .expect("cc detail json");
+    let cc_tree = cc_detail["spans"].as_array().unwrap();
+    assert!(
+        cc_tree
+            .iter()
+            .any(|s| s["span_kind"] == "TOOL" && s["span_name"] == "Bash"),
+        "Claude Code trace must include Bash TOOL span: {cc_tree:?}"
+    );
+}

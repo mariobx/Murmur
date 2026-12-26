@@ -2800,22 +2800,6 @@ impl BridgeObs {
             Some(stream_meta.request_id.clone()),
         );
 
-        let empty_map = Map::new();
-        let payload_map = canonical_openai_payload.as_object().unwrap_or(&empty_map);
-        let tracer = LlmTraceCollector::new(
-            state.config.otlp_traces_endpoint.clone(),
-            state.config.otlp_project_name.clone(),
-            state.client.clone(),
-            Some(state.trace_tx.clone()),
-            trace_path,
-            asked_model,
-            &target_model,
-            trace_node.clone(),
-            provider_label,
-            parent_ctx.clone(),
-            payload_map,
-        );
-
         let (prompt_preview, system_preview) = extract_swarm_previews(canonical_openai_payload);
         let swarm_hdrs = SwarmHeaders::from_request(
             incoming_headers,
@@ -2830,6 +2814,24 @@ impl BridgeObs {
             &target_model,
             &prompt_preview,
             system_preview.as_deref(),
+        );
+        let effective_parent_ctx = parent_ctx
+            .or_else(|| state.active_vendor_trace_context(&swarm_hdrs.orchestrator, dispatch_now_ms));
+
+        let empty_map = Map::new();
+        let payload_map = canonical_openai_payload.as_object().unwrap_or(&empty_map);
+        let tracer = LlmTraceCollector::new(
+            state.config.otlp_traces_endpoint.clone(),
+            state.config.otlp_project_name.clone(),
+            state.client.clone(),
+            Some(state.trace_tx.clone()),
+            trace_path,
+            asked_model,
+            &target_model,
+            trace_node.clone(),
+            provider_label,
+            effective_parent_ctx,
+            payload_map,
         );
         let trace_id = Some(tracer.trace_id_hex());
         let span_id = Some(tracer.span_id_hex());

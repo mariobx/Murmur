@@ -15,7 +15,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::state::{
-    DaemonState, ExternalSubagentEntry, PendingSubagentLaunch, now_epoch_ms,
+    DaemonState, ExternalSubagentEntry, PendingSubagentLaunch, VendorSubagentStartParams,
+    VendorToolStartParams, VendorTurnParams, now_epoch_ms,
 };
 
 fn non_empty_str(v: Option<&Value>) -> Option<String> {
@@ -438,6 +439,21 @@ pub async fn antigravity_hook(
                         now_ms,
                     );
                     for launch in launches {
+                        state.vendor_subagent_start(
+                            VendorSubagentStartParams {
+                                request_id: launch.request_id.clone(),
+                                parent_session_key: None,
+                                parent_subagent_request_id: Some(sub.request_id.clone()),
+                                orchestrator: launch.parent_orch.clone(),
+                                harness: "Antigravity".to_string(),
+                                node: launch.node.clone(),
+                                model: launch.model.clone(),
+                                role: launch.role.clone(),
+                                workspace: launch.workspace.clone(),
+                                prompt: launch.prompt_prefix.clone(),
+                            },
+                            now_ms,
+                        );
                         state.register_pending_subagent_launch(launch);
                     }
                     for ev in events {
@@ -459,6 +475,24 @@ pub async fn antigravity_hook(
                     );
                     let label = format_tool_label(&tool_name, args);
                     let detail = extract_tool_detail(args, &payload).unwrap_or_default();
+                    let args_preview = args.map(|a| truncate_utf8(&a.to_string(), 1024));
+                    state.vendor_tool_start(
+                        VendorToolStartParams {
+                            session_key: format!("antigravity:{cid}"),
+                            subagent_request_id: Some(sub.request_id.clone()),
+                            tool_call_id: tool_id.clone(),
+                            orchestrator: sub.parent_orch.clone(),
+                            harness: "Antigravity".to_string(),
+                            node: sub.node.clone(),
+                            model: sub.model.clone(),
+                            workspace: sub.workspace.clone().or_else(|| workspace.clone()),
+                            prompt: None,
+                            tool_label: label.clone(),
+                            detail: (!detail.is_empty()).then(|| detail.clone()),
+                            args_preview,
+                        },
+                        now_ms,
+                    );
                     state.record_swarm_event(SwarmEvent::Token {
                         ts_ms: now_ms,
                         request_id: sub.request_id,
@@ -489,6 +523,12 @@ pub async fn antigravity_hook(
                             && let Some(ref tid) = tool_id
                             && let Some(cancelled) = state.cancel_pending_subagent_launch(tid)
                         {
+                            state.vendor_subagent_finish(
+                                &cancelled.request_id,
+                                false,
+                                Some(truncate_utf8(&err_msg, 512)),
+                                now_ms,
+                            );
                             state.record_swarm_event(SwarmEvent::Complete {
                                 ts_ms: now_ms,
                                 request_id: cancelled.request_id,
@@ -507,16 +547,38 @@ pub async fn antigravity_hook(
                                 trace_id: Some(cid.clone()),
                             });
                         }
-                    } else if is_shell_tool(&tool_name) {
-                        let cmd = non_empty_str(args.and_then(|a| a.get("CommandLine")))
-                            .or_else(|| non_empty_str(args.and_then(|a| a.get("command"))))
-                            .unwrap_or_default();
-                        if looks_like_verify_cmd(&cmd) {
-                            let tag = if error.is_none() {
-                                "verify_pass"
-                            } else {
-                                "verify_fail"
-                            };
+                    } else {
+                        let label = format_tool_label(&tool_name, args);
+                        state.vendor_tool_finish(
+                            &format!("antigravity:{cid}"),
+                            Some(&sub.request_id),
+                            tool_id.as_deref(),
+                            &label,
+                            error.as_deref().map(|e| truncate_utf8(e, 512)),
+                            now_ms,
+                        );
+                        if is_shell_tool(&tool_name) {
+                            let cmd = non_empty_str(args.and_then(|a| a.get("CommandLine")))
+                                .or_else(|| non_empty_str(args.and_then(|a| a.get("command"))))
+                                .unwrap_or_default();
+                            if looks_like_verify_cmd(&cmd) {
+                                let tag = if error.is_none() {
+                                    "verify_pass"
+                                } else {
+                                    "verify_fail"
+                                };
+                                state.record_swarm_event(SwarmEvent::Token {
+                                    ts_ms: now_ms,
+                                    request_id: sub.request_id,
+                                    correlation_id: None,
+                                    node: sub.node,
+                                    model: sub.model,
+                                    token_kind: SwarmTokenKind::ToolCall,
+                                    text: format!("{tag}({})", truncate_utf8(&cmd, 120)),
+                                    decode_tps: 0.0,
+                                });
+                            }
+                        } else if let Some(err) = error {
                             state.record_swarm_event(SwarmEvent::Token {
                                 ts_ms: now_ms,
                                 request_id: sub.request_id,
@@ -524,21 +586,10 @@ pub async fn antigravity_hook(
                                 node: sub.node,
                                 model: sub.model,
                                 token_kind: SwarmTokenKind::ToolCall,
-                                text: format!("{tag}({})", truncate_utf8(&cmd, 120)),
+                                text: format!("verify_fail({})", truncate_utf8(&err, 120)),
                                 decode_tps: 0.0,
                             });
                         }
-                    } else if let Some(err) = error {
-                        state.record_swarm_event(SwarmEvent::Token {
-                            ts_ms: now_ms,
-                            request_id: sub.request_id,
-                            correlation_id: None,
-                            node: sub.node,
-                            model: sub.model,
-                            token_kind: SwarmTokenKind::ToolCall,
-                            text: format!("verify_fail({})", truncate_utf8(&err, 120)),
-                            decode_tps: 0.0,
-                        });
                     }
                 }
                 "Stop" => {
@@ -555,6 +606,7 @@ pub async fn antigravity_hook(
                         now_ms,
                     );
                     if let Some(done) = state.complete_subagent_conversation(cid) {
+                        state.vendor_subagent_finish(&done.request_id, true, None, now_ms);
                         state.record_swarm_event(SwarmEvent::Complete {
                             ts_ms: now_ms,
                             request_id: done.request_id,
@@ -585,6 +637,16 @@ pub async fn antigravity_hook(
     }
 
     let orchestrator = compose_orchestrator_id("Antigravity", workspace.as_deref(), None);
+    let agy_session_key = format!(
+        "antigravity:{}",
+        conv_id
+            .as_deref()
+            .or(workspace.as_deref())
+            .unwrap_or("default")
+    );
+    let agy_model = model_name
+        .clone()
+        .unwrap_or_else(|| "Antigravity".to_string());
 
     // 2. Parent launching a background subagent / swarm / workflow: register pending launches
     //    and emit immediate Dispatches (staying alive past PostToolUse until child Stop!).
@@ -601,6 +663,21 @@ pub async fn antigravity_hook(
             now_ms,
         );
         for launch in launches {
+            state.vendor_subagent_start(
+                VendorSubagentStartParams {
+                    request_id: launch.request_id.clone(),
+                    parent_session_key: Some(agy_session_key.clone()),
+                    parent_subagent_request_id: None,
+                    orchestrator: launch.parent_orch.clone(),
+                    harness: "Antigravity".to_string(),
+                    node: launch.node.clone(),
+                    model: launch.model.clone(),
+                    role: launch.role.clone(),
+                    workspace: launch.workspace.clone(),
+                    prompt: launch.prompt_prefix.clone(),
+                },
+                now_ms,
+            );
             state.register_pending_subagent_launch(launch);
         }
         for ev in events {
@@ -624,6 +701,12 @@ pub async fn antigravity_hook(
                         now_ms,
                     )
                 });
+            state.vendor_subagent_finish(
+                &req_id,
+                false,
+                Some(truncate_utf8(&err_msg, 512)),
+                now_ms,
+            );
             state.record_swarm_event(SwarmEvent::Complete {
                 ts_ms: now_ms,
                 request_id: req_id,
@@ -644,6 +727,62 @@ pub async fn antigravity_hook(
         }
         // On success, do NOT close here: background subagents remain alive until their own `Stop`!
         return (StatusCode::OK, Json(json!({})));
+    }
+
+    // 2.25 Record Antigravity parent turn & tool flow spans in SQLite Traces.
+    match hook_event {
+        "PreInvocation" => {
+            state.vendor_turn_touch(
+                VendorTurnParams {
+                    session_key: agy_session_key.clone(),
+                    orchestrator: orchestrator.clone(),
+                    harness: "Antigravity".to_string(),
+                    node: "antigravity".to_string(),
+                    model: agy_model.clone(),
+                    workspace: workspace.clone(),
+                    prompt: last_user_input.clone(),
+                },
+                now_ms,
+            );
+        }
+        "PreToolUse" if !tool_name.is_empty() => {
+            let label = format_tool_label(&tool_name, args);
+            let detail = extract_tool_detail(args, &payload);
+            let args_preview = args.map(|a| truncate_utf8(&a.to_string(), 1024));
+            state.vendor_tool_start(
+                VendorToolStartParams {
+                    session_key: agy_session_key.clone(),
+                    subagent_request_id: None,
+                    tool_call_id: tool_id.clone(),
+                    orchestrator: orchestrator.clone(),
+                    harness: "Antigravity".to_string(),
+                    node: "antigravity".to_string(),
+                    model: agy_model.clone(),
+                    workspace: workspace.clone(),
+                    prompt: last_user_input.clone(),
+                    tool_label: label,
+                    detail,
+                    args_preview,
+                },
+                now_ms,
+            );
+        }
+        "PostToolUse" if !tool_name.is_empty() => {
+            let label = format_tool_label(&tool_name, args);
+            let error = non_empty_str(payload.get("error")).map(|e| truncate_utf8(&e, 512));
+            state.vendor_tool_finish(
+                &agy_session_key,
+                None,
+                tool_id.as_deref(),
+                &label,
+                error,
+                now_ms,
+            );
+        }
+        "Stop" => {
+            state.vendor_turn_finish(&agy_session_key, now_ms);
+        }
+        _ => {}
     }
 
     // 2.5 Capture external schedules, timers, daemons, kills, and cron heartbeats as Task Orbs.
@@ -797,6 +936,174 @@ fn record_events_and_sync_external_subagents(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_vendor_hook_traces(
+    state: &DaemonState,
+    harness_name: &str,
+    default_node: &str,
+    default_model: &str,
+    sub_prefix: &str,
+    payload: &Value,
+    events: &[SwarmEvent],
+    now_ms: i64,
+) {
+    let raw_event = payload_event_name(payload);
+    let event_key = raw_event.to_ascii_lowercase().replace(['-', '_'], "");
+    let workspace = extract_workspace_from_payload(payload);
+    let orchestrator = compose_orchestrator_id(harness_name, workspace.as_deref(), None);
+    let session_id = non_empty_str(payload.get("session_id"))
+        .or_else(|| non_empty_str(payload.get("sessionId")))
+        .or_else(|| non_empty_str(payload.get("conversation_id")))
+        .or_else(|| non_empty_str(payload.get("conversationId")));
+    let session_key = format!(
+        "{}:{}",
+        harness_name.to_ascii_lowercase().replace(' ', "-"),
+        session_id
+            .as_deref()
+            .or(workspace.as_deref())
+            .unwrap_or("default")
+    );
+    let prompt = non_empty_str(payload.get("prompt"))
+        .or_else(|| non_empty_str(payload.get("user_prompt")))
+        .or_else(|| non_empty_str(payload.get("lastUserInput")))
+        .or_else(|| non_empty_str(payload.get("goal")));
+    let model = non_empty_str(payload.get("model"))
+        .unwrap_or_else(|| default_model.to_string());
+    let node = infer_subagent_node(default_node, &model);
+    let tool_name = payload_tool_name(payload);
+    let tool_input = payload_tool_input(payload);
+    let tool_use_id = non_empty_str(payload.get("tool_use_id"))
+        .or_else(|| non_empty_str(payload.get("toolUseId")))
+        .or_else(|| non_empty_str(payload.get("call_id")))
+        .or_else(|| non_empty_str(payload.get("id")));
+    let agent_id = non_empty_str(payload.get("agent_id"))
+        .or_else(|| non_empty_str(payload.get("agentId")))
+        .or_else(|| non_empty_str(payload.get("subagent_id")))
+        .or_else(|| non_empty_str(payload.get("subagentId")))
+        .or_else(|| non_empty_str(payload.get("teammate_id")));
+    let subagent_req_id = agent_id.as_deref().map(|id| format_prefixed_id(sub_prefix, id));
+    let error = non_empty_str(payload.get("error")).map(|e| truncate_utf8(&e, 512));
+
+    let mut had_subagent_lifecycle = false;
+    for ev in events {
+        match ev {
+            SwarmEvent::Dispatch {
+                request_id,
+                parent_request_id,
+                orchestrator: ev_orch,
+                agent_name,
+                node: ev_node,
+                model: ev_model,
+                prompt_preview,
+                ..
+            } => {
+                had_subagent_lifecycle = true;
+                state.vendor_subagent_start(
+                    VendorSubagentStartParams {
+                        request_id: request_id.clone(),
+                        parent_session_key: parent_request_id
+                            .is_none()
+                            .then(|| session_key.clone()),
+                        parent_subagent_request_id: parent_request_id.clone(),
+                        orchestrator: ev_orch.clone(),
+                        harness: harness_name.to_string(),
+                        node: ev_node.clone(),
+                        model: ev_model.clone(),
+                        role: agent_name
+                            .clone()
+                            .unwrap_or_else(|| format!("{harness_name} Subagent")),
+                        workspace: workspace.clone(),
+                        prompt: prompt_preview.clone(),
+                    },
+                    now_ms,
+                );
+            }
+            SwarmEvent::Complete {
+                request_id,
+                ok,
+                error: ev_err,
+                ..
+            } => {
+                had_subagent_lifecycle = true;
+                state.vendor_subagent_finish(request_id, *ok, ev_err.clone(), now_ms);
+            }
+            _ => {}
+        }
+    }
+
+    if had_subagent_lifecycle {
+        return;
+    }
+
+    match event_key.as_str() {
+        "userpromptsubmit" | "preinvocation" | "beforeagent" => {
+            state.vendor_turn_touch(
+                VendorTurnParams {
+                    session_key,
+                    orchestrator,
+                    harness: harness_name.to_string(),
+                    node,
+                    model,
+                    workspace,
+                    prompt,
+                },
+                now_ms,
+            );
+        }
+        "sessionstart" if prompt.is_some() => {
+            state.vendor_turn_touch(
+                VendorTurnParams {
+                    session_key,
+                    orchestrator,
+                    harness: harness_name.to_string(),
+                    node,
+                    model,
+                    workspace,
+                    prompt,
+                },
+                now_ms,
+            );
+        }
+        "pretooluse" | "beforetooluse" | "beforetool" if !tool_name.is_empty() => {
+            let label = format_tool_label(&tool_name, tool_input);
+            let detail = extract_tool_detail(tool_input, payload);
+            let args_preview = tool_input.map(|a| truncate_utf8(&a.to_string(), 1024));
+            state.vendor_tool_start(
+                VendorToolStartParams {
+                    session_key,
+                    subagent_request_id: subagent_req_id,
+                    tool_call_id: tool_use_id,
+                    orchestrator,
+                    harness: harness_name.to_string(),
+                    node,
+                    model,
+                    workspace,
+                    prompt,
+                    tool_label: label,
+                    detail,
+                    args_preview,
+                },
+                now_ms,
+            );
+        }
+        "posttooluse" | "aftertooluse" | "aftertool" if !tool_name.is_empty() => {
+            let label = format_tool_label(&tool_name, tool_input);
+            state.vendor_tool_finish(
+                &session_key,
+                subagent_req_id.as_deref(),
+                tool_use_id.as_deref(),
+                &label,
+                error,
+                now_ms,
+            );
+        }
+        "stop" | "afteragent" | "sessionend" if subagent_req_id.is_none() => {
+            state.vendor_turn_finish(&session_key, now_ms);
+        }
+        _ => {}
+    }
+}
+
 /// `POST /api/v1/hooks/claude-code`
 pub async fn claude_code_hook(
     State(state): State<Arc<DaemonState>>,
@@ -805,6 +1112,16 @@ pub async fn claude_code_hook(
     let now_ms = now_epoch_ms();
     capture_vendor_shell_task_orb(&state, "Claude Code", "cc-sub-", &payload, now_ms);
     let events = normalize_claude_code_hook(&payload, now_ms);
+    record_vendor_hook_traces(
+        &state,
+        "Claude Code",
+        "anthropic",
+        "Claude Code",
+        "cc-sub-",
+        &payload,
+        &events,
+        now_ms,
+    );
     record_events_and_sync_external_subagents(&state, "cc", events, now_ms);
     (StatusCode::OK, Json(json!({})))
 }
@@ -817,6 +1134,16 @@ pub async fn kimi_hook(
     let now_ms = now_epoch_ms();
     capture_vendor_shell_task_orb(&state, "Kimi Code", "kimi-sub-", &payload, now_ms);
     let events = normalize_kimi_hook(&payload, now_ms);
+    record_vendor_hook_traces(
+        &state,
+        "Kimi Code",
+        "kimi",
+        "Kimi Code",
+        "kimi-sub-",
+        &payload,
+        &events,
+        now_ms,
+    );
     record_events_and_sync_external_subagents(&state, "kimi", events, now_ms);
     (StatusCode::OK, Json(json!({})))
 }
@@ -829,6 +1156,16 @@ pub async fn codex_hook(
     let now_ms = now_epoch_ms();
     capture_vendor_shell_task_orb(&state, "Codex", "codex-sub-", &payload, now_ms);
     let events = normalize_codex_hook(&payload, now_ms);
+    record_vendor_hook_traces(
+        &state,
+        "Codex",
+        "openai",
+        "Codex",
+        "codex-sub-",
+        &payload,
+        &events,
+        now_ms,
+    );
     record_events_and_sync_external_subagents(&state, "codex", events, now_ms);
     (StatusCode::OK, Json(json!({})))
 }
@@ -841,6 +1178,16 @@ pub async fn cursor_hook(
     let now_ms = now_epoch_ms();
     capture_vendor_shell_task_orb(&state, "Cursor", "cursor-sub-", &payload, now_ms);
     let events = normalize_cursor_hook(&payload, now_ms);
+    record_vendor_hook_traces(
+        &state,
+        "Cursor",
+        "cursor",
+        "Cursor",
+        "cursor-sub-",
+        &payload,
+        &events,
+        now_ms,
+    );
     record_events_and_sync_external_subagents(&state, "cursor", events, now_ms);
     (StatusCode::OK, Json(json!({})))
 }
@@ -853,6 +1200,16 @@ pub async fn hermes_hook(
     let now_ms = now_epoch_ms();
     capture_vendor_shell_task_orb(&state, "Hermes", "hermes-sub-", &payload, now_ms);
     let events = normalize_hermes_hook(&payload, now_ms);
+    record_vendor_hook_traces(
+        &state,
+        "Hermes",
+        "nous",
+        "Hermes",
+        "hermes-sub-",
+        &payload,
+        &events,
+        now_ms,
+    );
     record_events_and_sync_external_subagents(&state, "hermes", events, now_ms);
     (StatusCode::OK, Json(json!({})))
 }
@@ -905,6 +1262,49 @@ pub async fn generic_hook(
     let now_ms = now_epoch_ms();
     let events = normalize_generic_hook(&payload, now_ms);
     let emitted = events.len();
+    for ev in &events {
+        match ev {
+            SwarmEvent::Dispatch {
+                request_id,
+                parent_request_id,
+                orchestrator,
+                agent_name,
+                node,
+                model,
+                prompt_preview,
+                ..
+            } => {
+                state.vendor_subagent_start(
+                    VendorSubagentStartParams {
+                        request_id: request_id.clone(),
+                        parent_session_key: None,
+                        parent_subagent_request_id: parent_request_id.clone(),
+                        orchestrator: orchestrator.clone(),
+                        harness: payload.orchestrator.clone(),
+                        node: node.clone(),
+                        model: model.clone(),
+                        role: agent_name.clone().unwrap_or_else(|| model.clone()),
+                        workspace: payload
+                            .workspace
+                            .as_deref()
+                            .or(payload.cwd.as_deref())
+                            .and_then(workspace_basename),
+                        prompt: prompt_preview.clone(),
+                    },
+                    now_ms,
+                );
+            }
+            SwarmEvent::Complete {
+                request_id,
+                ok,
+                error,
+                ..
+            } => {
+                state.vendor_subagent_finish(request_id, *ok, error.clone(), now_ms);
+            }
+            _ => {}
+        }
+    }
     record_events_and_sync_external_subagents(&state, "gen", events, now_ms);
     (
         StatusCode::OK,
