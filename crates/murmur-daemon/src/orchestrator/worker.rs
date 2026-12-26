@@ -597,7 +597,8 @@ pub async fn run_orchestrate_file_tracked(
         );
     }
 
-    let original_existing_bytes: Option<Vec<u8>> = if target_path.exists() {
+    let target_is_new = !target_path.exists();
+    let original_existing_bytes: Option<Vec<u8>> = if !target_is_new {
         std::fs::read(&target_path).ok()
     } else {
         None
@@ -1143,15 +1144,17 @@ pub async fn run_orchestrate_file_tracked(
     }
 
     // Atomic rollback: if all attempts failed after modifying a pre-existing file, restore its
-    // original bytes so failed runs never leave a working file corrupted on disk.
+    // original bytes so failed runs never leave a working file corrupted on disk. A file the job
+    // created itself is removed.
     let mut rolled_back = false;
     if !final_ok
         && req.rollback_on_fail
         && wrote_target
-        && let Some(ref orig_bytes) = original_existing_bytes
-        && write_atomic_bytes(&target_path, orig_bytes).is_ok()
     {
-        rolled_back = true;
+        rolled_back = match original_existing_bytes {
+            Some(ref orig_bytes) => write_atomic_bytes(&target_path, orig_bytes).is_ok(),
+            None => target_is_new && std::fs::remove_file(&target_path).is_ok(),
+        };
     }
 
     let elapsed_ms = start.elapsed().as_millis() as u64;

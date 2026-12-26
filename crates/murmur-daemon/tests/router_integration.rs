@@ -5924,6 +5924,32 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
         "failed verification must atomically restore original pre-existing file"
     );
 
+    // 8b. A file the failed job created is removed, unless the caller asks to keep it
+    let new_file = workspace.join("src/brand_new.rs");
+    for rollback in [true, false] {
+        let (_, body) = call_mcp_tool(
+            &client,
+            &daemon_url,
+            None,
+            "orchestrate_file",
+            json!({
+                "workspace": workspace.to_string_lossy(),
+                "target": "src/brand_new.rs",
+                "spec": "Create brand_new",
+                "model": "dyn-gpu/broken-verify-worker",
+                "verify_cmd": "test -s src/brand_new.rs && exit 1",
+                "rollback_on_fail": rollback,
+                "retries": 0
+            }),
+        )
+        .await;
+        let result: Value =
+            serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["rolled_back"].as_bool().unwrap_or(false), rollback, "{result}");
+        assert_eq!(new_file.exists(), !rollback, "{result}");
+    }
+
     // 9. Verify explicit no_think=false inside orchestrate_batch is strictly respected (never flipped to true)
     let (_, nt_batch) = call_mcp_tool(
         &client,
