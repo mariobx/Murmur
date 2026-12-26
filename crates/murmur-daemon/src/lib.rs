@@ -17,6 +17,7 @@ pub mod router;
 pub mod sdk_bridge;
 pub mod state;
 pub mod task_runner;
+pub mod token;
 pub mod wakelock;
 #[cfg(feature = "web-ui")]
 mod web_ui;

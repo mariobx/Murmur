@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use murmur_core::{AppConfig, TelemetryCollector, TelemetryStore};
+use murmur_daemon::token::AgentToken;
 use murmur_daemon::{DaemonState, build_router, spawn_sampler_task};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -19,6 +20,9 @@ Usage: murmurd [OPTIONS]
 Options:
   -h, --help     Print this help
   -V, --version  Print the version
+  --new-agent-token
+                 Create the token that will protect agent control, replacing any
+                 earlier one, and print it. Restart murmurd to use it.
 
 Settings are read from ~/.config/murmur/config.toml. MURMUR_HOST and MURMUR_PORT
 override the listen address (default 127.0.0.1:11435).";
@@ -38,6 +42,11 @@ fn info_text(args: impl IntoIterator<Item = String>) -> Option<String> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(text) = info_text(std::env::args().skip(1)) {
         println!("{text}");
+        return Ok(());
+    }
+    if std::env::args().skip(1).any(|arg| arg == "--new-agent-token") {
+        println!("{}", AgentToken::create(&AgentToken::default_path())?);
+        eprintln!("Keep this token safe. Murmur stores only a hash, so it can't be shown again.");
         return Ok(());
     }
 
