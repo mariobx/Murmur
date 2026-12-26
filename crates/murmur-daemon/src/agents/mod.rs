@@ -2,21 +2,25 @@
 
 //! Starts coding agents and talks to them over ACP (Agent Client Protocol).
 //!
-//! Nobody can approve anything yet: every permission request is refused.
+//! Nothing is approved here. Every permission request goes to the caller and waits until
+//! [`Agent::answer_permission`] is called with its id, or until the turn or the agent ends.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionKind,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate, SetSessionModeRequest,
-    TextContent,
+    CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest,
+    CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities,
+    ElicitationContentValue, ElicitationFormCapabilities, ElicitationMode, InitializeRequest,
+    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
+    SessionNotification, SessionUpdate, SetSessionModeRequest, TextContent,
 };
 use agent_client_protocol::{ByteStreams, Client, ConnectTo, Error};
 use murmur_core::list_secret_env_keys;
@@ -90,11 +94,37 @@ pub enum AgentEvent {
     Thought(String),
     /// A tool call that started or changed, as the agent sent it.
     Tool(Value),
-    /// The agent asked for permission and was refused. This is the whole request.
+    /// The agent waits for [`Agent::answer_permission`]. `call` is the whole request, including
+    /// the full command or edit. An agent may also ask a question this way, with one option per
+    /// answer, so the user must see the options.
+    Permission { id: u64, call: Value, options: Vec<Choice> },
+    /// The agent waits for [`Agent::answer_question`]. `form` is a JSON Schema.
+    Question { id: u64, message: String, form: Value },
+    /// A request was answered, or no longer needs an answer. `answer` is the id of the chosen
+    /// option or the answers to the question, and null if it was refused.
+    Settled { id: u64, answer: Value },
+    /// A request that did not say what it was for, and was refused.
     Refused(Value),
     TurnEnded { reason: String },
     /// The agent stopped. Always the last event.
     Ended { error: Option<String> },
+}
+
+/// One way to answer a permission request. It covers that request only: options that would also
+/// cover later requests are left out.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Choice {
+    pub id: String,
+    pub name: String,
+    pub allows: bool,
+}
+
+pub type Answers = BTreeMap<String, ElicitationContentValue>;
+
+enum Pending {
+    /// Takes the id of the chosen option, or `None` to refuse.
+    Permission { choices: Vec<String>, answer: Box<dyn FnOnce(Option<String>) + Send> },
+    Question(Box<dyn FnOnce(Option<Answers>) + Send>),
 }
 
 type Events = mpsc::UnboundedReceiver<AgentEvent>;
@@ -110,9 +140,15 @@ struct Shared {
     /// Weak, so that dropping the [`Agent`] stops the agent.
     orders: mpsc::WeakUnboundedSender<Order>,
     in_turn: AtomicBool,
+    pending: Mutex<HashMap<u64, Pending>>,
+    next_id: AtomicU64,
     ask_mode: Option<String>,
     /// The mode the agent last reported.
     mode: Mutex<Option<String>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn to_json(value: impl serde::Serialize) -> Value {
@@ -129,8 +165,26 @@ impl Shared {
         let _ = self.events.send(event);
     }
 
+    fn wait_for(&self, request: Pending, event: impl FnOnce(u64) -> AgentEvent) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut pending = lock(&self.pending);
+        pending.insert(id, request);
+        self.emit(event(id));
+    }
+
+    fn refuse_all(&self) {
+        let pending = std::mem::take(&mut *lock(&self.pending));
+        for (id, request) in pending {
+            match request {
+                Pending::Permission { answer, .. } => answer(None),
+                Pending::Question(answer) => answer(None),
+            }
+            self.emit(AgentEvent::Settled { id, answer: Value::Null });
+        }
+    }
+
     fn set_mode(&self, mode: Option<String>) -> Option<String> {
-        std::mem::replace(&mut *self.mode.lock().unwrap_or_else(PoisonError::into_inner), mode)
+        std::mem::replace(&mut *lock(&self.mode), mode)
     }
 
     fn update(&self, update: SessionUpdate) {
@@ -210,6 +264,8 @@ impl Agent {
             events,
             orders: orders.downgrade(),
             in_turn: AtomicBool::new(false),
+            pending: Mutex::default(),
+            next_id: AtomicU64::new(1),
             ask_mode: launch.ask_mode.clone(),
             mode: Mutex::default(),
         });
@@ -246,9 +302,40 @@ impl Agent {
         self.shared.in_turn.load(Ordering::SeqCst)
     }
 
-    /// Stops the current turn. The agent stays ready for another prompt.
+    /// Stops the current turn and refuses what it is waiting for. The agent stays ready for another prompt.
     pub fn cancel(&self) {
         let _ = self.orders.send(Order::Cancel);
+    }
+
+    /// Answers one permission request, once, with the id of one of its options. `None` refuses.
+    pub fn answer_permission(&self, id: u64, choice: Option<String>) -> Result<(), String> {
+        let mut pending = lock(&self.shared.pending);
+        match pending.get(&id) {
+            Some(Pending::Permission { choices, .. }) => {
+                if choice.as_ref().is_some_and(|choice| !choices.contains(choice)) {
+                    return Err("this permission request has no such option".into());
+                }
+            }
+            _ => return Err("this permission request is no longer waiting".into()),
+        }
+        if let Some(Pending::Permission { answer, .. }) = pending.remove(&id) {
+            self.shared.emit(AgentEvent::Settled { id, answer: to_json(&choice) });
+            answer(choice);
+        }
+        Ok(())
+    }
+
+    /// Answers one question, once. `None` declines it.
+    pub fn answer_question(&self, id: u64, answers: Option<Answers>) -> Result<(), String> {
+        let mut pending = lock(&self.shared.pending);
+        if !matches!(pending.get(&id), Some(Pending::Question(_))) {
+            return Err("this question is no longer waiting".into());
+        }
+        if let Some(Pending::Question(answer)) = pending.remove(&id) {
+            self.shared.emit(AgentEvent::Settled { id, answer: to_json(&answers) });
+            answer(answers);
+        }
+        Ok(())
     }
 
     /// Stops the agent and everything it started, and waits until that is done.
@@ -274,6 +361,7 @@ async fn run(
         },
         None => talk.await,
     };
+    shared.refuse_all();
     if let Some(process) = process {
         process.stop().await;
     }
@@ -287,7 +375,8 @@ async fn converse(
     mut orders: mpsc::UnboundedReceiver<Order>,
     ready: oneshot::Sender<String>,
 ) -> Result<(), String> {
-    let (on_update, on_permission) = (Arc::clone(&shared), Arc::clone(&shared));
+    let (on_update, on_permission, on_question) =
+        (Arc::clone(&shared), Arc::clone(&shared), Arc::clone(&shared));
     Client
         .v1()
         .name("murmur")
@@ -300,8 +389,39 @@ async fn converse(
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _connection| {
-                on_permission.emit(AgentEvent::Refused(to_json(&request.tool_call)));
-                responder.respond(refusal(&request))
+                let call = to_json(&request.tool_call);
+                if is_empty(&call["rawInput"]) && is_empty(&call["content"]) {
+                    // Nobody could tell what they would be approving.
+                    on_permission.emit(AgentEvent::Refused(call));
+                    return responder.respond(permission_answer(&request, None));
+                }
+                let options = choices(&request);
+                let choices = options.iter().map(|option| option.id.clone()).collect();
+                let answer = Box::new(move |choice: Option<String>| {
+                    let _ = responder.respond(permission_answer(&request, choice));
+                });
+                on_permission.wait_for(Pending::Permission { choices, answer }, |id| {
+                    AgentEvent::Permission { id, call, options }
+                });
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: CreateElicitationRequest, responder, _connection| {
+                let ElicitationMode::Form(form) = request.mode else {
+                    return responder.respond(CreateElicitationResponse::new(ElicitationAction::Decline));
+                };
+                let answer = Box::new(move |answers: Option<Answers>| {
+                    let action = match answers {
+                        Some(answers) => ElicitationAcceptAction::new().content(answers).into(),
+                        None => ElicitationAction::Decline,
+                    };
+                    let _ = responder.respond(CreateElicitationResponse::new(action));
+                });
+                let (message, form) = (request.message, to_json(form.requested_schema));
+                on_question.wait_for(Pending::Question(answer), |id| AgentEvent::Question { id, message, form });
+                Ok(())
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -319,12 +439,16 @@ async fn converse(
                                 Ok(end) => to_json(end.stop_reason).as_str().unwrap_or_default().into(),
                                 Err(e) => format!("error: {e}"),
                             };
+                            shared.refuse_all();
                             shared.in_turn.store(false, Ordering::SeqCst);
                             shared.emit(AgentEvent::TurnEnded { reason });
                             Ok(())
                         })?;
                     }
-                    Order::Cancel => agent.send_notification(CancelNotification::new(session.clone()))?,
+                    Order::Cancel => {
+                        agent.send_notification(CancelNotification::new(session.clone()))?;
+                        shared.refuse_all();
+                    }
                     Order::Abort(reason) => {
                         end_turn(&shared, &agent, &session).await;
                         return Err(failure(reason));
@@ -343,7 +467,10 @@ async fn open_session(
     agent: &ConnectionTo<agent_client_protocol::Agent>,
     session: NewSessionRequest,
 ) -> Result<SessionId, Error> {
-    agent.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
+    let capabilities = ClientCapabilities::new()
+        .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
+    let hello = InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities);
+    agent.send_request(hello).block_task().await?;
     let session = agent.send_request(session).block_task().await?.session_id;
     if let Some(ask) = &shared.ask_mode {
         shared.set_mode(None);
@@ -367,6 +494,7 @@ async fn end_turn(
     {
         return;
     }
+    shared.refuse_all();
     let _ = timeout(STOP_LIMIT, async {
         while shared.in_turn.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -375,12 +503,37 @@ async fn end_turn(
     .await;
 }
 
-fn refusal(request: &RequestPermissionRequest) -> RequestPermissionResponse {
-    let refuse = request.options.iter().find(|option| option.kind == PermissionOptionKind::RejectOnce);
-    RequestPermissionResponse::new(match refuse {
-        Some(option) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-            option.option_id.clone(),
-        )),
+fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        Value::String(text) => text.is_empty(),
+        _ => false,
+    }
+}
+
+fn choices(request: &RequestPermissionRequest) -> Vec<Choice> {
+    let once = |kind| matches!(kind, PermissionOptionKind::AllowOnce | PermissionOptionKind::RejectOnce);
+    request
+        .options
+        .iter()
+        .filter(|option| once(option.kind))
+        .map(|option| Choice {
+            id: option.option_id.to_string(),
+            name: option.name.clone(),
+            allows: option.kind == PermissionOptionKind::AllowOnce,
+        })
+        .collect()
+}
+
+fn permission_answer(request: &RequestPermissionRequest, choice: Option<String>) -> RequestPermissionResponse {
+    let refusal = || {
+        let refuse = request.options.iter().find(|option| option.kind == PermissionOptionKind::RejectOnce);
+        refuse.map(|option| option.option_id.to_string())
+    };
+    RequestPermissionResponse::new(match choice.or_else(refusal) {
+        Some(id) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id)),
         None => RequestPermissionOutcome::Cancelled,
     })
 }
