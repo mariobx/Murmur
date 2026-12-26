@@ -2,7 +2,7 @@
 
 //! Starts coding agents and talks to them over ACP (Agent Client Protocol).
 //!
-//! Nothing uses this yet, and nobody can approve anything: every permission request is refused.
+//! Nobody can approve anything yet: every permission request is refused.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -27,6 +27,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+pub mod control;
 #[cfg(test)]
 mod tests;
 
@@ -80,8 +81,11 @@ impl Launch {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum AgentEvent {
+    /// A message from the user.
+    User(String),
     Text(String),
     Thought(String),
     /// A tool call that started or changed, as the agent sent it.
@@ -236,6 +240,10 @@ impl Agent {
             return Err("the agent is still working".into());
         }
         self.orders.send(Order::Prompt(text.into())).map_err(|_| "the agent has stopped".into())
+    }
+
+    pub fn is_working(&self) -> bool {
+        self.shared.in_turn.load(Ordering::SeqCst)
     }
 
     /// Stops the current turn. The agent stays ready for another prompt.

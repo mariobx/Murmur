@@ -82,7 +82,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(&bind_addr).await?;
 
     let state = Arc::new(
-        DaemonState::new(config.clone(), store, collector).with_config_path(config_path),
+        DaemonState::new(config.clone(), store, collector)
+            .with_config_path(config_path)
+            .with_agent_token(AgentToken::load(&AgentToken::default_path())),
     );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let sampler_handle = spawn_sampler_task(Arc::clone(&state), shutdown_rx.clone()).await;
@@ -119,6 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         () = shutdown_signal() => {
             info!("shutting down murmurd");
+            state.agents.stop_all().await;
             let _ = shutdown_tx.send(true);
             if tokio::time::timeout(Duration::from_secs(3), &mut server).await.is_err() {
                 warn!("HTTP drain timed out after 3s (stale keep-alive sockets); exiting cleanly");
