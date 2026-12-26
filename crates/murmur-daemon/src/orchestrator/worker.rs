@@ -625,6 +625,7 @@ pub async fn run_orchestrate_file_tracked(
     let mut allow_think_fallback: HashSet<(String, String)> = HashSet::new();
     let mut observed_reasoning: HashSet<(String, String)> = HashSet::new();
     let mut stall_counts: HashMap<(String, String), u32> = HashMap::new();
+    let mut current_max_tokens = req.max_tokens.unwrap_or(4096);
     let mut rr_cursor: usize = 0;
 
     for attempt in 0..max_attempts {
@@ -663,7 +664,7 @@ pub async fn run_orchestrate_file_tracked(
         };
         last_no_think = effective_no_think;
 
-        let max_tokens = req.max_tokens.unwrap_or(4096);
+        let max_tokens = current_max_tokens;
         let system_prompt = if !effective_no_think && max_tokens <= 8192 {
             format!(
                 "{base_system_prompt}\n\nKeep internal reasoning concise (<25% of token budget) so you always emit the complete final code block."
@@ -717,6 +718,39 @@ pub async fn run_orchestrate_file_tracked(
                 }
                 total_prompt_tokens += response.prompt_tokens;
                 total_completion_tokens += response.completion_tokens;
+
+                // Never write truncated mid-function output when the backend hit max_tokens
+                // (`finish_reason == "length"`): auto-bump max_tokens (up to 16384) and retry cleanly.
+                if response
+                    .finish_reason
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("length"))
+                {
+                    let err_msg = format!(
+                        "output truncated at max_tokens={max_tokens} (finish_reason='length'); raise max_tokens or use edit_mode='patch' / target_lines"
+                    );
+                    history.push(OrchestrateAttemptSummary {
+                        attempt: attempt + 1,
+                        node: node.clone(),
+                        model: model.clone(),
+                        ok: false,
+                        verify_passed: false,
+                        elapsed_ms: attempt_elapsed,
+                        prompt_tokens: response.prompt_tokens,
+                        completion_tokens: response.completion_tokens,
+                        effective_tok_s: tok_s(response.completion_tokens, attempt_elapsed),
+                        error: Some(err_msg.clone()),
+                    });
+                    final_error = Some(err_msg);
+                    final_node = node;
+                    final_model = model;
+                    if current_max_tokens < 16_384 {
+                        current_max_tokens = (current_max_tokens.saturating_mul(2)).min(16_384);
+                    } else {
+                        blacklisted_models.insert(model_key);
+                    }
+                    continue;
+                }
 
                 let code_result: Result<String, String> =
                     if let Some([s_line, e_line]) = target_slice {
@@ -1426,6 +1460,7 @@ struct ModelCallResult {
     prompt_tokens: u64,
     completion_tokens: u64,
     reasoning_chars: usize,
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1517,6 +1552,7 @@ struct SseStreamTracker {
     tag_tail: String,
     prompt_tokens: u64,
     completion_tokens: u64,
+    finish_reason: Option<String>,
 }
 
 impl SseStreamTracker {
@@ -1645,6 +1681,11 @@ impl SseStreamTracker {
                     self.push_content_piece(piece);
                 }
             }
+            if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str())
+                && !fr.is_empty()
+            {
+                self.finish_reason = Some(fr.to_string());
+            }
         }
         if let Some(usage) = val.get("usage") {
             if let Some(pt) = usage.get("prompt_tokens").and_then(|v| v.as_u64())
@@ -1730,6 +1771,7 @@ fn parse_loopback_text_response(text: &str) -> Result<ModelCallResult, String> {
             prompt_tokens: tracker.prompt_tokens,
             completion_tokens,
             reasoning_chars: tracker.reasoning_chars,
+            finish_reason: tracker.finish_reason,
         });
     }
 
@@ -1745,6 +1787,9 @@ fn parse_loopback_text_response(text: &str) -> Result<ModelCallResult, String> {
         .or_else(|| json["choices"][0]["message"]["reasoning"].as_str())
         .map(str::len)
         .unwrap_or(0);
+    let finish_reason = json["choices"][0]["finish_reason"]
+        .as_str()
+        .map(str::to_string);
     let prompt_tokens = json["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
     let completion_tokens = json["usage"]["completion_tokens"].as_u64().unwrap_or(0);
 
@@ -1753,6 +1798,7 @@ fn parse_loopback_text_response(text: &str) -> Result<ModelCallResult, String> {
         prompt_tokens,
         completion_tokens,
         reasoning_chars,
+        finish_reason,
     })
 }
 
@@ -2003,6 +2049,7 @@ async fn call_loopback(
             prompt_tokens: tracker.prompt_tokens,
             completion_tokens,
             reasoning_chars: tracker.reasoning_chars,
+            finish_reason: tracker.finish_reason,
         });
     }
 
@@ -2054,6 +2101,7 @@ async fn call_cli_bridge(
         prompt_tokens: out.prompt_tokens,
         completion_tokens: out.completion_tokens,
         reasoning_chars: 0,
+        finish_reason: None,
     })
 }
 

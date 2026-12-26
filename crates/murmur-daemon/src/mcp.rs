@@ -1417,6 +1417,21 @@ async fn handle_route_task(state: &Arc<DaemonState>, args: &Value) -> Value {
 }
 
 async fn handle_orchestrate_file(state: &Arc<DaemonState>, args: &Value) -> Value {
+    if let Some(obj) = args.as_object() {
+        for req_key in ["workspace", "target", "spec"] {
+            if obj
+                .get(req_key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                return json!({
+                    "ok": false,
+                    "error": format!("missing required non-empty field '{req_key}' in orchestrate_file")
+                });
+            }
+        }
+    }
     let req: OrchestrateFileRequest = match serde_json::from_value(args.clone()) {
         Ok(r) => r,
         Err(e) => {
@@ -1443,6 +1458,51 @@ async fn handle_orchestrate_file(state: &Arc<DaemonState>, args: &Value) -> Valu
 }
 
 async fn handle_orchestrate_batch(state: &Arc<DaemonState>, args: &Value) -> Value {
+    const ALLOWED_BATCH_KEYS: &[&str] = &[
+        "workspace",
+        "tasks",
+        "max_parallel",
+        "background",
+        "batch_verify_cmd",
+        "compact",
+    ];
+    if let Some(obj) = args.as_object() {
+        let unknown: Vec<&String> = obj
+            .keys()
+            .filter(|k| !ALLOWED_BATCH_KEYS.contains(&k.as_str()))
+            .collect();
+        if !unknown.is_empty() {
+            let names: Vec<&str> = unknown.iter().map(|s| s.as_str()).collect();
+            let hint = if names.contains(&"jobs") && !obj.contains_key("tasks") {
+                " (did you mean 'tasks'?)"
+            } else {
+                ""
+            };
+            return json!({
+                "ok": false,
+                "error": format!(
+                    "unknown field(s) {} in orchestrate_batch{hint}; expected keys: {}",
+                    names.join(", "),
+                    ALLOWED_BATCH_KEYS.join(", ")
+                )
+            });
+        }
+        match obj.get("tasks").and_then(Value::as_array) {
+            None => {
+                return json!({
+                    "ok": false,
+                    "error": "missing required 'tasks' array in orchestrate_batch"
+                });
+            }
+            Some(arr) if arr.is_empty() => {
+                return json!({
+                    "ok": false,
+                    "error": "'tasks' array in orchestrate_batch must not be empty"
+                });
+            }
+            _ => {}
+        }
+    }
     let req: OrchestrateBatchRequest = match serde_json::from_value(args.clone()) {
         Ok(r) => r,
         Err(e) => {

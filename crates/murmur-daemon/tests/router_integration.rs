@@ -5425,7 +5425,8 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
                         { "id": "stub-worker" },
                         { "id": "refusal-worker" },
                         { "id": "broken-verify-worker" },
-                        { "id": "slice-worker" }
+                        { "id": "slice-worker" },
+                        { "id": "length-trunc-worker" }
                     ]
                 }))
             }),
@@ -5438,7 +5439,27 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
                 async move {
                     count.fetch_add(1, Ordering::SeqCst);
                     let model = body["model"].as_str().unwrap_or("").to_string();
+                    let req_max_tokens = body["max_tokens"].as_u64().unwrap_or(4096);
                     captured.lock().unwrap().push(body);
+
+                    if model == "length-trunc-worker" {
+                        let sse = if req_max_tokens <= 4096 {
+                            concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"```rust\\npub fn incomplete(\"},\"finish_reason\":\"length\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            )
+                        } else {
+                            concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"```rust\\npub fn complete() -> u32 { 77 }\\n```\"},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            )
+                        };
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap();
+                    }
 
                     if model == "slice-worker" {
                         let sse = concat!(
@@ -5985,5 +6006,52 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
     assert!(
         tracked_targets.contains(&"src/batch_out.rs"),
         "sync orchestrate_batch tasks must appear in orchestrate_jobs(list): {jobs_list_json}"
+    );
+
+    // 12. Verify orchestrate_batch rejects unknown key 'jobs' instead of silently returning 0 jobs
+    let (_, bad_batch_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_batch",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "jobs": [{ "target": "src/x.rs", "spec": "x" }]
+        }),
+    )
+    .await;
+    assert_eq!(bad_batch_body["result"]["isError"], true);
+    let bad_txt = bad_batch_body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        bad_txt.contains("jobs") && bad_txt.contains("tasks"),
+        "unknown key 'jobs' must return clear error: {bad_txt}"
+    );
+
+    // 13. Verify finish_reason=='length' refuses truncated write, auto-bumps max_tokens (4096->8192), and succeeds on retry
+    let (_, trunc_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_file",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "target": "src/full_after_bump.rs",
+            "spec": "Write complete fn",
+            "model": "dyn-gpu/length-trunc-worker",
+            "retries": 2
+        }),
+    )
+    .await;
+    let trunc_json: Value =
+        serde_json::from_str(trunc_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(trunc_json["ok"], true, "{trunc_json}");
+    assert_eq!(trunc_json["attempts"], 2);
+    assert_eq!(trunc_json["attempt_1_pass"], false);
+    assert!(
+        std::fs::read_to_string(workspace.join("src/full_after_bump.rs"))
+            .unwrap()
+            .contains("pub fn complete() -> u32 { 77 }")
     );
 }
