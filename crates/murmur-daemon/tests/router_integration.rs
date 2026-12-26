@@ -5297,6 +5297,19 @@ async fn mcp_limits_remote_peers_to_tools_without_local_side_effects() {
     }
     assert!(state.list_all_tasks().is_empty(), "no task may be created");
 
+    // delegate is allowed, but not with a command to run on this machine.
+    let task = json!({ "prompt": "hi", "verify_cmd": format!("touch {}", marker.display()) });
+    for (tool, args) in [
+        ("delegate", task.clone()),
+        ("delegate_parallel", json!({ "tasks": [{ "prompt": "hi" }, task] })),
+    ] {
+        let (_, body) = call_mcp_tool(&client, &daemon_url, None, tool, args).await;
+        assert_eq!(body["result"]["isError"], true, "{tool}: {body}");
+        let text = body["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("verify_cmd is restricted to loopback"), "{tool}: {text}");
+    }
+    assert!(!marker.exists(), "no command may run");
+
     for tool in ["list_fleet", "route_task"] {
         let (_, body) = call_mcp_tool(&client, &daemon_url, None, tool, json!({})).await;
         assert_ne!(body["result"]["isError"], true, "{tool}: {body}");
@@ -6109,6 +6122,111 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
             .unwrap()
             .contains("pub fn complete() -> u32 { 77 }")
     );
+}
+
+/// The model's first answer is wrong. It corrects it once it sees the failed check.
+#[tokio::test]
+async fn delegate_checks_the_answer_and_retries() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let seen_by_model = Arc::clone(&seen);
+    let model = Router::new()
+        .route("/v1/models", get(|| async { Json(json!({ "data": [{ "id": "coder" }] })) }))
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                let told = body["messages"].to_string().contains("expected right");
+                seen_by_model.lock().unwrap().push(body["messages"].clone());
+                let word = if told { "right" } else { "wrong" };
+                let content = format!("Here you go:\n```\n{word}\n```");
+                Json(json!({ "choices": [{ "message": { "role": "assistant", "content": content } }] }))
+            }),
+        );
+    let (model_url, _model) = spawn_axum(model).await;
+
+    let base = build_test_daemon(
+        closed_local_url(),
+        closed_local_url(),
+        closed_local_url(),
+        dir.path().join("secrets.env"),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind daemon");
+    let addr = listener.local_addr().expect("local addr");
+    let mut cfg = base.config.clone();
+    cfg.port = addr.port();
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(cfg, store, TelemetryCollector::new()));
+    state.upsert_remote_node(murmur_core::RemoteNode {
+        name: "gpu".to_string(),
+        url: format!("{model_url}/v1"),
+        ephemeral: true,
+        api_key_env: None,
+        protocol: murmur_core::RemoteProtocol::OpenAi,
+    });
+    let app = build_router(state);
+    let _daemon = tokio::spawn(async move { axum::serve(listener, app).await });
+    let daemon_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let run = |tool: &'static str, extra: Value| {
+        let mut args = json!({ "prompt": "Say right", "model": "gpu/coder" });
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        if tool == "delegate_parallel" {
+            args = json!({ "tasks": [args] });
+        }
+        let (client, daemon_url) = (&client, &daemon_url);
+        async move {
+            let (_, body) = call_mcp_tool(client, daemon_url, None, tool, args).await;
+            let text = body["result"]["content"][0]["text"].as_str().unwrap().to_string();
+            (body["result"]["isError"] == true, serde_json::from_str(&text).unwrap_or(json!(text)))
+        }
+    };
+    // Also checks that each attempt gets a clean folder with only the answer in it.
+    let check = r#"test "$(ls)" = word.txt || exit 9; touch leftover; grep -qx right word.txt || { echo expected right; exit 1; }"#;
+    let checked = json!({ "verify_cmd": check, "verify_file": "word.txt" });
+
+    let (err, plain) = run("delegate", json!({})).await;
+    assert!(!err && plain.get("verified").is_none(), "{plain}");
+
+    seen.lock().unwrap().clear();
+    let (err, fixed) = run("delegate", checked.clone()).await;
+    assert!(!err, "{fixed}");
+    assert_eq!((&fixed["verified"], &fixed["attempts"]), (&json!(true), &json!(2)), "{fixed}");
+    assert!(fixed["content"].as_str().unwrap().contains("right"));
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let retry = seen[1][0]["content"].as_str().unwrap();
+        assert!(retry.starts_with("Say right\n"), "the task is repeated: {retry}");
+        assert!(!seen[1].to_string().contains("wrong"), "the failed answer is left out: {retry}");
+    }
+
+    let mut once = checked.clone();
+    once["retries"] = json!(0);
+    let (err, failed) = run("delegate", once).await;
+    assert!(err, "a failed check is an error: {failed}");
+    assert_eq!((&failed["verified"], &failed["attempts"]), (&json!(false), &json!(1)), "{failed}");
+    assert_eq!(failed["verify_output"], "expected right");
+    assert!(failed["content"].as_str().unwrap().contains("wrong"), "the answer is still returned");
+
+    let (err, all) = run("delegate_parallel", checked).await;
+    assert!(!err, "{all}");
+    assert_eq!(all["results"][0]["verified"], true, "{all}");
+
+    let slow = json!({ "verify_cmd": "sleep 5", "verify_timeout_secs": 1, "retries": 0 });
+    let (_, slow) = run("delegate", slow).await;
+    assert_eq!(slow["verify_output"], "command timed out after 1s", "{slow}");
+
+    seen.lock().unwrap().clear();
+    for bad in ["../word.txt", "/tmp/word.txt", "a/b", "..", ""] {
+        let (err, text) = run("delegate", json!({ "verify_cmd": "true", "verify_file": bad })).await;
+        assert!(err && text.to_string().contains("plain file name"), "{bad}: {text}");
+    }
+    for bad in [json!(""), json!(["true"])] {
+        let (err, text) = run("delegate", json!({ "verify_cmd": bad })).await;
+        assert!(err && text.to_string().contains("non-empty string"), "{text}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "bad options are refused before asking the model");
 }
 
 /// Two machines offer the same model and one of them stops answering.

@@ -20,10 +20,17 @@ use murmur_core::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
 use crate::api::{OptionalPeerAddr, ensure_no_cross_origin};
+use crate::orchestrator::signatures::extract_code_from_response;
+use crate::orchestrator::worker::{
+    DEFAULT_RETRIES, VERIFY_FAIL_HEAD_BYTES, VERIFY_FAIL_TAIL_BYTES, run_verify_cmd,
+    truncate_head_tail,
+};
 use crate::state::{DaemonState, now_epoch_ms};
 
 /// Returns all MCP tool definitions with JSON Schema `inputSchema`.
@@ -98,7 +105,11 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "temperature": { "type": "number", "description": "Sampling temperature." },
                     "no_think": { "type": "boolean", "description": "Request non-thinking mode where supported." },
                     "timeout_secs": { "type": "integer", "default": 120, "description": "Total request timeout in seconds (10..=600)." },
-                    "include_reasoning": { "type": "boolean", "default": false, "description": "Include raw reasoning_content in the reply (default false to save tokens)." }
+                    "include_reasoning": { "type": "boolean", "default": false, "description": "Include raw reasoning_content in the reply (default false to save tokens)." },
+                    "verify_cmd": { "type": "string", "description": "Optional shell command that checks the answer. It runs in a temporary folder holding only the answer. If it fails, the model gets its output and tries again; the reply then has verified, attempts and verify_output." },
+                    "verify_file": { "type": "string", "default": "answer.txt", "description": "File name to save the answer under for verify_cmd, such as answer.py. Only the longest code block is saved, or the whole answer if it has none or the name ends in .md." },
+                    "verify_timeout_secs": { "type": "integer", "description": "Time limit for verify_cmd in seconds (1..=1800, default 120)." },
+                    "retries": { "type": "integer", "default": 2, "description": "More tries after verify_cmd fails (0..=5). timeout_secs applies to each try." }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
@@ -125,7 +136,11 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                                 "temperature": { "type": "number" },
                                 "no_think": { "type": "boolean" },
                                 "timeout_secs": { "type": "integer" },
-                                "include_reasoning": { "type": "boolean" }
+                                "include_reasoning": { "type": "boolean" },
+                                "verify_cmd": { "type": "string", "description": "Same as in delegate, like the fields below." },
+                                "verify_file": { "type": "string" },
+                                "verify_timeout_secs": { "type": "integer" },
+                                "retries": { "type": "integer" }
                             },
                             "required": ["prompt"]
                         }
@@ -406,6 +421,12 @@ const REMOTE_SAFE_TOOLS: &[&str] = &[
     "route_task",
 ];
 
+/// Whether a `delegate` or `delegate_parallel` call would run a command here.
+fn has_verify_cmd(args: &Value) -> bool {
+    let set = |v: &Value| v.get("verify_cmd").is_some_and(|c| !c.is_null());
+    set(args) || args.get("tasks").and_then(Value::as_array).is_some_and(|t| t.iter().any(set))
+}
+
 /// POST /mcp — JSON-RPC 2.0 MCP handler.
 ///
 /// Rejects cross-origin browser requests, and limits non-loopback peers to
@@ -481,6 +502,13 @@ pub(crate) async fn mcp_post_handler(
                     "content": [{
                         "type": "text",
                         "text": format!("Tool '{name}' is restricted to loopback (127.0.0.1 / ::1)")
+                    }]
+                }),
+                "delegate" | "delegate_parallel" if peer.is_remote() && has_verify_cmd(&args) => json!({
+                    "isError": true,
+                    "content": [{
+                        "type": "text",
+                        "text": "verify_cmd is restricted to loopback (127.0.0.1 / ::1)"
                     }]
                 }),
                 "list_fleet" => handle_list_fleet(&state, &args).await,
@@ -852,7 +880,65 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
     })
 }
 
+/// Sends one prompt and, if `verify_cmd` is set, checks the answer and retries with the errors.
 async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let fail = |text: String| json!({ "isError": true, "content": [{ "type": "text", "text": text }] });
+    let cmd = match args.get("verify_cmd") {
+        None | Some(Value::Null) => return delegate_once(state, args, "").await,
+        Some(v) => match v.as_str().map(str::trim).filter(|c| !c.is_empty()) {
+            Some(cmd) => cmd,
+            // Never report an unchecked answer as if it had been checked.
+            None => return fail("verify_cmd must be a non-empty string".to_string()),
+        },
+    };
+    let file = args.get("verify_file").and_then(Value::as_str).unwrap_or("answer.txt");
+    if Path::new(file).file_name() != Some(OsStr::new(file)) {
+        return fail(format!("verify_file must be a plain file name: {file}"));
+    }
+    let limit = args.get("verify_timeout_secs").and_then(Value::as_u64);
+    let retries = args
+        .get("retries")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(DEFAULT_RETRIES))
+        .min(5);
+
+    let mut feedback = String::new();
+    let mut attempt = 1;
+    loop {
+        let mut out = delegate_once(state, args, &feedback).await;
+        if out.get("ok") != Some(&json!(true)) {
+            return out;
+        }
+        let content = out["content"].as_str().unwrap_or("");
+        let mut answer = extract_code_from_response(content, file.ends_with(".md"));
+        answer.push('\n');
+        // A new folder each time, so nothing is left over from the last attempt.
+        let saved = tempfile::tempdir()
+            .and_then(|dir| std::fs::write(dir.path().join(file), answer).map(|()| dir));
+        let dir = match saved {
+            Ok(dir) => dir,
+            Err(e) => return fail(format!("could not save the answer for verify_cmd: {e}")),
+        };
+        let (passed, output) = run_verify_cmd(cmd, dir.path(), limit).await;
+        let output = truncate_head_tail(output.trim(), VERIFY_FAIL_HEAD_BYTES, VERIFY_FAIL_TAIL_BYTES);
+
+        if passed || attempt > retries {
+            out["ok"] = json!(passed);
+            out["verified"] = json!(passed);
+            out["attempts"] = json!(attempt);
+            out["verify_output"] = json!(output);
+            return out;
+        }
+        // The failed answer is left out: small models tend to repeat it when they see it.
+        feedback = format!(
+            "\n\nAn earlier answer, saved as {file}, failed this check:\n{cmd}\n\nOutput:\n{output}\n\nFix all reported errors."
+        );
+        attempt += 1;
+    }
+}
+
+/// Sends the prompt with `feedback` added to its end, and collects the answer.
+async fn delegate_once(state: &Arc<DaemonState>, args: &Value, feedback: &str) -> Value {
     let prompt = match args.get("prompt").and_then(|v| v.as_str()) {
         Some(p) => p.to_string(),
         None => {
@@ -931,7 +1017,7 @@ async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
     if let Some(ref sys) = system {
         messages.push(json!({ "role": "system", "content": sys }));
     }
-    messages.push(json!({ "role": "user", "content": prompt }));
+    messages.push(json!({ "role": "user", "content": format!("{prompt}{feedback}") }));
 
     let mut body = json!({
         "model": model,

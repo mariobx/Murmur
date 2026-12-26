@@ -51,7 +51,7 @@ const VERIFY_TIMEOUT_SECS: u64 = 120;
 const MAX_VERIFY_TIMEOUT_SECS: u64 = 1800;
 
 /// Default retries if not specified.
-const DEFAULT_RETRIES: u32 = 2;
+pub(crate) const DEFAULT_RETRIES: u32 = 2;
 
 /// Default per-attempt wall-clock cap (kept under 180s MCP client timeouts).
 const DEFAULT_ATTEMPT_TIMEOUT_SECS: u64 = 150;
@@ -76,8 +76,8 @@ const THINK_BUDGET_MAX_CHARS: usize = 24_000;
 const CHARS_PER_TOKEN_EST: f64 = 3.6;
 
 /// Verification output caps to avoid bloating retry prompts or orchestrator context.
-const VERIFY_FAIL_HEAD_BYTES: usize = 1_024;
-const VERIFY_FAIL_TAIL_BYTES: usize = 2_048;
+pub(crate) const VERIFY_FAIL_HEAD_BYTES: usize = 1_024;
+pub(crate) const VERIFY_FAIL_TAIL_BYTES: usize = 2_048;
 const VERIFY_PASS_HEAD_BYTES: usize = 200;
 const VERIFY_PASS_TAIL_BYTES: usize = 200;
 
@@ -2395,7 +2395,7 @@ pub(crate) async fn run_cmd_with_timeout(
 }
 
 /// Run a verification shell command inside `workspace_root` with timeout.
-async fn run_verify_cmd(
+pub(crate) async fn run_verify_cmd(
     cmd: &str,
     workspace_root: &Path,
     timeout_secs: Option<u64>,
