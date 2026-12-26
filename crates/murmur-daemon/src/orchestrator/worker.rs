@@ -239,11 +239,99 @@ fn read_file_capped(path: &Path) -> String {
     }
 }
 
+/// Auto-scale default per-attempt timeout from measured node/model tok/s when the caller
+/// did not pass an explicit `timeout_secs`. Slow LAN/ephemeral GPUs (`NYX`, `1070`, `colab`
+/// at ~12-25 tok/s) automatically receive 240-300s while fast cloud nodes stay at 120s.
+fn auto_attempt_timeout_secs(
+    explicit: Option<u64>,
+    is_cloud: bool,
+    measured_tok_s: Option<f64>,
+    max_tokens: u64,
+) -> u64 {
+    if let Some(t) = explicit {
+        return t.clamp(MIN_ATTEMPT_TIMEOUT_SECS, MAX_ATTEMPT_TIMEOUT_SECS);
+    }
+    if let Some(tps) = measured_tok_s
+        && tps.is_finite()
+        && tps > 0.5
+    {
+        let est_gen_secs = (max_tokens.min(6_144) as f64) / tps + 45.0;
+        if is_cloud && tps >= 80.0 {
+            return (est_gen_secs.round() as u64).clamp(90, 150);
+        }
+        if tps < 35.0 {
+            return (est_gen_secs.round() as u64).clamp(180, 300);
+        }
+        return (est_gen_secs.round() as u64).clamp(120, 240);
+    }
+    if is_cloud {
+        120
+    } else {
+        DEFAULT_ATTEMPT_TIMEOUT_SECS
+    }
+}
+
 /// Combines online local backend models, live remote/ephemeral/cloud nodes (including runtime
 /// mutations in `effective_config()`), and logged-in official CLI subscription bridges.
+/// Populates measured throughput (`bench_tok_s`) and prefers currently warm local GPU engines
+/// over cold competing engines sharing `"local"`.
 pub async fn collect_live_offers(state: &DaemonState) -> Vec<LiveModelOffer> {
     let mut offers: Vec<LiveModelOffer> = Vec::new();
     let eff_cfg = state.effective_config();
+
+    // Load trailing-10m decode tok/s + historical coding eval tok/s for auto-timeout scaling.
+    let (recent_node_tps, recent_model_tps) = {
+        let since_ms = now_epoch_ms().saturating_sub(600_000);
+        state
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.recent_decode_tps_by_node_and_model(since_ms).ok())
+            .unwrap_or_default()
+    };
+    let eval_tps_by_canon: HashMap<String, f64> = state
+        .coding_evals_response()
+        .summaries
+        .into_iter()
+        .filter(|s| s.avg_effective_tok_s > 0.5)
+        .map(|s| {
+            (
+                murmur_core::canonical_model_key(&s.model_id),
+                s.avg_effective_tok_s,
+            )
+        })
+        .collect();
+    let lookup_tps = |node: &str, model: &str| -> Option<f64> {
+        let canon = murmur_core::canonical_model_key(model);
+        recent_model_tps
+            .get(&canon)
+            .copied()
+            .or_else(|| recent_node_tps.get(&node.to_ascii_lowercase()).copied())
+            .or_else(|| eval_tps_by_canon.get(&canon).copied())
+    };
+
+    // Inspect currently Hot/Warm local GPU slots so auto-routing prefers the already-loaded
+    // local engine (`strata` vs `unsloth` vs `ollama`) instead of triggering a VRAM swap.
+    let warm_local_backends: HashSet<murmur_core::BackendKind> = {
+        let guard = state.latest_snapshot.read().await;
+        guard
+            .as_ref()
+            .map(|snap| {
+                snap.slots
+                    .iter()
+                    .filter(|sl| {
+                        sl.backend != murmur_core::BackendKind::Remote
+                            && matches!(
+                                sl.status,
+                                murmur_core::SlotResidencyStatus::Hot
+                                    | murmur_core::SlotResidencyStatus::Warm
+                            )
+                    })
+                    .map(|sl| sl.backend)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
 
     // 1. Local backends from prober snapshot
     let local_snap = state.prober.probe_all(&eff_cfg, false).await;
@@ -262,6 +350,9 @@ pub async fn collect_live_offers(state: &DaemonState) -> Vec<LiveModelOffer> {
         if !probe.online {
             continue;
         }
+        // If another local engine is currently Hot/Warm on the GPU, mark competing cold engines
+        // `loaded: false` so auto-routing avoids unnecessary VRAM swaps.
+        let is_warm = warm_local_backends.is_empty() || warm_local_backends.contains(&backend);
         for m in &probe.models {
             offers.push(LiveModelOffer {
                 node: "local".to_string(),
@@ -269,8 +360,8 @@ pub async fn collect_live_offers(state: &DaemonState) -> Vec<LiveModelOffer> {
                 asked_model: format!("{prefix}/{m}"),
                 is_cloud: false,
                 ephemeral: false,
-                loaded: true,
-                bench_tok_s: None,
+                loaded: is_warm,
+                bench_tok_s: lookup_tps("local", m),
             });
         }
     }
@@ -294,7 +385,7 @@ pub async fn collect_live_offers(state: &DaemonState) -> Vec<LiveModelOffer> {
                 is_cloud,
                 ephemeral: node.ephemeral,
                 loaded: true,
-                bench_tok_s: None,
+                bench_tok_s: lookup_tps(&node.name, m),
             });
         }
     }
@@ -573,10 +664,6 @@ pub async fn run_orchestrate_file_tracked(
     );
 
     let max_attempts = (req.retries.unwrap_or(DEFAULT_RETRIES) + 1).min(MAX_ATTEMPTS);
-    let attempt_timeout_secs = req
-        .timeout_secs
-        .unwrap_or(DEFAULT_ATTEMPT_TIMEOUT_SECS)
-        .clamp(MIN_ATTEMPT_TIMEOUT_SECS, MAX_ATTEMPT_TIMEOUT_SECS);
 
     let mut history: Vec<OrchestrateAttemptSummary> = Vec::new();
     let mut final_ok = false;
@@ -665,6 +752,12 @@ pub async fn run_orchestrate_file_tracked(
         last_no_think = effective_no_think;
 
         let max_tokens = current_max_tokens;
+        let attempt_timeout_secs = auto_attempt_timeout_secs(
+            req.timeout_secs,
+            candidate.is_cloud,
+            candidate.avg_tok_s,
+            max_tokens,
+        );
         let system_prompt = if !effective_no_think && max_tokens <= 8192 {
             format!(
                 "{base_system_prompt}\n\nKeep internal reasoning concise (<25% of token budget) so you always emit the complete final code block."
@@ -2526,5 +2619,20 @@ mod tests {
         };
         let usr = build_user_prompt(&req, &root, None, false, None, None);
         assert!(usr.contains("__main__"));
+    }
+
+    #[test]
+    fn test_auto_attempt_timeout_secs_scales_by_speed() {
+        // Explicit override always wins (clamped 15..=600)
+        assert_eq!(auto_attempt_timeout_secs(Some(240), true, Some(200.0), 4096), 240);
+        // Fast cloud model (nous ~220 tok/s) -> concise 90-120s timeout
+        let fast_cloud = auto_attempt_timeout_secs(None, true, Some(220.0), 4096);
+        assert!((90..=150).contains(&fast_cloud), "fast_cloud={fast_cloud}");
+        // Slow LAN GPU (NYX ~18 tok/s) -> auto-scaled ~240-300s (no 150s cliff!)
+        let nyx = auto_attempt_timeout_secs(None, false, Some(18.0), 4096);
+        assert!((220..=300).contains(&nyx), "nyx={nyx}");
+        // Throttled Colab (~10 tok/s) -> capped at 300s
+        let colab = auto_attempt_timeout_secs(None, true, Some(10.0), 4096);
+        assert_eq!(colab, 300);
     }
 }

@@ -43,6 +43,7 @@ const BYTES_PER_TOKEN_ESTIMATE: f64 = 3.6;
 const HIVE_MAX_RUNS: usize = 64;
 const HIVE_TERMINAL_TTL_MS: i64 = 120_000;
 const HIVE_ORCH_STALE_IDLE_MS: i64 = 90_000;
+const HIVE_STALE_SILENT_RUN_TTL_MS: i64 = 1_800_000;
 const HIVE_PREVIEW_TAIL_BYTES: usize = 6000;
 const HIVE_PROMPT_PREVIEW_BYTES: usize = 4096;
 const HIVE_SYSTEM_PREVIEW_BYTES: usize = 2048;
@@ -1226,6 +1227,19 @@ impl SwarmTracker {
     fn prune(&mut self, now_ms: i64) {
         self.runs.retain(|_, run| {
             if !run.phase.is_terminal() {
+                // Safety net: expire completely silent Prompting ghost runs (0 tokens, 0 output)
+                // after 30 minutes so abandoned synthetic subagent dispatches never haunt Swarm.
+                let is_silent_prompting = run.phase == SwarmPhase::Prompting
+                    && run.completion_tokens == 0
+                    && run.reasoning_tokens == 0
+                    && run.decode_tps == 0.0
+                    && run.output_preview.is_empty()
+                    && run.thinking_preview.is_empty();
+                if is_silent_prompting
+                    && now_ms.saturating_sub(run.started_at_ms) > HIVE_STALE_SILENT_RUN_TTL_MS
+                {
+                    return false;
+                }
                 return true;
             }
             let terminal_ts = run.ended_at_ms.unwrap_or(run.started_at_ms);
@@ -2352,6 +2366,49 @@ impl DaemonState {
             .lock()
             .ok()
             .and_then(|mut m| m.remove(key))
+    }
+
+    /// Close orphaned MCP `report_status(subagent_event="start")` runs owned by `orchestrator`
+    /// when that orchestrator explicitly reports `status: "idle"`.
+    pub fn reconcile_idle_mcp_subagents(&self, orchestrator: &str, now_ms: i64) -> usize {
+        let mut closed: Vec<SwarmEvent> = Vec::new();
+        if let Ok(mut ext) = self.external_subagents.lock() {
+            let stale_keys: Vec<String> = ext
+                .iter()
+                .filter(|(k, v)| {
+                    k.starts_with("mcp-sub:")
+                        && v.parent_orch.eq_ignore_ascii_case(orchestrator)
+                        && now_ms.saturating_sub(v.last_activity_ms) >= 10_000
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in stale_keys {
+                if let Some(sub) = ext.remove(&k) {
+                    closed.push(SwarmEvent::Complete {
+                        ts_ms: now_ms,
+                        request_id: sub.request_id,
+                        correlation_id: None,
+                        node: sub.node,
+                        model: sub.model,
+                        ok: true,
+                        status_code: 200,
+                        latency_ms: (now_ms - sub.started_at_ms).max(0) as f64,
+                        ttft_ms: None,
+                        decode_tps: 0.0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        reasoning_tokens: 0,
+                        error: None,
+                        trace_id: None,
+                    });
+                }
+            }
+        }
+        let count = closed.len();
+        for ev in closed {
+            self.record_swarm_event(ev);
+        }
+        count
     }
 
     /// Watchdog that cleanly closes stale background subagent Pods/Petals (e.g. if a CLI
@@ -3818,6 +3875,67 @@ mod tests {
         assert!(
             state2.get_task("ext-daemon-arena-1").is_none(),
             "external shell daemon tasks must NOT resurrect as stale ghosts after restart"
+        );
+    }
+
+    #[test]
+    fn silent_prompting_ghost_run_prunes_after_30m_and_idle_reconciles_mcp_subagents() {
+        let mut tracker = SwarmTracker::default();
+        let t0 = 1_700_000_000_000i64;
+        tracker.apply(
+            &SwarmEvent::Dispatch {
+                ts_ms: t0,
+                request_id: "ghost-sub-1".to_string(),
+                correlation_id: None,
+                parent_request_id: None,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                agent_name: Some("Wave M Researcher".to_string()),
+                node: "local".to_string(),
+                backend: BackendKind::Remote,
+                model: "unknown".to_string(),
+                asked_model: "unknown".to_string(),
+                task_type: None,
+                route_reason: None,
+                attempt: None,
+                prompt_preview: String::new(),
+                system_preview: None,
+                stream: false,
+                trace_id: None,
+                span_id: None,
+            },
+            t0,
+        );
+        // Alive at 10 minutes
+        assert_eq!(tracker.snapshot(t0 + 600_000).runs.len(), 1);
+        // Pruned past 30-minute silent ghost TTL
+        assert!(
+            tracker
+                .snapshot(t0 + HIVE_STALE_SILENT_RUN_TTL_MS + 1)
+                .runs
+                .is_empty()
+        );
+
+        // Idle reconciliation closes orphaned mcp-sub:* subagents owned by that orchestrator
+        let store = TelemetryStore::open_in_memory().unwrap();
+        let state = DaemonState::new(AppConfig::default(), store, TelemetryCollector::new());
+        state.register_external_subagent(
+            "mcp-sub:wave-m".to_string(),
+            ExternalSubagentEntry {
+                request_id: "wave-m".to_string(),
+                node: "local".to_string(),
+                model: "unknown".to_string(),
+                parent_orch: "Antigravity · FuzzerLLM".to_string(),
+                started_at_ms: t0,
+                last_activity_ms: t0,
+            },
+        );
+        assert_eq!(
+            state.reconcile_idle_mcp_subagents("Antigravity · FuzzerLLM", t0 + 20_000),
+            1
+        );
+        assert_eq!(
+            state.reconcile_idle_mcp_subagents("Antigravity · FuzzerLLM", t0 + 30_000),
+            0
         );
     }
 }

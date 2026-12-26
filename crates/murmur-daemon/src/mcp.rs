@@ -1302,6 +1302,7 @@ async fn handle_report_status(state: &Arc<DaemonState>, args: &Value) -> Value {
     // external shell commands (and daemon shell cards older than 5m) anchored to it
     // without touching armed recurring crons.
     if status.eq_ignore_ascii_case("idle") {
+        state.reconcile_idle_mcp_subagents(&orchestrator, ts_ms);
         for mut task in state.list_all_tasks() {
             if !task.is_external
                 || task.state != murmur_core::TaskOrbState::Running
@@ -1321,11 +1322,25 @@ async fn handle_report_status(state: &Arc<DaemonState>, args: &Value) -> Value {
         }
     }
 
-    // Emit subagent lifecycle events
+    // Emit subagent lifecycle events (and register in external_subagents watchdog so abandoned
+    // report_status starts expire cleanly instead of haunting Swarm for hours).
     if let Some(ref event) = subagent_event {
         let sub_id = subagent_id.clone().unwrap_or_else(|| "sub-unknown".to_string());
+        let sub_key = format!("mcp-sub:{sub_id}");
         match event.as_str() {
             "start" => {
+                let model_val = model.clone().unwrap_or_else(|| "unknown".to_string());
+                state.register_external_subagent(
+                    sub_key,
+                    crate::state::ExternalSubagentEntry {
+                        request_id: sub_id.clone(),
+                        node: node.clone(),
+                        model: model_val.clone(),
+                        parent_orch: orchestrator.clone(),
+                        started_at_ms: ts_ms,
+                        last_activity_ms: ts_ms,
+                    },
+                );
                 let dispatch = SwarmEvent::Dispatch {
                     ts_ms,
                     request_id: sub_id.clone(),
@@ -1335,8 +1350,8 @@ async fn handle_report_status(state: &Arc<DaemonState>, args: &Value) -> Value {
                     agent_name: subagent_name.clone(),
                     node: node.clone(),
                     backend: BackendKind::Remote,
-                    model: model.clone().unwrap_or_else(|| "unknown".to_string()),
-                    asked_model: model.clone().unwrap_or_else(|| "unknown".to_string()),
+                    model: model_val.clone(),
+                    asked_model: model_val,
                     task_type: None,
                     route_reason: None,
                     attempt: None,
@@ -1349,6 +1364,7 @@ async fn handle_report_status(state: &Arc<DaemonState>, args: &Value) -> Value {
                 state.record_swarm_event(dispatch);
             }
             "complete" => {
+                state.complete_external_subagent(&sub_key);
                 let complete = SwarmEvent::Complete {
                     ts_ms,
                     request_id: sub_id.clone(),
