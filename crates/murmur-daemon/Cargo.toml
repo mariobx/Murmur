@@ -22,6 +22,8 @@ web-ui = []
 [dependencies]
 murmur-core.workspace = true
 axum.workspace = true
+getrandom = "0.4"
+sha2 = "0.10"
 tokio.workspace = true
 reqwest.workspace = true
 tower-http.workspace = true
