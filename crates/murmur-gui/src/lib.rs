@@ -17,6 +17,7 @@ pub mod cli;
 pub mod client;
 pub mod fleet_strip;
 pub mod platform;
+pub mod requests;
 pub mod tabs;
 pub mod theme;
 pub mod wizard;
