@@ -2958,6 +2958,8 @@ fn capture_antigravity_external_task_orb(
             if prompt_matches || has_tag {
                 task.run_count = task.run_count.saturating_add(1);
                 task.last_run_at_ms = Some(now_ms);
+                task.last_ok = Some(true);
+                task.last_output = "heartbeat observed".to_string();
                 task.updated_at_ms = now_ms;
                 if let Some(ref expr) = task.cron_expr {
                     task.next_run_at_ms = murmur_core::compute_next_run_ms(expr, now_ms).ok();
@@ -3483,6 +3485,7 @@ mod tests {
 
         let pulsed = state.get_task("ext-sched-sched-42").expect("task still exists");
         assert_eq!(pulsed.run_count, 1);
+        assert_eq!(pulsed.last_output, "heartbeat observed");
         assert!(pulsed.last_run_at_ms.is_some());
 
         // 3. PreToolUse(manage_task kill) -> Killed

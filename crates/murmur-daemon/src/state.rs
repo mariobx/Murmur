@@ -2052,9 +2052,13 @@ impl DaemonState {
     /// Advances overdue external hook-observed cron schedules to their next fire window,
     /// transitions expired external one-shot timers (`schedule(DurationSeconds=...)`) to `Done`
     /// after a 15-second grace window so they do not stay `Armed` forever with negative
-    /// countdowns, and prunes stale terminal ephemeral external tasks from memory.
+    /// countdowns, expires external crons that miss 2 consecutive scheduled ticks without a
+    /// real `PreInvocation` heartbeat (for example after being cancelled via a mismatched task ID),
+    /// and prunes stale terminal ephemeral external tasks from memory.
     pub fn reconcile_external_scheduled_tasks(&self, now_ms: i64) -> usize {
         const EXTERNAL_SCHEDULE_FIRE_GRACE_MS: i64 = 15_000;
+        const EXTERNAL_CRON_HEARTBEAT_GRACE_MS: i64 = 300_000;
+        const EXTERNAL_CRON_MAX_MISSED_TICKS: u32 = 2;
         const TERMINAL_EPHEMERAL_TASK_GC_MS: i64 = 60_000;
 
         let due_external: Vec<ScheduledTaskRecord> = {
@@ -2062,19 +2066,25 @@ impl DaemonState {
                 return 0;
             };
             ext.retain(|_, t| {
-                !(t.ephemeral_oneshot
-                    && matches!(
-                        t.state,
-                        TaskOrbState::Done | TaskOrbState::Failed | TaskOrbState::Killed
-                    )
-                    && now_ms.saturating_sub(t.updated_at_ms) > TERMINAL_EPHEMERAL_TASK_GC_MS)
+                let stale_killed = t.state == TaskOrbState::Killed
+                    && now_ms.saturating_sub(t.updated_at_ms) > TERMINAL_EPHEMERAL_TASK_GC_MS;
+                let stale_ephemeral = t.ephemeral_oneshot
+                    && matches!(t.state, TaskOrbState::Done | TaskOrbState::Failed)
+                    && now_ms.saturating_sub(t.updated_at_ms) > TERMINAL_EPHEMERAL_TASK_GC_MS;
+                !(stale_killed || stale_ephemeral)
             });
             ext.values()
                 .filter(|t| {
-                    t.is_external
-                        && t.state == TaskOrbState::Armed
-                        && t.next_run_at_ms
-                            .is_some_and(|n| now_ms >= n.saturating_add(EXTERNAL_SCHEDULE_FIRE_GRACE_MS))
+                    if !t.is_external || t.state != TaskOrbState::Armed {
+                        return false;
+                    }
+                    let grace = if t.trigger_kind == TaskTriggerKind::Cron {
+                        EXTERNAL_CRON_HEARTBEAT_GRACE_MS
+                    } else {
+                        EXTERNAL_SCHEDULE_FIRE_GRACE_MS
+                    };
+                    t.next_run_at_ms
+                        .is_some_and(|n| now_ms >= n.saturating_add(grace))
                 })
                 .cloned()
                 .collect()
@@ -2095,11 +2105,24 @@ impl DaemonState {
                 && let Some(ref expr) = task.cron_expr
                 && let Ok(next_ms) = compute_next_run_ms(expr, now_ms)
             {
-                task.last_run_at_ms = task.next_run_at_ms;
-                task.run_count = task.run_count.saturating_add(1);
-                task.next_run_at_ms = Some(next_ms);
-                task.updated_at_ms = now_ms;
-                self.upsert_scheduled_task(&task, true);
+                let prev_missed = task
+                    .last_output
+                    .strip_prefix("missed:")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let missed = prev_missed.saturating_add(1);
+                if missed >= EXTERNAL_CRON_MAX_MISSED_TICKS {
+                    task.state = TaskOrbState::Killed;
+                    task.last_output = format!("expired after {missed} missed ticks");
+                    task.next_run_at_ms = None;
+                    task.updated_at_ms = now_ms;
+                    self.upsert_scheduled_task(&task, false);
+                } else {
+                    task.last_output = format!("missed:{missed}");
+                    task.next_run_at_ms = Some(next_ms);
+                    task.updated_at_ms = now_ms;
+                    self.upsert_scheduled_task(&task, false);
+                }
                 updated += 1;
             }
         }
@@ -4933,7 +4956,8 @@ mod tests {
 
         let hourly = state.get_task("ext-sched-hourly").unwrap();
         assert_eq!(hourly.state, TaskOrbState::Armed);
-        assert_eq!(hourly.run_count, 1);
+        assert_eq!(hourly.run_count, 0, "missed tick must not fabricate run_count");
+        assert_eq!(hourly.last_output, "missed:1");
         assert!(
             hourly.next_run_at_ms.is_some_and(|n| n > now),
             "overdue external cron next_run_at_ms must roll forward past now"
@@ -4942,6 +4966,12 @@ mod tests {
         let future = state.get_task("ext-sched-future").unwrap();
         assert_eq!(future.state, TaskOrbState::Armed);
         assert_eq!(future.run_count, 0);
+
+        // A second consecutive missed tick expires the abandoned external cron cleanly.
+        let later = hourly.next_run_at_ms.unwrap() + 301_000;
+        let _ = state.reconcile_external_scheduled_tasks(later);
+        let expired = state.get_task("ext-sched-hourly").unwrap();
+        assert_eq!(expired.state, TaskOrbState::Killed);
 
         assert!(
             state.get_task("ext-cmd-old").is_none(),
