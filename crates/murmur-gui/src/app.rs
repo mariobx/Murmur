@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// UI ARCHITECTURE RULE (STRICT): All top-level navigation, panels, overlays, and future tabs
+// (including ACP support) MUST be rendered exclusively with `rust-glass` (`rust_glass::prelude::*`)
+// and the shared obsidian liquid-glass theme helpers in `crate::theme`. Do NOT bypass `rust-glass`.
 
 use std::collections::BTreeMap;
 

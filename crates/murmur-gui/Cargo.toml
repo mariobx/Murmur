@@ -1,3 +1,8 @@
+# UI ARCHITECTURE RULE (STRICT):
+# All Murmur UI (desktop, web/WASM, and any new tabs/panels such as ACP) MUST be built
+# exclusively with `rust-glass` (`rust_glass` / `rust-glass-web`). Do NOT introduce alternate
+# Rust UI frameworks (egui, iced, slint, dioxus, leptos, tauri) or HTML/CSS/JS/React frontends.
+
 [package]
 name = "murmur-gui"
 version.workspace = true

@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+//! Murmur GUI crate.
+//!
+//! UI ARCHITECTURE RULE (STRICT): Every view, tab, modal, inspector, and new feature UI
+//! (including ACP and web/WASM views) MUST be built exclusively with `rust-glass`.
+//! Do NOT add alternate UI toolkits or separate HTML/JS/React frontends.
 
 #[cfg(target_arch = "wasm32")]
 extern crate rust_glass_web as rust_glass;
