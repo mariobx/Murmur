@@ -14,9 +14,8 @@ use murmur_core::{
     TaskActionKind, TaskOrbState, TaskTriggerKind, MURMUR_HDR_AGENT, MURMUR_HDR_ORCHESTRATOR,
     MURMUR_HDR_PARENT,
 };
-use tokio::process::Command;
 use tokio::sync::watch;
-use tokio::time::{interval, timeout};
+use tokio::time::interval;
 
 use crate::orchestrator::signatures::resolve_workspace_root;
 use crate::orchestrator::worker::run_orchestrate_file;
@@ -232,34 +231,7 @@ async fn run_shell_command(cmd: &str, cwd: &Path, run_timeout: Duration) -> (boo
     if cmd.trim().is_empty() {
         return (false, "empty shell command".to_string());
     }
-    let fut = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(cwd)
-        .output();
-
-    match timeout(run_timeout, fut).await {
-        Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let mut combined = String::new();
-            if !stdout.is_empty() {
-                combined.push_str(&stdout);
-            }
-            if !stderr.is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(&stderr);
-            }
-            (output.status.success(), combined)
-        }
-        Ok(Err(e)) => (false, format!("failed to spawn shell command: {e}")),
-        Err(_) => (
-            false,
-            format!("command timed out after {}s", run_timeout.as_secs()),
-        ),
-    }
+    crate::orchestrator::worker::run_cmd_with_timeout(cmd, cwd, run_timeout.as_secs()).await
 }
 
 async fn run_model_prompt(

@@ -2322,15 +2322,54 @@ fn write_atomic(target_path: &Path, content: &str) -> std::io::Result<()> {
     write_atomic_bytes(target_path, content.as_bytes())
 }
 
+/// Kills a shell command and everything it started, unless it finished first. Dropping it covers
+/// both timeouts and cancelled jobs.
+#[cfg(unix)]
+struct KillGroup(Option<rustix::process::Pid>);
+
+#[cfg(unix)]
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+}
+
 /// Run a shell command inside `workspace_root` with timeout.
-async fn run_cmd_with_timeout(cmd: &str, workspace_root: &Path, timeout_secs: u64) -> (bool, String) {
-    let fut = Command::new("sh")
+pub(crate) async fn run_cmd_with_timeout(
+    cmd: &str,
+    workspace_root: &Path,
+    timeout_secs: u64,
+) -> (bool, String) {
+    let mut command = Command::new("sh");
+    command
         .arg("-c")
         .arg(cmd)
         .current_dir(workspace_root)
-        .output();
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return (false, format!("failed to spawn command: {e}")),
+    };
+    #[cfg(unix)]
+    let mut group = KillGroup(
+        child
+            .id()
+            .and_then(|id| rustix::process::Pid::from_raw(id as i32)),
+    );
 
-    match timeout(Duration::from_secs(timeout_secs), fut).await {
+    let result = timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await;
+    #[cfg(unix)]
+    if result.is_ok() {
+        group.0 = None;
+    }
+    match result {
         Ok(Ok(output)) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2346,7 +2385,7 @@ async fn run_cmd_with_timeout(cmd: &str, workspace_root: &Path, timeout_secs: u6
             }
             (output.status.success(), combined)
         }
-        Ok(Err(e)) => (false, format!("failed to spawn command: {e}")),
+        Ok(Err(e)) => (false, format!("failed to run command: {e}")),
         Err(_) => (false, format!("command timed out after {timeout_secs}s")),
     }
 }
@@ -2390,6 +2429,19 @@ mod tests {
         let (ok2, out2) = run_verify_cmd("echo bad-verify >&2; exit 2", &dir).await;
         assert!(!ok2);
         assert!(out2.contains("bad-verify"));
+    }
+
+    #[tokio::test]
+    async fn timed_out_commands_stop_with_their_children() {
+        let dir = std::env::temp_dir().join(format!("murmur_timeout_{}", now_epoch_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The subshell stands in for a test program started by the command.
+        let (ok, out) = run_cmd_with_timeout("(sleep 2; touch survived); true", &dir, 1).await;
+        assert!(!ok);
+        assert_eq!(out, "command timed out after 1s");
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert!(!dir.join("survived").exists(), "the command kept running");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
