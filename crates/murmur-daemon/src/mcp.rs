@@ -39,8 +39,9 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             "model": { "type": "string" },
             "api_from": { "type": "array", "items": { "type": "string" } },
             "context_files": { "type": "array", "items": { "type": "string" } },
-            "post_write_cmd": { "type": "string", "description": "Optional non-fatal auto-formatter/linter run after write and before verify_cmd." },
+            "post_write_cmd": { "type": "string", "description": "Optional non-fatal auto-formatter/linter (alias: auto_format_cmd) run after write and before verify_cmd." },
             "verify_cmd": { "type": "string" },
+            "require_nonzero_tests": { "type": "boolean", "default": false, "description": "Fail verify if cargo test / pytest exits 0 with 0 matched tests." },
             "retries": { "type": "integer", "default": 2 },
             "no_think": { "type": "boolean" },
             "markdown": { "type": "boolean", "default": false },
@@ -189,8 +190,9 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "model": { "type": "string" },
                     "api_from": { "type": "array", "items": { "type": "string" } },
                     "context_files": { "type": "array", "items": { "type": "string" } },
-                    "post_write_cmd": { "type": "string", "description": "Optional non-fatal formatter/auto-fixer run after write and before verify_cmd." },
+                    "post_write_cmd": { "type": "string", "description": "Optional non-fatal formatter/auto-fixer (alias: auto_format_cmd) run after write and before verify_cmd." },
                     "verify_cmd": { "type": "string" },
+                    "require_nonzero_tests": { "type": "boolean", "default": false, "description": "Fail verify if cargo test / pytest exits 0 with 0 matched tests." },
                     "retries": { "type": "integer", "default": 2 },
                     "no_think": { "type": "boolean" },
                     "markdown": { "type": "boolean", "default": false },
@@ -654,6 +656,18 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
         })
         .collect();
 
+    let (recent_node_tps, recent_model_tps) = if compact {
+        let since_ms = now_epoch_ms().saturating_sub(600_000);
+        state
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.recent_decode_tps_by_node_and_model(since_ms).ok())
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+
     let remote_nodes: Vec<Value> = snapshot
         .remote_nodes
         .iter()
@@ -677,6 +691,9 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
                     "total_models": allowed_models.len(),
                     "models": models,
                 });
+                if let Some(rtps) = recent_node_tps.get(&n.name.to_ascii_lowercase()) {
+                    entry["recent_tok_s"] = json!((rtps * 10.0).round() / 10.0);
+                }
                 if truncated {
                     entry["truncated"] = json!(true);
                 }
@@ -701,13 +718,18 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
             .iter()
             .take(15)
             .map(|s| {
-                json!({
+                let mut row = json!({
                     "model_id": s.model_id,
                     "runs": s.runs,
                     "attempt_1_pass_rate": (s.attempt_1_pass_rate * 100.0).round() / 100.0,
                     "final_pass_rate": (s.final_pass_rate * 100.0).round() / 100.0,
                     "avg_tok_s": (s.avg_effective_tok_s * 10.0).round() / 10.0,
-                })
+                });
+                let canon = murmur_core::canonical_model_key(&s.model_id);
+                if let Some(rtps) = recent_model_tps.get(&canon) {
+                    row["recent_tok_s"] = json!((rtps * 10.0).round() / 10.0);
+                }
+                row
             })
             .collect();
         json!({

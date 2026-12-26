@@ -294,9 +294,12 @@ pub struct OrchestrateFileRequest {
     /// Context files.
     pub context_files: Vec<String>,
     /// Optional non-fatal formatter/auto-fixer command run after write and before `verify_cmd`.
+    #[serde(alias = "auto_format_cmd")]
     pub post_write_cmd: Option<String>,
     /// Verification command override.
     pub verify_cmd: Option<String>,
+    /// Fail verification if `cargo test`/`pytest` exits 0 with 0 matched tests (default false).
+    pub require_nonzero_tests: bool,
     /// Retry count.
     pub retries: Option<u32>,
     /// Whether to disable thinking.
@@ -318,6 +321,7 @@ pub struct OrchestrateFileRequest {
     /// Optional per-attempt timeout in seconds (clamped 15..=600, default 150).
     pub timeout_secs: Option<u64>,
     /// File editing mode (`"full"` default or `"patch"` for surgical SEARCH/REPLACE blocks).
+    #[serde(alias = "mode")]
     pub edit_mode: OrchestrateEditMode,
     /// Allow shrinking an existing >100-line file by >60% (disables destructive stub-overwrite guard).
     pub allow_shrink: bool,
@@ -342,6 +346,7 @@ impl Default for OrchestrateFileRequest {
             context_files: Vec::new(),
             post_write_cmd: None,
             verify_cmd: None,
+            require_nonzero_tests: false,
             retries: None,
             no_think: None,
             markdown: false,

@@ -207,13 +207,14 @@ impl OrchestrateJobRegistry {
         job_id
     }
 
-    /// Spawn every task in an `OrchestrateBatchRequest` asynchronously with node-aware
-    /// concurrency limits, returning all `job_id`s immediately.
-    pub async fn spawn_batch_jobs(
+    /// Spawn every task in an `OrchestrateBatchRequest` with node-aware concurrency limits,
+    /// registering every task in this registry and returning both `job_id`s and `JoinHandle`s
+    /// so both async (`background=true`) and sync (`background=false`) batches stay inspectable.
+    pub async fn spawn_batch_jobs_with_handles(
         &self,
         state: Arc<DaemonState>,
-        req: OrchestrateBatchRequest,
-    ) -> Vec<String> {
+        req: &OrchestrateBatchRequest,
+    ) -> (Vec<String>, Vec<tokio::task::JoinHandle<OrchestrateFileResponse>>) {
         let max_parallel = req
             .max_parallel
             .unwrap_or(crate::orchestrator::worker::DEFAULT_BATCH_PARALLEL)
@@ -224,7 +225,8 @@ impl OrchestrateJobRegistry {
         );
 
         let mut job_ids = Vec::with_capacity(req.tasks.len());
-        for mut task in req.tasks {
+        let mut handles = Vec::with_capacity(req.tasks.len());
+        for mut task in req.tasks.clone() {
             task.background = false;
             if task.workspace.trim().is_empty() {
                 task.workspace = req.workspace.clone();
@@ -244,10 +246,23 @@ impl OrchestrateJobRegistry {
                     Some(jid_task.clone()),
                 )
                 .await;
-                state_task.orchestrate_jobs.complete_job(&jid_task, resp);
+                state_task.orchestrate_jobs.complete_job(&jid_task, resp.clone());
+                resp
             });
             self.set_abort_handle(&job_id, handle.abort_handle());
+            handles.push(handle);
         }
+        (job_ids, handles)
+    }
+
+    /// Spawn every task in an `OrchestrateBatchRequest` asynchronously with node-aware
+    /// concurrency limits, returning all `job_id`s immediately.
+    pub async fn spawn_batch_jobs(
+        &self,
+        state: Arc<DaemonState>,
+        req: OrchestrateBatchRequest,
+    ) -> Vec<String> {
+        let (job_ids, _handles) = self.spawn_batch_jobs_with_handles(state, &req).await;
         job_ids
     }
 

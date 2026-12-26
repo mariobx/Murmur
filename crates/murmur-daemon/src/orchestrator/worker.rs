@@ -156,8 +156,40 @@ fn is_thinking_native_model(model: &str) -> bool {
         || lower.starts_with("k3")
         || lower.contains("qwen3.5")
         || lower.contains("qwen3.8")
+        || lower.contains("gemma4")
         || lower.contains("deepseek-r1")
         || lower.contains("qwq")
+}
+
+/// Detect when `cargo test` or `pytest` exited 0 without actually executing any tests
+/// (e.g. a new Rust module was never declared in `lib.rs` so `cargo test <filter>` matched 0).
+fn detect_zero_tests_matched(cmd: &str, output: &str) -> bool {
+    let cmd_l = cmd.to_ascii_lowercase();
+    if cmd_l.contains("cargo test") {
+        let mut saw_result = false;
+        let mut total_passed = 0u64;
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("test result:") {
+                saw_result = true;
+                for token_pair in rest.split(';') {
+                    let parts: Vec<&str> = token_pair.split_whitespace().collect();
+                    if let Some(pos) = parts.iter().position(|&p| p == "passed")
+                        && pos > 0
+                        && let Ok(n) = parts[pos - 1].parse::<u64>()
+                    {
+                        total_passed += n;
+                    }
+                }
+            }
+        }
+        return saw_result && total_passed == 0;
+    }
+    if cmd_l.contains("pytest") {
+        let out_l = output.to_ascii_lowercase();
+        return out_l.contains("collected 0 items") || out_l.contains("no tests ran");
+    }
+    false
 }
 
 /// Read a file, returning its content truncated to `MAX_FILE_BYTES`.
@@ -564,6 +596,7 @@ pub async fn run_orchestrate_file_tracked(
     let mut blacklisted_models: HashSet<(String, String)> = HashSet::new();
     let mut forced_no_think: HashSet<(String, String)> = HashSet::new();
     let mut allow_think_fallback: HashSet<(String, String)> = HashSet::new();
+    let mut observed_reasoning: HashSet<(String, String)> = HashSet::new();
     let mut stall_counts: HashMap<(String, String), u32> = HashMap::new();
     let mut rr_cursor: usize = 0;
 
@@ -652,6 +685,9 @@ pub async fn run_orchestrate_file_tracked(
         match call_result {
             Ok(response) => {
                 had_non_perm_attempt = true;
+                if response.reasoning_chars > 0 {
+                    observed_reasoning.insert(model_key.clone());
+                }
                 total_prompt_tokens += response.prompt_tokens;
                 total_completion_tokens += response.completion_tokens;
 
@@ -708,6 +744,7 @@ pub async fn run_orchestrate_file_tracked(
                             if !effective_no_think
                                 && req.no_think != Some(false)
                                 && !is_thinking_native_model(&final_model)
+                                && !observed_reasoning.contains(&model_key)
                                 && !allow_think_fallback.contains(&model_key)
                             {
                                 forced_no_think.insert(model_key);
@@ -755,7 +792,7 @@ pub async fn run_orchestrate_file_tracked(
                     }
                 }
 
-                let (verify_passed, verify_output) = if let Some(ref cmd) = verify_cmd {
+                let (mut verify_passed, mut verify_output) = if let Some(ref cmd) = verify_cmd {
                     update_job(&node, &model, attempt + 1, "verifying", code.len(), 0);
                     emit_pulse(
                         &state,
@@ -770,6 +807,21 @@ pub async fn run_orchestrate_file_tracked(
                 } else {
                     (true, String::new())
                 };
+
+                if verify_passed
+                    && let Some(ref cmd) = verify_cmd
+                    && detect_zero_tests_matched(cmd, &verify_output)
+                {
+                    if req.require_nonzero_tests {
+                        verify_passed = false;
+                        verify_output.push_str(
+                            "\nverify failed: test command exited 0 but matched 0 tests (require_nonzero_tests=true); check module declarations or test filter",
+                        );
+                    } else {
+                        verify_output
+                            .push_str("\n[warning: verify_cmd exited 0 but ran 0 matching tests]");
+                    }
+                }
 
                 if verify_passed {
                     final_verify_output = truncate_head_tail(
@@ -871,6 +923,7 @@ pub async fn run_orchestrate_file_tracked(
                             }
                         } else if req.no_think != Some(false)
                             && !is_thinking_native_model(&model)
+                            && !observed_reasoning.contains(&model_key)
                             && !forced_no_think.contains(&model_key)
                             && !allow_think_fallback.contains(&model_key)
                         {
@@ -1142,31 +1195,17 @@ impl BatchConcurrencyLimiter {
 }
 
 /// Dispatches tasks in parallel across physical nodes (1 per physical GPU, concurrent cloud).
+/// Also registers every task in `state.orchestrate_jobs` so callers can inspect or cancel runs
+/// even if a synchronous MCP client call times out.
 pub async fn run_orchestrate_batch(
     state: Arc<DaemonState>,
     req: OrchestrateBatchRequest,
 ) -> OrchestrateBatchResponse {
-    let max_parallel = req
-        .max_parallel
-        .unwrap_or(DEFAULT_BATCH_PARALLEL)
-        .clamp(1, MAX_BATCH_PARALLEL);
-    let limiter = Arc::new(BatchConcurrencyLimiter::from_state(&state, max_parallel).await);
     let workspace_default = req.workspace.clone();
-
-    let mut handles = Vec::with_capacity(req.tasks.len());
-
-    for mut task in req.tasks {
-        if task.workspace.trim().is_empty() {
-            task.workspace = workspace_default.clone();
-        }
-        let state = Arc::clone(&state);
-        let limiter = Arc::clone(&limiter);
-
-        handles.push(tokio::spawn(async move {
-            let _guards = limiter.acquire_for_task(&task).await;
-            run_orchestrate_file(state, task).await
-        }));
-    }
+    let (_job_ids, handles) = state
+        .orchestrate_jobs
+        .spawn_batch_jobs_with_handles(Arc::clone(&state), &req)
+        .await;
 
     let mut results = Vec::with_capacity(handles.len());
     for handle in handles {
@@ -1341,6 +1380,7 @@ struct ModelCallResult {
     content: String,
     prompt_tokens: u64,
     completion_tokens: u64,
+    reasoning_chars: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1644,6 +1684,7 @@ fn parse_loopback_text_response(text: &str) -> Result<ModelCallResult, String> {
             content: tracker.content,
             prompt_tokens: tracker.prompt_tokens,
             completion_tokens,
+            reasoning_chars: tracker.reasoning_chars,
         });
     }
 
@@ -1654,6 +1695,11 @@ fn parse_loopback_text_response(text: &str) -> Result<ModelCallResult, String> {
         .as_str()
         .unwrap_or_default()
         .to_string();
+    let reasoning_chars = json["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .or_else(|| json["choices"][0]["message"]["reasoning"].as_str())
+        .map(str::len)
+        .unwrap_or(0);
     let prompt_tokens = json["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
     let completion_tokens = json["usage"]["completion_tokens"].as_u64().unwrap_or(0);
 
@@ -1661,6 +1707,7 @@ fn parse_loopback_text_response(text: &str) -> Result<ModelCallResult, String> {
         content,
         prompt_tokens,
         completion_tokens,
+        reasoning_chars,
     })
 }
 
@@ -1910,6 +1957,7 @@ async fn call_loopback(
             content: tracker.content,
             prompt_tokens: tracker.prompt_tokens,
             completion_tokens,
+            reasoning_chars: tracker.reasoning_chars,
         });
     }
 
@@ -1960,6 +2008,7 @@ async fn call_cli_bridge(
         content: out.content,
         prompt_tokens: out.prompt_tokens,
         completion_tokens: out.completion_tokens,
+        reasoning_chars: 0,
     })
 }
 
@@ -2344,7 +2393,20 @@ mod tests {
             "angjelo-3090ti/qwen3.8-27b-coder390:latest"
         ));
         assert!(is_thinking_native_model("1070/qwen3.5:9b"));
+        assert!(is_thinking_native_model("1070/gemma4:e4b"));
         assert!(!is_thinking_native_model("unsloth/Ornith-1.5-35B-A3B"));
         assert!(!is_thinking_native_model("NYX/gemma-4-26B-A4B-it"));
+    }
+
+    #[test]
+    fn test_detect_zero_tests_matched() {
+        let cargo_zero = "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 195 filtered out; finished in 0.00s\n";
+        assert!(detect_zero_tests_matched("cargo test -p arena-runner foo", cargo_zero));
+
+        let cargo_nonzero = "running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 filtered out;\n";
+        assert!(!detect_zero_tests_matched("cargo test -p arena-runner foo", cargo_nonzero));
+
+        assert!(detect_zero_tests_matched("pytest -k missing", "collected 0 items\nno tests ran in 0.01s"));
+        assert!(!detect_zero_tests_matched("echo ok", cargo_zero));
     }
 }

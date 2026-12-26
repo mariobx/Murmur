@@ -773,6 +773,61 @@ impl TelemetryStore {
         })
     }
 
+    /// Returns trailing average `decode_tps` since `since_ms` keyed by `(node_lower, canonical_model_key)`
+    /// for live fleet throttling visibility in `list_fleet`.
+    pub fn recent_decode_tps_by_node_and_model(
+        &self,
+        since_ms: i64,
+    ) -> CoreResult<(
+        std::collections::HashMap<String, f64>,
+        std::collections::HashMap<String, f64>,
+    )> {
+        let mut by_node: std::collections::HashMap<String, (f64, usize)> =
+            std::collections::HashMap::new();
+        let mut by_model: std::collections::HashMap<String, (f64, usize)> =
+            std::collections::HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT node, model, decode_tps FROM llm_spans
+             WHERE started_at_ms >= ?1 AND status_ok = 1 AND decode_tps > 0.0",
+        )?;
+        let rows = stmt.query_map(params![since_ms], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (node, model, tps) = row?;
+            if !tps.is_finite() || tps <= 0.0 {
+                continue;
+            }
+            let n_key = node.trim().to_ascii_lowercase();
+            if !n_key.is_empty() {
+                let e = by_node.entry(n_key).or_insert((0.0, 0));
+                e.0 += tps;
+                e.1 += 1;
+            }
+            let m_key = crate::orchestrator::canonical_model_key(&model);
+            if !m_key.is_empty() {
+                let e = by_model.entry(m_key).or_insert((0.0, 0));
+                e.0 += tps;
+                e.1 += 1;
+            }
+        }
+        let node_avgs = by_node
+            .into_iter()
+            .filter(|(_, (_, c))| *c > 0)
+            .map(|(k, (s, c))| (k, s / c as f64))
+            .collect();
+        let model_avgs = by_model
+            .into_iter()
+            .filter(|(_, (_, c))| *c > 0)
+            .map(|(k, (s, c))| (k, s / c as f64))
+            .collect();
+        Ok((node_avgs, model_avgs))
+    }
+
     pub fn get_trace_detail(&self, trace_id: &str) -> CoreResult<Option<TraceDetailResponse>> {
         let sql = format!(
             "SELECT {SELECT_SPAN_COLUMNS} FROM llm_spans s

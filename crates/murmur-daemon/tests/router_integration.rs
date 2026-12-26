@@ -5963,4 +5963,27 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
             user_msg.len()
         );
     }
+
+    // 11. Verify synchronous orchestrate_batch tasks are ALSO tracked in orchestrate_jobs(list)
+    let (_, jobs_list_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_jobs",
+        json!({ "action": "list" }),
+    )
+    .await;
+    let jobs_list_json: Value =
+        serde_json::from_str(jobs_list_body["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    let tracked_targets: Vec<&str> = jobs_list_json["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|j| j["target"].as_str())
+        .collect();
+    assert!(
+        tracked_targets.contains(&"src/batch_out.rs"),
+        "sync orchestrate_batch tasks must appear in orchestrate_jobs(list): {jobs_list_json}"
+    );
 }
