@@ -61,6 +61,7 @@ const MAX_ATTEMPT_TIMEOUT_SECS: u64 = 600;
 /// and inter-chunk SSE stalls once tokens begin flowing.
 const MAX_TTFT_TIMEOUT_SECS: u64 = 120;
 const MAX_FIRST_CHUNK_TIMEOUT_SECS: u64 = 120;
+const LOCAL_VRAM_CONTENTION_PREFILL_TIMEOUT_SECS: u64 = 45;
 const MAX_CHUNK_STALL_SECS: u64 = 45;
 
 /// Timeout for post-write auto-formatter/linter commands (seconds).
@@ -1103,11 +1104,12 @@ pub async fn run_orchestrate_file_tracked(
                         msg,
                         prompt_tokens,
                         completion_tokens,
+                        fail_fast,
                     } => {
                         had_non_perm_attempt = true;
                         let count = stall_counts.entry(model_key.clone()).or_insert(0);
                         *count += 1;
-                        if candidates.len() > 1 || *count >= 2 {
+                        if *fail_fast || candidates.len() > 1 || *count >= 2 {
                             blacklisted_models.insert(model_key.clone());
                         }
                         (*prompt_tokens, *completion_tokens, msg.clone())
@@ -1572,8 +1574,64 @@ enum CallError {
         msg: String,
         prompt_tokens: u64,
         completion_tokens: u64,
+        fail_fast: bool,
     },
     Transient(String),
+}
+
+fn parse_local_backend_prefix(model: &str) -> Option<murmur_core::BackendKind> {
+    let (prefix, _) = model.split_once('/')?;
+    match prefix.trim().to_ascii_lowercase().as_str() {
+        "ollama" => Some(murmur_core::BackendKind::Ollama),
+        "lmstudio" => Some(murmur_core::BackendKind::LmStudio),
+        "llama-server" | "llama_server" => Some(murmur_core::BackendKind::LlamaServer),
+        "vllm" => Some(murmur_core::BackendKind::Vllm),
+        "sglang" => Some(murmur_core::BackendKind::Sglang),
+        "mlx" => Some(murmur_core::BackendKind::Mlx),
+        "unsloth" => Some(murmur_core::BackendKind::Unsloth),
+        "strata" => Some(murmur_core::BackendKind::Strata),
+        _ => None,
+    }
+}
+
+/// Detects when a request targets a cold local GPU engine (`unsloth`, `ollama`, etc.) while
+/// another local engine (`strata`, etc.) currently holds Hot/Warm VRAM on `"local"`.
+fn local_engine_vram_contention_holder(
+    snapshot: Option<&murmur_core::DashboardSnapshot>,
+    node: &str,
+    model: &str,
+) -> Option<String> {
+    if !node.eq_ignore_ascii_case("local") {
+        return None;
+    }
+    let target_backend = parse_local_backend_prefix(model)?;
+    let snap = snapshot?;
+    let mut target_warm = false;
+    let mut other_holders: Vec<String> = Vec::new();
+    for sl in &snap.slots {
+        if sl.backend == murmur_core::BackendKind::Remote
+            || !matches!(
+                sl.status,
+                murmur_core::SlotResidencyStatus::Hot | murmur_core::SlotResidencyStatus::Warm
+            )
+        {
+            continue;
+        }
+        if sl.backend == target_backend {
+            target_warm = true;
+        } else {
+            let name = sl.backend.to_string();
+            if !other_holders.contains(&name) {
+                other_holders.push(name);
+            }
+        }
+    }
+    if target_warm || other_holders.is_empty() {
+        None
+    } else {
+        other_holders.sort();
+        Some(other_holders.join(", "))
+    }
 }
 
 fn classify_http_status(status: reqwest::StatusCode, body: &str) -> CallError {
@@ -1980,9 +2038,19 @@ async fn call_loopback(
         );
     }
 
+    let vram_holder = {
+        let guard = state.latest_snapshot.read().await;
+        local_engine_vram_contention_holder(guard.as_ref(), node, model)
+    };
+
     let attempt_start = Instant::now();
     let deadline = attempt_start + Duration::from_secs(attempt_timeout_secs);
-    let ttft_wait = Duration::from_secs(MAX_TTFT_TIMEOUT_SECS.min(attempt_timeout_secs));
+    let ttft_cap_secs = if vram_holder.is_some() {
+        LOCAL_VRAM_CONTENTION_PREFILL_TIMEOUT_SECS
+    } else {
+        MAX_TTFT_TIMEOUT_SECS
+    };
+    let ttft_wait = Duration::from_secs(ttft_cap_secs.min(attempt_timeout_secs));
     let mut resp = match timeout(ttft_wait, rb.send()).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
@@ -1994,10 +2062,28 @@ async fn call_loopback(
             return Err(CallError::Transient(format!("loopback request failed: {e}")));
         }
         Err(_) => {
+            let (msg, fail_fast) = if let Some(ref holder) = vram_holder {
+                (
+                    format!(
+                        "local engine VRAM contention timeout after {}s waiting for headers (VRAM currently held by {holder}); route to warm engine `{holder}` or unload it first",
+                        ttft_wait.as_secs()
+                    ),
+                    true,
+                )
+            } else {
+                (
+                    format!(
+                        "TTFT timed out after {}s waiting for headers",
+                        ttft_wait.as_secs()
+                    ),
+                    false,
+                )
+            };
             return Err(CallError::StallOrTimeout {
-                msg: format!("TTFT timed out after {}s waiting for headers", ttft_wait.as_secs()),
+                msg,
                 prompt_tokens: 0,
                 completion_tokens: 0,
+                fail_fast,
             });
         }
     };
@@ -2039,15 +2125,21 @@ async fn call_loopback(
                     msg,
                     prompt_tokens: tracker.prompt_tokens,
                     completion_tokens: ct,
+                    fail_fast: false,
                 });
             }
             // Before the first real SSE data line arrives (e.g. while NYX llama-server loads a
-            // swapped GGUF into VRAM/GTT), allow a wider first-chunk window; once tokens flow,
-            // enforce the tighter inter-chunk stall timeout.
+            // swapped GGUF into VRAM/GTT), allow a wider first-chunk window; when a competing
+            // local engine already holds GPU VRAM, fail fast at 45s instead of hanging 188s.
+            let first_chunk_cap_secs = if vram_holder.is_some() {
+                LOCAL_VRAM_CONTENTION_PREFILL_TIMEOUT_SECS
+            } else {
+                MAX_FIRST_CHUNK_TIMEOUT_SECS
+            };
             let stall_secs = if received_first_data {
                 MAX_CHUNK_STALL_SECS.min(attempt_timeout_secs)
             } else {
-                MAX_FIRST_CHUNK_TIMEOUT_SECS.min(attempt_timeout_secs)
+                first_chunk_cap_secs.min(attempt_timeout_secs)
             };
             let stall_limit = Duration::from_secs(stall_secs.max(1));
             let hit_wall_clock = remaining <= stall_limit;
@@ -2062,6 +2154,7 @@ async fn call_loopback(
                 Err(_) => {
                     let ct = tracker.estimated_completion_tokens();
                     let tps = tok_s(ct, attempt_start.elapsed().as_millis() as u64);
+                    let mut fail_fast = false;
                     let msg = if hit_wall_clock {
                         if ct > 0 {
                             format!(
@@ -2076,6 +2169,11 @@ async fn call_loopback(
                         format!(
                             "SSE stream stalled for {stall_secs}s without chunks (after {ct} tokens)"
                         )
+                    } else if let Some(ref holder) = vram_holder {
+                        fail_fast = true;
+                        format!(
+                            "local engine VRAM contention timeout after {stall_secs}s in prefill (VRAM currently held by {holder}); route to warm engine `{holder}` or unload it first"
+                        )
                     } else {
                         format!(
                             "timed out waiting {stall_secs}s for first SSE token (model load/prefill)"
@@ -2085,6 +2183,7 @@ async fn call_loopback(
                         msg,
                         prompt_tokens: tracker.prompt_tokens,
                         completion_tokens: ct,
+                        fail_fast,
                     });
                 }
             };
@@ -2159,6 +2258,7 @@ async fn call_loopback(
                 msg: format!("response body timed out after {attempt_timeout_secs}s"),
                 prompt_tokens: 0,
                 completion_tokens: 0,
+                fail_fast: false,
             });
         }
     };
@@ -2634,5 +2734,60 @@ mod tests {
         // Throttled Colab (~10 tok/s) -> capped at 300s
         let colab = auto_attempt_timeout_secs(None, true, Some(10.0), 4096);
         assert_eq!(colab, 300);
+    }
+
+    #[test]
+    fn test_local_engine_vram_contention_holder_detects_cold_competing_engine() {
+        let mut collector = murmur_core::TelemetryCollector::new();
+        let host = collector.host_profile().clone();
+        let hardware = collector.sample();
+        let headroom = murmur_core::MemoryHeadroom::from_hardware(&hardware);
+        let snap = murmur_core::DashboardSnapshot {
+            ts_epoch: 1_700_000_000.0,
+            host,
+            hardware,
+            headroom,
+            inference: murmur_core::InferenceMetrics::default(),
+            wake_lock: murmur_core::WakeLockStatus {
+                mode: murmur_core::WakeLockMode::Off,
+                active: false,
+                inhibitor_who: String::new(),
+                error: None,
+            },
+            backends: std::collections::BTreeMap::new(),
+            slots: vec![murmur_core::ModelSlotInfo {
+                id: "qwen4-35b-a3b-ultra".to_string(),
+                display_name: "qwen4-35b-a3b-ultra".to_string(),
+                backend: murmur_core::BackendKind::Strata,
+                status: murmur_core::SlotResidencyStatus::Warm,
+                vram_gb: 22.0,
+                size_gb: 22.0,
+                context_length: Some(65536),
+                decode_tps: 75.0,
+                prefill_tps: 400.0,
+                active_requests: 0,
+                node: None,
+                ephemeral: false,
+            }],
+            models: Vec::new(),
+            remote_nodes: Vec::new(),
+            local_engines: Vec::new(),
+        };
+
+        // Cold unsloth while strata holds VRAM -> flags "strata"
+        assert_eq!(
+            local_engine_vram_contention_holder(Some(&snap), "local", "unsloth/Ornith-1.5-35B-A3B"),
+            Some("strata".to_string())
+        );
+        // Warm strata itself -> no contention
+        assert_eq!(
+            local_engine_vram_contention_holder(Some(&snap), "local", "strata/qwen4-35b-a3b-ultra"),
+            None
+        );
+        // Remote node -> never flagged for local GPU contention
+        assert_eq!(
+            local_engine_vram_contention_holder(Some(&snap), "NYX", "unsloth/Ornith-1.5-35B-A3B"),
+            None
+        );
     }
 }

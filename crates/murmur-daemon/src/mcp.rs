@@ -10,15 +10,16 @@ use axum::{
 };
 use futures_util::future::join_all;
 use murmur_core::{
-    BackendKind, MURMUR_HDR_AGENT, MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT, MURMUR_HDR_REASON,
-    MURMUR_HDR_SESSION, MURMUR_HDR_TASK, MURMUR_HDR_WORKSPACE, OrchestrateBatchRequest,
-    OrchestrateFileRequest, OrchestrateSpawnResponse, OrchestratorMode, OrchestratorModeResponse,
-    OrchestratorModeUpdateRequest, ProfileSetRequest, RoutingScope, ScheduledTaskRecord,
-    SwarmEvent, TaskActionKind, TaskActionResponse, TaskKind, TaskOrbState, TaskTriggerKind,
-    compose_orchestrator_id, normalize_harness_name, truncate_utf8,
+    BackendKind, DashboardSnapshot, MURMUR_HDR_AGENT, MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT,
+    MURMUR_HDR_REASON, MURMUR_HDR_SESSION, MURMUR_HDR_TASK, MURMUR_HDR_WORKSPACE,
+    OrchestrateBatchRequest, OrchestrateFileRequest, OrchestrateSpawnResponse, OrchestratorMode,
+    OrchestratorModeResponse, OrchestratorModeUpdateRequest, ProfileSetRequest, RoutingScope,
+    ScheduledTaskRecord, SlotResidencyStatus, SwarmEvent, TaskActionKind, TaskActionResponse,
+    TaskKind, TaskOrbState, TaskTriggerKind, compose_orchestrator_id, normalize_harness_name,
+    truncate_utf8,
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
@@ -603,6 +604,82 @@ fn compact_node_models(
     (kept, true)
 }
 
+fn build_local_engine_fleet_entries(
+    snapshot: &DashboardSnapshot,
+    online_only: bool,
+    compact: bool,
+) -> Vec<Value> {
+    let mut loaded_by_engine: BTreeMap<String, (Vec<String>, f64, u32)> = BTreeMap::new();
+    for sl in &snapshot.slots {
+        if sl.backend == BackendKind::Remote
+            || !matches!(
+                sl.status,
+                SlotResidencyStatus::Hot | SlotResidencyStatus::Warm
+            )
+        {
+            continue;
+        }
+        let engine_id = sl.backend.to_string();
+        let entry = loaded_by_engine.entry(engine_id).or_default();
+        if !entry.0.contains(&sl.id) {
+            entry.0.push(sl.id.clone());
+        }
+        let mem = if sl.vram_gb > 0.0 {
+            sl.vram_gb
+        } else {
+            sl.size_gb
+        };
+        entry.1 += mem;
+        entry.2 = entry.2.saturating_add(sl.active_requests);
+    }
+
+    let warm_engines: Vec<String> = loaded_by_engine.keys().cloned().collect();
+
+    snapshot
+        .local_engines
+        .iter()
+        .filter(|e| !online_only || e.online)
+        .map(|e| {
+            let models: Vec<String> = if compact {
+                e.models
+                    .iter()
+                    .filter(|m| !is_auxiliary_fleet_model(m))
+                    .cloned()
+                    .collect()
+            } else {
+                e.models.clone()
+            };
+            let (loaded_models, vram_gb, active_requests) = loaded_by_engine
+                .get(&e.id)
+                .cloned()
+                .unwrap_or_default();
+            let warm = !loaded_models.is_empty();
+            let mut obj = json!({
+                "id": e.id,
+                "label": e.label,
+                "online": e.online,
+                "latency_ms": e.latency_ms,
+                "warm": warm,
+                "loaded_models": loaded_models,
+                "models": models,
+            });
+            if vram_gb > 0.0 {
+                obj["vram_gb"] = json!((vram_gb * 10.0).round() / 10.0);
+            }
+            if active_requests > 0 {
+                obj["active_requests"] = json!(active_requests);
+            }
+            if e.online && !warm && !warm_engines.is_empty() {
+                obj["vram_contention_warning"] = json!(format!(
+                    "local GPU VRAM currently held by {}; dispatching here may stall in prefill during VRAM swap",
+                    warm_engines.join(", ")
+                ));
+            }
+            obj
+        })
+        .collect()
+}
+
 async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
     let snapshot = state.current_snapshot().await;
     let coding_evals = state.coding_evals_response();
@@ -634,29 +711,7 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
         }
     }
 
-    let local_engines: Vec<Value> = snapshot
-        .local_engines
-        .iter()
-        .filter(|e| !online_only || e.online)
-        .map(|e| {
-            let models: Vec<String> = if compact {
-                e.models
-                    .iter()
-                    .filter(|m| !is_auxiliary_fleet_model(m))
-                    .cloned()
-                    .collect()
-            } else {
-                e.models.clone()
-            };
-            json!({
-                "id": e.id,
-                "label": e.label,
-                "online": e.online,
-                "latency_ms": e.latency_ms,
-                "models": models,
-            })
-        })
-        .collect();
+    let local_engines = build_local_engine_fleet_entries(&snapshot, online_only, compact);
 
     let (recent_node_tps, recent_model_tps) = if compact {
         let since_ms = now_epoch_ms().saturating_sub(600_000);
@@ -1875,10 +1930,9 @@ async fn handle_manage_scheduled_task(state: &Arc<DaemonState>, args: &Value) ->
 mod tests {
     use super::*;
     use murmur_core::{
-        DashboardSnapshot, InferenceMetrics, MemoryHeadroom, ModelSlotInfo, RemoteNodeStatus,
-        SlotResidencyStatus, TelemetryCollector, WakeLockMode, WakeLockStatus,
+        InferenceMetrics, LocalEngineStatus, MemoryHeadroom, ModelSlotInfo, RemoteNodeStatus,
+        TelemetryCollector, WakeLockMode, WakeLockStatus,
     };
-    use std::collections::BTreeMap;
 
     fn make_snapshot() -> DashboardSnapshot {
         let mut collector = TelemetryCollector::new();
@@ -2111,5 +2165,67 @@ mod tests {
         assert_eq!(reasoning, "step 1");
         assert_eq!(content, "hello world");
         assert_eq!(usage["completion_tokens"], 5);
+    }
+
+    #[test]
+    fn build_local_engine_fleet_entries_surfaces_warm_vram_and_contention_warning() {
+        let mut snap = make_snapshot();
+        snap.slots = vec![ModelSlotInfo {
+            id: "qwen4-35b-a3b-ultra".to_string(),
+            display_name: "qwen4-35b-a3b-ultra".to_string(),
+            backend: BackendKind::Strata,
+            status: SlotResidencyStatus::Warm,
+            vram_gb: 22.4,
+            size_gb: 22.4,
+            context_length: Some(65536),
+            decode_tps: 78.0,
+            prefill_tps: 500.0,
+            active_requests: 0,
+            node: None,
+            ephemeral: false,
+        }];
+        snap.local_engines = vec![
+            LocalEngineStatus {
+                id: "strata".to_string(),
+                label: "Strata Engine".to_string(),
+                url: "http://127.0.0.1:11436".to_string(),
+                install_url: String::new(),
+                category: "Local Runtime".to_string(),
+                description: String::new(),
+                online: true,
+                latency_ms: 1.0,
+                models: vec!["qwen4-35b-a3b-ultra".to_string()],
+            },
+            LocalEngineStatus {
+                id: "unsloth".to_string(),
+                label: "Unsloth Studio".to_string(),
+                url: "http://127.0.0.1:8888".to_string(),
+                install_url: String::new(),
+                category: "Local Runtime".to_string(),
+                description: String::new(),
+                online: true,
+                latency_ms: 1.4,
+                models: vec!["Ornith-1.5-35B-A3B".to_string()],
+            },
+        ];
+
+        let entries = build_local_engine_fleet_entries(&snap, true, true);
+        assert_eq!(entries.len(), 2);
+
+        let strata = &entries[0];
+        assert_eq!(strata["id"], "strata");
+        assert_eq!(strata["warm"], true);
+        assert_eq!(strata["loaded_models"], json!(["qwen4-35b-a3b-ultra"]));
+        assert_eq!(strata["vram_gb"], json!(22.4));
+        assert!(strata.get("vram_contention_warning").is_none());
+
+        let unsloth = &entries[1];
+        assert_eq!(unsloth["id"], "unsloth");
+        assert_eq!(unsloth["warm"], false);
+        assert_eq!(unsloth["loaded_models"], json!([]));
+        let warn = unsloth["vram_contention_warning"]
+            .as_str()
+            .expect("cold competing local engine must warn about VRAM holder");
+        assert!(warn.contains("strata"));
     }
 }
