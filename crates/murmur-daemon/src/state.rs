@@ -1697,6 +1697,7 @@ pub struct DaemonState {
     tasks_global_paused: AtomicBool,
     external_tasks: Mutex<HashMap<String, ScheduledTaskRecord>>,
     pub orchestrate_jobs: Arc<crate::orchestrator::jobs::OrchestrateJobRegistry>,
+    pub agents: crate::agents::control::Agents,
     /// Session cache of HTTP 403 permission-denied `(node, model)` pairs (1-hour TTL).
     forbidden_models: Mutex<HashMap<(String, String), Instant>>,
     next_request_seq: AtomicU64,
@@ -1825,6 +1826,7 @@ impl DaemonState {
             tasks_global_paused: AtomicBool::new(false),
             external_tasks: Mutex::new(initial_external_tasks),
             orchestrate_jobs: Arc::new(crate::orchestrator::jobs::OrchestrateJobRegistry::new()),
+            agents: Default::default(),
             forbidden_models: Mutex::new(HashMap::new()),
             next_request_seq: AtomicU64::new(1),
         }
@@ -1876,6 +1878,12 @@ impl DaemonState {
 
     pub fn with_config_path(mut self, path: PathBuf) -> Self {
         self.config_path = Some(path);
+        self
+    }
+
+    /// Sets the token for agent control. Without one, all of its requests are refused.
+    pub fn with_agent_token(mut self, token: crate::token::AgentToken) -> Self {
+        self.agents.token = token;
         self
     }
 

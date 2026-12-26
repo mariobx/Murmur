@@ -306,6 +306,9 @@ pub struct AppConfig {
     pub allowed_origins: Vec<String>,
     /// Serve the app at `/app/`. Needs a daemon built with the `web-ui` feature.
     pub web_ui: bool,
+    /// Let the app start coding agents and talk to them. Also needs a token, created with
+    /// `murmurd --new-agent-token`.
+    pub agent_control: bool,
     pub backends: BackendConfig,
     pub models_dir: Option<PathBuf>,
     pub secrets_env_path: PathBuf,
@@ -331,6 +334,7 @@ impl Default for AppConfig {
             port: 11435,
             allowed_origins: Vec::new(),
             web_ui: false,
+            agent_control: false,
             backends: BackendConfig::default(),
             models_dir: None,
             secrets_env_path,

@@ -49,6 +49,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/hooks/generic", post(hooks::generic_hook))
         .merge(router::router())
         .merge(api::router())
+        .merge(agents::control::router(&state))
         .layer(browser_guard::cors_layer(Arc::clone(&policy)))
         // Added last so it runs first, ahead of CORS and every handler.
         .layer(axum::middleware::from_fn_with_state(policy, browser_guard::guard))
