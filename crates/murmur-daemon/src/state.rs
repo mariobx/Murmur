@@ -1467,9 +1467,19 @@ struct ActiveVendorTool {
     started_at_ms: i64,
 }
 
+#[derive(Debug, Clone)]
+struct FinishedVendorTurn {
+    trace_id_bytes: [u8; 16],
+    root_span_id: String,
+    orchestrator: String,
+    project_name: String,
+    finished_at_ms: i64,
+}
+
 #[derive(Debug, Default)]
 struct VendorTraceTracker {
     turns: HashMap<String, ActiveVendorTurn>,
+    recent_finished_turns: Vec<FinishedVendorTurn>,
     subagents: HashMap<String, ActiveVendorSubagent>,
     tools: HashMap<String, ActiveVendorTool>,
 }
@@ -2813,10 +2823,21 @@ impl DaemonState {
             tracker
                 .tools
                 .retain(|_, t| t.owner_session_key != session_key);
-            tracker
-                .turns
-                .remove(session_key)
-                .map(|turn| turn.to_span(now_ms, true))
+            tracker.turns.remove(session_key).map(|turn| {
+                let sp = turn.to_span(now_ms, true);
+                tracker.recent_finished_turns.push(FinishedVendorTurn {
+                    trace_id_bytes: turn.trace_id_bytes,
+                    root_span_id: turn.root_span_id,
+                    orchestrator: turn.orchestrator,
+                    project_name: turn.project_name,
+                    finished_at_ms: now_ms,
+                });
+                if tracker.recent_finished_turns.len() > 24 {
+                    let excess = tracker.recent_finished_turns.len() - 24;
+                    tracker.recent_finished_turns.drain(..excess);
+                }
+                sp
+            })
         };
         if let Some(sp) = span {
             self.emit_trace_span(sp);
@@ -2982,10 +3003,14 @@ impl DaemonState {
         }
     }
 
-    pub fn vendor_subagent_start(&self, params: VendorSubagentStartParams, now_ms: i64) {
-        let spans = {
+    pub fn vendor_subagent_start(
+        &self,
+        params: VendorSubagentStartParams,
+        now_ms: i64,
+    ) -> Option<(String, String)> {
+        let (spans, ids) = {
             let Ok(mut tracker) = self.vendor_traces.lock() else {
-                return;
+                return None;
             };
             let mut out = Vec::new();
             let project_name = params
@@ -3046,6 +3071,7 @@ impl DaemonState {
                 };
 
             let span_id = crate::otlp::hex_encode(&crate::otlp::generate_span_id());
+            let ids = (trace_id_hex.clone(), span_id.clone());
             let sub = ActiveVendorSubagent {
                 trace_id_bytes,
                 trace_id_hex,
@@ -3070,11 +3096,12 @@ impl DaemonState {
                     .retain(|_, s| now_ms.saturating_sub(s.last_activity_ms) < 900_000);
             }
             tracker.subagents.insert(params.request_id, sub);
-            out
+            (out, ids)
         };
         for sp in spans {
             self.emit_trace_span(sp);
         }
+        Some(ids)
     }
 
     pub fn vendor_subagent_finish(
@@ -3083,22 +3110,26 @@ impl DaemonState {
         ok: bool,
         error: Option<String>,
         now_ms: i64,
-    ) {
-        let span = {
+    ) -> Option<String> {
+        let (span, trace_id) = {
             let Ok(mut tracker) = self.vendor_traces.lock() else {
-                return;
+                return None;
             };
             tracker
                 .tools
                 .retain(|_, t| t.owner_subagent_id.as_deref() != Some(request_id));
-            tracker
-                .subagents
-                .remove(request_id)
-                .map(|sub| sub.to_span(now_ms, ok, error))
+            match tracker.subagents.remove(request_id) {
+                Some(sub) => {
+                    let tid = sub.trace_id_hex.clone();
+                    (Some(sub.to_span(now_ms, ok, error)), Some(tid))
+                }
+                None => (None, None),
+            }
         };
         if let Some(sp) = span {
             self.emit_trace_span(sp);
         }
+        trace_id
     }
 
     /// Returns `(trace_id_bytes, Some(parent_span_id))` for the most recent active vendor
@@ -3112,19 +3143,36 @@ impl DaemonState {
         const ACTIVE_LINK_TTL_MS: i64 = 300_000;
         let tracker = self.vendor_traces.lock().ok()?;
         let trimmed = orchestrator.trim();
-        let (_, req_ws) = split_orchestrator_id(trimmed);
+        let (req_harness, req_ws) = split_orchestrator_id(trimmed);
+        let generic_req = req_harness.is_empty() || is_generic_transport_client(&req_harness);
+        let score_match = |orch: &str, proj: &str| -> Option<u8> {
+            if !trimmed.is_empty() && orch.eq_ignore_ascii_case(trimmed) {
+                return Some(2);
+            }
+            let (cand_harness, _) = split_orchestrator_id(orch);
+            let same_harness = !generic_req && cand_harness.eq_ignore_ascii_case(&req_harness);
+            let same_ws = req_ws
+                .as_deref()
+                .is_some_and(|w| proj.eq_ignore_ascii_case(w));
+            if same_harness && same_ws {
+                Some(2)
+            } else if same_harness || (generic_req && same_ws) {
+                Some(1)
+            } else {
+                None
+            }
+        };
 
         let matching_turn = tracker
             .turns
             .values()
             .filter(|t| now_ms.saturating_sub(t.last_activity_ms) <= ACTIVE_LINK_TTL_MS)
-            .filter(|t| {
-                (!trimmed.is_empty() && t.orchestrator.eq_ignore_ascii_case(trimmed))
-                    || req_ws
-                        .as_deref()
-                        .is_some_and(|w| t.project_name.eq_ignore_ascii_case(w))
+            .filter_map(|t| {
+                score_match(&t.orchestrator, &t.project_name)
+                    .map(|rank| (rank, t.last_activity_ms, t))
             })
-            .max_by_key(|t| t.last_activity_ms);
+            .max_by_key(|(rank, ts, _)| (*rank, *ts))
+            .map(|(_, _, t)| t);
 
         if let Some(turn) = matching_turn {
             let parent = turn
@@ -3138,21 +3186,34 @@ impl DaemonState {
             .subagents
             .values()
             .filter(|s| now_ms.saturating_sub(s.last_activity_ms) <= ACTIVE_LINK_TTL_MS)
-            .filter(|s| {
-                (!trimmed.is_empty() && s.orchestrator.eq_ignore_ascii_case(trimmed))
-                    || req_ws
-                        .as_deref()
-                        .is_some_and(|w| s.project_name.eq_ignore_ascii_case(w))
+            .filter_map(|s| {
+                score_match(&s.orchestrator, &s.project_name)
+                    .map(|rank| (rank, s.last_activity_ms, s))
             })
-            .max_by_key(|s| s.last_activity_ms);
+            .max_by_key(|(rank, ts, _)| (*rank, *ts))
+            .map(|(_, _, s)| s);
 
-        matching_sub.map(|s| {
+        if let Some(s) = matching_sub {
             let parent = s
                 .active_tool_span_id
                 .clone()
                 .unwrap_or_else(|| s.span_id.clone());
-            (s.trace_id_bytes, Some(parent))
-        })
+            return Some((s.trace_id_bytes, Some(parent)));
+        }
+
+        // Background MCP orchestrator jobs can fire or retry briefly after the parent turn's
+        // Stop hook; link them back to the most recent finished turn within 120s.
+        const RECENT_FINISHED_LINK_TTL_MS: i64 = 120_000;
+        tracker
+            .recent_finished_turns
+            .iter()
+            .filter(|t| now_ms.saturating_sub(t.finished_at_ms) <= RECENT_FINISHED_LINK_TTL_MS)
+            .filter_map(|t| {
+                score_match(&t.orchestrator, &t.project_name)
+                    .map(|rank| (rank, t.finished_at_ms, t))
+            })
+            .max_by_key(|(rank, ts, _)| (*rank, *ts))
+            .map(|(_, _, t)| (t.trace_id_bytes, Some(t.root_span_id.clone())))
     }
 
     pub fn register_external_subagent(&self, key: String, entry: ExternalSubagentEntry) {
@@ -3307,6 +3368,8 @@ impl DaemonState {
             const VENDOR_TRACE_GC_MS: i64 = 900_000;
             vt.turns
                 .retain(|_, t| now_ms.saturating_sub(t.last_activity_ms) < VENDOR_TRACE_GC_MS);
+            vt.recent_finished_turns
+                .retain(|t| now_ms.saturating_sub(t.finished_at_ms) < VENDOR_TRACE_GC_MS);
             vt.subagents
                 .retain(|_, s| now_ms.saturating_sub(s.last_activity_ms) < VENDOR_TRACE_GC_MS);
             vt.tools

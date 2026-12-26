@@ -2955,11 +2955,27 @@ pub(super) fn draw_saved_trace_card(ui: &mut Ui, sp: &LlmSpanSummary, node_col: 
     } else {
         DOT_BAD
     };
-    let head = format!(
-        "[{}] {}",
-        truncate_chars(&sp.node, 10),
-        truncate_chars(&sp.model, 22)
-    );
+    let head = if sp.span_kind.eq_ignore_ascii_case("TOOL") {
+        format!(
+            "[{}] TOOL · {}",
+            truncate_chars(&sp.node, 10),
+            truncate_chars(&sp.span_name, 18)
+        )
+    } else if sp.span_kind.eq_ignore_ascii_case("AGENT")
+        || sp.span_kind.eq_ignore_ascii_case("CHAIN")
+    {
+        format!(
+            "[{}] AGENT · {}",
+            truncate_chars(&sp.node, 10),
+            truncate_chars(&sp.span_name, 16)
+        )
+    } else {
+        format!(
+            "[{}] {}",
+            truncate_chars(&sp.node, 10),
+            truncate_chars(&sp.model, 22)
+        )
+    };
     let clock = format_hh_mm_ss(sp.started_at_ms);
     let short_clock = clock.get(..5).unwrap_or(&clock);
     let metric = if !sp.status_ok {

@@ -622,13 +622,11 @@ pub fn show_traces_tab(
                     ui.ctx.cursor = Cursor::Pointer;
                 }
                 if resp.clicked() {
-                    let changed_trace =
-                        state.selected_trace_id.as_deref() != Some(span.trace_id.as_str());
                     state.selected_trace_id = Some(span.trace_id.clone());
                     state.selected_span_id = Some(span.span_id.clone());
-                    if changed_trace {
-                        newly_selected_trace = Some(span.trace_id.clone());
-                    }
+                    // Always re-fetch full waterfall detail on click so active/growing vendor
+                    // traces pull newly connected child tools, subagents, and LLM calls.
+                    newly_selected_trace = Some(span.trace_id.clone());
                 }
                 let hov = ui.ctx.animate_bool(row_id.with("h"), resp.hovered, Tuning::SNAP);
 
@@ -834,13 +832,7 @@ pub fn show_traces_tab(
         pending_cmds.push(ClientCommand::FetchTraces(current_filter));
     }
     if let Some(tid) = newly_selected_trace {
-        let already_loaded = live
-            .selected_trace_detail
-            .as_ref()
-            .is_some_and(|d| d.trace_id == tid);
-        if !already_loaded {
-            pending_cmds.push(ClientCommand::FetchTraceDetail(tid));
-        }
+        pending_cmds.push(ClientCommand::FetchTraceDetail(tid));
     }
 
     ui.space(6.0);

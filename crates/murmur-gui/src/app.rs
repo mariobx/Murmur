@@ -386,6 +386,7 @@ impl App for MurmurApp {
                 SwarmAction::JumpToTrace { trace_id } => {
                     self.selected_tab = 5;
                     self.traces_state.selected_trace_id = Some(trace_id.clone());
+                    self.traces_state.selected_span_id = None;
                     pending_cmds.push(ClientCommand::FetchTraceDetail(trace_id));
                 }
                 SwarmAction::FetchReplayTraces { since_ms } => {

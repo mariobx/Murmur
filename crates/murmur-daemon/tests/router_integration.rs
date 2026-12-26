@@ -6507,6 +6507,71 @@ async fn vendor_hooks_persist_hierarchical_traces_and_link_proxied_llm_calls() {
         sub_agent["span_id"].as_str()
     );
 
+    // Swarm state must carry the real SQLite trace_id on the vendor subagent run so clicking
+    // "View in Traces" on a vendor Pod/Petal jumps straight to the connected waterfall.
+    let swarm_json: Value = client
+        .get(format!("{daemon_url}/api/v1/swarm/state"))
+        .send()
+        .await
+        .expect("swarm state")
+        .json()
+        .await
+        .expect("swarm json");
+    let sub_swarm_run = swarm_json["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["agent_name"].as_str() == Some("Trace Auditor"))
+        .expect("Trace Auditor run in swarm state");
+    assert_eq!(
+        sub_swarm_run["trace_id"].as_str(),
+        Some(agy_trace_id),
+        "vendor subagent Swarm run must carry the real SQLite trace_id"
+    );
+
+    // A background proxied LLM call arriving shortly after parent Stop must still connect back
+    // into the just-finished Antigravity turn's trace waterfall.
+    let bg_llm = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .header("X-Murmur-Orchestrator", "Antigravity")
+        .header("X-Murmur-Workspace", "/home/mario/Work/Local-AI-Dash")
+        .json(&json!({
+            "model": "gpu-worker/worker-coder",
+            "messages": [{ "role": "user", "content": "post-stop background job" }],
+            "stream": false
+        }))
+        .send()
+        .await
+        .expect("bg proxy llm");
+    assert_eq!(bg_llm.status(), StatusCode::OK);
+    let mut bg_linked = false;
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let det2: Value = client
+            .get(format!("{daemon_url}/api/v1/traces/{agy_trace_id}"))
+            .send()
+            .await
+            .expect("detail2")
+            .json()
+            .await
+            .expect("detail2 json");
+        if det2["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["node"] == "gpu-worker" && s["span_kind"] == "LLM")
+            .count()
+            >= 2
+        {
+            bg_linked = true;
+            break;
+        }
+    }
+    assert!(
+        bg_linked,
+        "post-Stop background LLM call must still link back to parent vendor trace_id"
+    );
+
     // Claude Code trace also persisted cleanly with AGENT root + Bash TOOL child
     let cc_root = spans
         .iter()

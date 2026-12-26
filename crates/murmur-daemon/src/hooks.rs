@@ -427,7 +427,7 @@ pub async fn antigravity_hook(
             match hook_event {
                 "PreToolUse" if is_antigravity_subagent_tool(&tool_name, args) => {
                     // Multi-hop: a background subagent is spawning its own child subagent!
-                    let (launches, events) = build_antigravity_subagent_launches(
+                    let (launches, mut events) = build_antigravity_subagent_launches(
                         &payload,
                         &tool_name,
                         tool_id.as_deref(),
@@ -438,8 +438,10 @@ pub async fn antigravity_hook(
                         sub.workspace.as_deref().or(workspace.as_deref()),
                         now_ms,
                     );
+                    let mut trace_ids: std::collections::HashMap<String, (String, String)> =
+                        std::collections::HashMap::new();
                     for launch in launches {
-                        state.vendor_subagent_start(
+                        if let Some(ids) = state.vendor_subagent_start(
                             VendorSubagentStartParams {
                                 request_id: launch.request_id.clone(),
                                 parent_session_key: None,
@@ -453,8 +455,23 @@ pub async fn antigravity_hook(
                                 prompt: launch.prompt_prefix.clone(),
                             },
                             now_ms,
-                        );
+                        ) {
+                            trace_ids.insert(launch.request_id.clone(), ids);
+                        }
                         state.register_pending_subagent_launch(launch);
+                    }
+                    for ev in &mut events {
+                        if let SwarmEvent::Dispatch {
+                            request_id,
+                            trace_id,
+                            span_id,
+                            ..
+                        } = ev
+                            && let Some((tid, sid)) = trace_ids.get(request_id)
+                        {
+                            *trace_id = Some(tid.clone());
+                            *span_id = Some(sid.clone());
+                        }
                     }
                     for ev in events {
                         state.record_swarm_event(ev);
@@ -523,7 +540,7 @@ pub async fn antigravity_hook(
                             && let Some(ref tid) = tool_id
                             && let Some(cancelled) = state.cancel_pending_subagent_launch(tid)
                         {
-                            state.vendor_subagent_finish(
+                            let real_trace_id = state.vendor_subagent_finish(
                                 &cancelled.request_id,
                                 false,
                                 Some(truncate_utf8(&err_msg, 512)),
@@ -544,7 +561,7 @@ pub async fn antigravity_hook(
                                 completion_tokens: 0,
                                 reasoning_tokens: 0,
                                 error: Some(truncate_utf8(&err_msg, 512)),
-                                trace_id: Some(cid.clone()),
+                                trace_id: real_trace_id.or_else(|| Some(cid.clone())),
                             });
                         }
                     } else {
@@ -606,7 +623,8 @@ pub async fn antigravity_hook(
                         now_ms,
                     );
                     if let Some(done) = state.complete_subagent_conversation(cid) {
-                        state.vendor_subagent_finish(&done.request_id, true, None, now_ms);
+                        let real_trace_id =
+                            state.vendor_subagent_finish(&done.request_id, true, None, now_ms);
                         state.record_swarm_event(SwarmEvent::Complete {
                             ts_ms: now_ms,
                             request_id: done.request_id,
@@ -622,7 +640,7 @@ pub async fn antigravity_hook(
                             completion_tokens: 0,
                             reasoning_tokens: 0,
                             error: None,
-                            trace_id: Some(cid.clone()),
+                            trace_id: real_trace_id.or_else(|| Some(cid.clone())),
                         });
                     }
                 }
@@ -651,7 +669,7 @@ pub async fn antigravity_hook(
     // 2. Parent launching a background subagent / swarm / workflow: register pending launches
     //    and emit immediate Dispatches (staying alive past PostToolUse until child Stop!).
     if hook_event == "PreToolUse" && is_antigravity_subagent_tool(&tool_name, args) {
-        let (launches, events) = build_antigravity_subagent_launches(
+        let (launches, mut events) = build_antigravity_subagent_launches(
             &payload,
             &tool_name,
             tool_id.as_deref(),
@@ -662,8 +680,10 @@ pub async fn antigravity_hook(
             workspace.as_deref(),
             now_ms,
         );
+        let mut trace_ids: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
         for launch in launches {
-            state.vendor_subagent_start(
+            if let Some(ids) = state.vendor_subagent_start(
                 VendorSubagentStartParams {
                     request_id: launch.request_id.clone(),
                     parent_session_key: Some(agy_session_key.clone()),
@@ -677,8 +697,23 @@ pub async fn antigravity_hook(
                     prompt: launch.prompt_prefix.clone(),
                 },
                 now_ms,
-            );
+            ) {
+                trace_ids.insert(launch.request_id.clone(), ids);
+            }
             state.register_pending_subagent_launch(launch);
+        }
+        for ev in &mut events {
+            if let SwarmEvent::Dispatch {
+                request_id,
+                trace_id,
+                span_id,
+                ..
+            } = ev
+                && let Some((tid, sid)) = trace_ids.get(request_id)
+            {
+                *trace_id = Some(tid.clone());
+                *span_id = Some(sid.clone());
+            }
         }
         for ev in events {
             state.record_swarm_event(ev);
@@ -701,7 +736,7 @@ pub async fn antigravity_hook(
                         now_ms,
                     )
                 });
-            state.vendor_subagent_finish(
+            let real_trace_id = state.vendor_subagent_finish(
                 &req_id,
                 false,
                 Some(truncate_utf8(&err_msg, 512)),
@@ -722,7 +757,7 @@ pub async fn antigravity_hook(
                 completion_tokens: 0,
                 reasoning_tokens: 0,
                 error: Some(truncate_utf8(&err_msg, 512)),
-                trace_id: conv_id,
+                trace_id: real_trace_id.or(conv_id),
             });
         }
         // On success, do NOT close here: background subagents remain alive until their own `Stop`!
@@ -944,7 +979,7 @@ fn record_vendor_hook_traces(
     default_model: &str,
     sub_prefix: &str,
     payload: &Value,
-    events: &[SwarmEvent],
+    events: &mut [SwarmEvent],
     now_ms: i64,
 ) {
     let raw_event = payload_event_name(payload);
@@ -985,7 +1020,7 @@ fn record_vendor_hook_traces(
     let error = non_empty_str(payload.get("error")).map(|e| truncate_utf8(&e, 512));
 
     let mut had_subagent_lifecycle = false;
-    for ev in events {
+    for ev in events.iter_mut() {
         match ev {
             SwarmEvent::Dispatch {
                 request_id,
@@ -995,10 +1030,12 @@ fn record_vendor_hook_traces(
                 node: ev_node,
                 model: ev_model,
                 prompt_preview,
+                trace_id,
+                span_id,
                 ..
             } => {
                 had_subagent_lifecycle = true;
-                state.vendor_subagent_start(
+                if let Some((real_tid, real_sid)) = state.vendor_subagent_start(
                     VendorSubagentStartParams {
                         request_id: request_id.clone(),
                         parent_session_key: parent_request_id
@@ -1016,16 +1053,24 @@ fn record_vendor_hook_traces(
                         prompt: prompt_preview.clone(),
                     },
                     now_ms,
-                );
+                ) {
+                    *trace_id = Some(real_tid);
+                    *span_id = Some(real_sid);
+                }
             }
             SwarmEvent::Complete {
                 request_id,
                 ok,
                 error: ev_err,
+                trace_id,
                 ..
             } => {
                 had_subagent_lifecycle = true;
-                state.vendor_subagent_finish(request_id, *ok, ev_err.clone(), now_ms);
+                if let Some(real_tid) =
+                    state.vendor_subagent_finish(request_id, *ok, ev_err.clone(), now_ms)
+                {
+                    *trace_id = Some(real_tid);
+                }
             }
             _ => {}
         }
@@ -1111,7 +1156,7 @@ pub async fn claude_code_hook(
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
     capture_vendor_shell_task_orb(&state, "Claude Code", "cc-sub-", &payload, now_ms);
-    let events = normalize_claude_code_hook(&payload, now_ms);
+    let mut events = normalize_claude_code_hook(&payload, now_ms);
     record_vendor_hook_traces(
         &state,
         "Claude Code",
@@ -1119,7 +1164,7 @@ pub async fn claude_code_hook(
         "Claude Code",
         "cc-sub-",
         &payload,
-        &events,
+        &mut events,
         now_ms,
     );
     record_events_and_sync_external_subagents(&state, "cc", events, now_ms);
@@ -1133,7 +1178,7 @@ pub async fn kimi_hook(
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
     capture_vendor_shell_task_orb(&state, "Kimi Code", "kimi-sub-", &payload, now_ms);
-    let events = normalize_kimi_hook(&payload, now_ms);
+    let mut events = normalize_kimi_hook(&payload, now_ms);
     record_vendor_hook_traces(
         &state,
         "Kimi Code",
@@ -1141,7 +1186,7 @@ pub async fn kimi_hook(
         "Kimi Code",
         "kimi-sub-",
         &payload,
-        &events,
+        &mut events,
         now_ms,
     );
     record_events_and_sync_external_subagents(&state, "kimi", events, now_ms);
@@ -1155,7 +1200,7 @@ pub async fn codex_hook(
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
     capture_vendor_shell_task_orb(&state, "Codex", "codex-sub-", &payload, now_ms);
-    let events = normalize_codex_hook(&payload, now_ms);
+    let mut events = normalize_codex_hook(&payload, now_ms);
     record_vendor_hook_traces(
         &state,
         "Codex",
@@ -1163,7 +1208,7 @@ pub async fn codex_hook(
         "Codex",
         "codex-sub-",
         &payload,
-        &events,
+        &mut events,
         now_ms,
     );
     record_events_and_sync_external_subagents(&state, "codex", events, now_ms);
@@ -1177,7 +1222,7 @@ pub async fn cursor_hook(
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
     capture_vendor_shell_task_orb(&state, "Cursor", "cursor-sub-", &payload, now_ms);
-    let events = normalize_cursor_hook(&payload, now_ms);
+    let mut events = normalize_cursor_hook(&payload, now_ms);
     record_vendor_hook_traces(
         &state,
         "Cursor",
@@ -1185,7 +1230,7 @@ pub async fn cursor_hook(
         "Cursor",
         "cursor-sub-",
         &payload,
-        &events,
+        &mut events,
         now_ms,
     );
     record_events_and_sync_external_subagents(&state, "cursor", events, now_ms);
@@ -1199,7 +1244,7 @@ pub async fn hermes_hook(
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
     capture_vendor_shell_task_orb(&state, "Hermes", "hermes-sub-", &payload, now_ms);
-    let events = normalize_hermes_hook(&payload, now_ms);
+    let mut events = normalize_hermes_hook(&payload, now_ms);
     record_vendor_hook_traces(
         &state,
         "Hermes",
@@ -1207,7 +1252,7 @@ pub async fn hermes_hook(
         "Hermes",
         "hermes-sub-",
         &payload,
-        &events,
+        &mut events,
         now_ms,
     );
     record_events_and_sync_external_subagents(&state, "hermes", events, now_ms);
@@ -1260,9 +1305,9 @@ pub async fn generic_hook(
     Json(payload): Json<GenericHookPayload>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
-    let events = normalize_generic_hook(&payload, now_ms);
+    let mut events = normalize_generic_hook(&payload, now_ms);
     let emitted = events.len();
-    for ev in &events {
+    for ev in &mut events {
         match ev {
             SwarmEvent::Dispatch {
                 request_id,
@@ -1272,9 +1317,11 @@ pub async fn generic_hook(
                 node,
                 model,
                 prompt_preview,
+                trace_id,
+                span_id,
                 ..
             } => {
-                state.vendor_subagent_start(
+                if let Some((real_tid, real_sid)) = state.vendor_subagent_start(
                     VendorSubagentStartParams {
                         request_id: request_id.clone(),
                         parent_session_key: None,
@@ -1292,15 +1339,23 @@ pub async fn generic_hook(
                         prompt: prompt_preview.clone(),
                     },
                     now_ms,
-                );
+                ) {
+                    *trace_id = Some(real_tid);
+                    *span_id = Some(real_sid);
+                }
             }
             SwarmEvent::Complete {
                 request_id,
                 ok,
                 error,
+                trace_id,
                 ..
             } => {
-                state.vendor_subagent_finish(request_id, *ok, error.clone(), now_ms);
+                if let Some(real_tid) =
+                    state.vendor_subagent_finish(request_id, *ok, error.clone(), now_ms)
+                {
+                    *trace_id = Some(real_tid);
+                }
             }
             _ => {}
         }
