@@ -46,10 +46,13 @@ pub fn spawn_task_runner_task(
                     }
                 }
                 _ = ticker.tick() => {
+                    let now_ms = now_epoch_ms();
+                    // Keep external hook-observed timers and crons accurate even when native
+                    // Murmur tasks are paused (host harnesses fire their own schedules).
+                    state.reconcile_external_scheduled_tasks(now_ms);
                     if state.tasks_global_paused() {
                         continue;
                     }
-                    let now_ms = now_epoch_ms();
                     let due: Vec<ScheduledTaskRecord> = state
                         .list_all_tasks()
                         .into_iter()

@@ -1743,6 +1743,63 @@ impl DaemonState {
         });
     }
 
+    /// Advances overdue external hook-observed cron schedules to their next fire window,
+    /// transitions expired external one-shot timers (`schedule(DurationSeconds=...)`) to `Done`
+    /// after a 15-second grace window so they do not stay `Armed` forever with negative
+    /// countdowns, and prunes stale terminal ephemeral external tasks from memory.
+    pub fn reconcile_external_scheduled_tasks(&self, now_ms: i64) -> usize {
+        const EXTERNAL_SCHEDULE_FIRE_GRACE_MS: i64 = 15_000;
+        const TERMINAL_EPHEMERAL_TASK_GC_MS: i64 = 60_000;
+
+        let due_external: Vec<ScheduledTaskRecord> = {
+            let Ok(mut ext) = self.external_tasks.lock() else {
+                return 0;
+            };
+            ext.retain(|_, t| {
+                !(t.ephemeral_oneshot
+                    && matches!(
+                        t.state,
+                        TaskOrbState::Done | TaskOrbState::Failed | TaskOrbState::Killed
+                    )
+                    && now_ms.saturating_sub(t.updated_at_ms) > TERMINAL_EPHEMERAL_TASK_GC_MS)
+            });
+            ext.values()
+                .filter(|t| {
+                    t.is_external
+                        && t.state == TaskOrbState::Armed
+                        && t.next_run_at_ms
+                            .is_some_and(|n| now_ms >= n.saturating_add(EXTERNAL_SCHEDULE_FIRE_GRACE_MS))
+                })
+                .cloned()
+                .collect()
+        };
+
+        let mut updated = 0usize;
+        for mut task in due_external {
+            if task.trigger_kind == TaskTriggerKind::OneShot || task.ephemeral_oneshot {
+                task.state = TaskOrbState::Done;
+                task.last_run_at_ms = task.next_run_at_ms;
+                task.last_ok = Some(true);
+                task.run_count = task.run_count.saturating_add(1);
+                task.next_run_at_ms = None;
+                task.updated_at_ms = now_ms;
+                self.upsert_scheduled_task(&task, true);
+                updated += 1;
+            } else if task.trigger_kind == TaskTriggerKind::Cron
+                && let Some(ref expr) = task.cron_expr
+                && let Ok(next_ms) = compute_next_run_ms(expr, now_ms)
+            {
+                task.last_run_at_ms = task.next_run_at_ms;
+                task.run_count = task.run_count.saturating_add(1);
+                task.next_run_at_ms = Some(next_ms);
+                task.updated_at_ms = now_ms;
+                self.upsert_scheduled_task(&task, true);
+                updated += 1;
+            }
+        }
+        updated
+    }
+
     /// Removes a task from SQLite / `external_tasks` and emits a `Killed` `TaskOrb` event.
     pub fn delete_task(&self, id: &str) -> bool {
         let mut removed = self.get_task(id);
@@ -3936,6 +3993,126 @@ mod tests {
         assert_eq!(
             state.reconcile_idle_mcp_subagents("Antigravity · FuzzerLLM", t0 + 30_000),
             0
+        );
+    }
+
+    #[test]
+    fn external_scheduled_tasks_reconcile_completes_overdue_oneshot_and_rolls_cron_forward() {
+        let store = TelemetryStore::open_in_memory().unwrap();
+        let state = DaemonState::new(AppConfig::default(), store, TelemetryCollector::new());
+        let now = now_epoch_ms();
+
+        let make_ext = |id: &str,
+                        kind: TaskTriggerKind,
+                        oneshot: bool,
+                        task_state: TaskOrbState,
+                        cron: Option<&str>,
+                        next_run: Option<i64>,
+                        updated: i64| ScheduledTaskRecord {
+            id: id.to_string(),
+            name: id.to_string(),
+            orchestrator: "Antigravity · FuzzerLLM".to_string(),
+            workspace: Some("/tmp/FuzzerLLM".to_string()),
+            parent_request_id: None,
+            trigger_kind: kind,
+            action_kind: murmur_core::TaskActionKind::External,
+            state: task_state,
+            is_external: true,
+            ephemeral_oneshot: oneshot,
+            cron_expr: cron.map(ToString::to_string),
+            check_cmd: None,
+            check_match_pattern: None,
+            command: None,
+            prompt: None,
+            model: None,
+            target_file: None,
+            timeout_secs: 60,
+            next_run_at_ms: next_run,
+            last_run_at_ms: None,
+            run_count: 0,
+            last_ok: None,
+            last_output: String::new(),
+            created_at_ms: updated,
+            updated_at_ms: updated,
+        };
+
+        // Overdue external one-shot timer (fired 60s ago)
+        state.upsert_scheduled_task(
+            &make_ext(
+                "ext-sched-deadline",
+                TaskTriggerKind::OneShot,
+                true,
+                TaskOrbState::Armed,
+                None,
+                Some(now - 60_000),
+                now - 120_000,
+            ),
+            false,
+        );
+        // Overdue external recurring cron (last scheduled tick 1h ago)
+        state.upsert_scheduled_task(
+            &make_ext(
+                "ext-sched-hourly",
+                TaskTriggerKind::Cron,
+                false,
+                TaskOrbState::Armed,
+                Some("0 * * * *"),
+                Some(now - 3_600_000),
+                now - 3_600_000,
+            ),
+            false,
+        );
+        // Future external one-shot timer (should remain Armed untouched)
+        state.upsert_scheduled_task(
+            &make_ext(
+                "ext-sched-future",
+                TaskTriggerKind::OneShot,
+                true,
+                TaskOrbState::Armed,
+                None,
+                Some(now + 120_000),
+                now,
+            ),
+            false,
+        );
+        // Old completed ephemeral command (should be garbage-collected from external_tasks)
+        state.upsert_scheduled_task(
+            &make_ext(
+                "ext-cmd-old",
+                TaskTriggerKind::OneShot,
+                true,
+                TaskOrbState::Done,
+                None,
+                None,
+                now - 120_000,
+            ),
+            false,
+        );
+
+        let updated = state.reconcile_external_scheduled_tasks(now);
+        assert_eq!(updated, 2);
+
+        let deadline = state.get_task("ext-sched-deadline").unwrap();
+        assert_eq!(deadline.state, TaskOrbState::Done);
+        assert_eq!(deadline.next_run_at_ms, None);
+        assert_eq!(deadline.last_ok, Some(true));
+        assert_eq!(deadline.run_count, 1);
+
+        let hourly = state.get_task("ext-sched-hourly").unwrap();
+        assert_eq!(hourly.state, TaskOrbState::Armed);
+        assert_eq!(hourly.run_count, 1);
+        assert!(
+            hourly.next_run_at_ms.is_some_and(|n| n > now),
+            "overdue external cron next_run_at_ms must roll forward past now"
+        );
+
+        let future = state.get_task("ext-sched-future").unwrap();
+        assert_eq!(future.state, TaskOrbState::Armed);
+        assert_eq!(future.run_count, 0);
+
+        assert!(
+            state.get_task("ext-cmd-old").is_none(),
+            "stale completed ephemeral external task must be garbage-collected"
         );
     }
 }
