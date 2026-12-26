@@ -110,6 +110,7 @@ const GOOGLE_WAVE_COLORS: [Color; 4] = [
 ];
 
 mod canvas;
+mod chat;
 mod graph;
 mod helpers;
 mod inspector;
@@ -120,6 +121,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+use chat::*;
 use graph::*;
 use helpers::*;
 use inspector::*;

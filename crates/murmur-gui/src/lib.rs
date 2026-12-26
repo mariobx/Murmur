@@ -8,6 +8,7 @@
 #[cfg(target_arch = "wasm32")]
 extern crate rust_glass_web as rust_glass;
 
+pub mod agents;
 pub mod app;
 pub mod brands;
 pub mod charts;

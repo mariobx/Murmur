@@ -29,6 +29,19 @@ mod imp {
             .unwrap_or_else(|_| reqwest::Client::new())
     }
 
+    /// For requests that carry the agent token. They go straight to this machine, never through a
+    /// proxy or on to another address. Starting an agent and waiting for its replies take longer
+    /// than other requests.
+    pub fn local_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(4))
+            .build()
+            .expect("a client without special options can always be built")
+    }
+
     /// Saves an export next to the database and returns a message for the user.
     pub fn save_export(name: &str, body: &str) -> String {
         let dir = murmur_core::StorageConfig::default()
@@ -134,6 +147,10 @@ mod imp {
 
     /// The browser applies its own connection limits.
     pub fn http_client() -> reqwest::Client {
+        reqwest::Client::new()
+    }
+
+    pub fn local_http_client() -> reqwest::Client {
         reqwest::Client::new()
     }
 

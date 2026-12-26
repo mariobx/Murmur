@@ -31,6 +31,8 @@ pub(super) fn draw_right_inspector_panel(
     let mut pod_run_override: Option<(String, String)> = None;
     let mut next_stream_filter: Option<InspectorStreamFilter> = None;
 
+    let mut chat = std::mem::take(&mut state.chat);
+
     let mut panel_mat = glass_mat;
     panel_mat.tint = Some(BG_SURFACE.alpha(if ctx.theme.reduce_transparency {
         0.96
@@ -75,6 +77,18 @@ pub(super) fn draw_right_inspector_panel(
             ui.space(8.0);
             ui.separator();
             ui.space(8.0);
+
+            if let SwarmSelection::Core(core_key) = &active_sel
+                && state.mode == SwarmMode::Live
+            {
+                draw_core_view_switch(ui, &mut chat);
+                if chat.open {
+                    if let Some(command) = draw_chat(ui, core_key, &mut chat, live) {
+                        action = SwarmAction::Agent(command);
+                    }
+                    return;
+                }
+            }
 
             let graph = state.active_graph();
 
@@ -185,6 +199,7 @@ pub(super) fn draw_right_inspector_panel(
                     ui.allocate(vec2(ui.available_width(), used.y));
                 });
         });
+    state.chat = chat;
 
     if let Some(next_focus) = toggle_focus_core {
         state.focused_core_key = next_focus;

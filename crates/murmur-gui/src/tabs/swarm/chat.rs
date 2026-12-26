@@ -1,0 +1,541 @@
+#![forbid(unsafe_code)]
+
+//! The Chat view of an orchestrator's inspector: starts an agent and talks to it.
+
+use murmur_core::SecretString;
+use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
+
+use super::*;
+use crate::agents::{Access, AgentCommand, AgentView, ChatLine};
+
+const SCROLL: &str = "swarm_chat_scroll";
+
+/// What the user typed and chose in the Chat view.
+#[derive(Clone, Default)]
+pub(super) struct ChatState {
+    pub(super) open: bool,
+    /// A text field had the keyboard in the last frame, so letters are not shortcuts.
+    pub(super) typing: bool,
+    typing_message: bool,
+    token: String,
+    folder: String,
+    draft: String,
+    /// The node the view was last drawn for.
+    core: String,
+    /// The agent on view, or `None` to start another.
+    agent: Option<String>,
+    /// The start that was last noticed.
+    started: Option<String>,
+    /// The message on its way: the agent and how many it had taken before.
+    sending: Option<(String, u64)>,
+    /// The agent whose End button was pressed once.
+    ending: Option<String>,
+    /// The conversation was scrolled away from its end.
+    scrolled_up: bool,
+    /// How far the conversation can be scrolled.
+    scroll_end: f32,
+    /// Height of the message field and its buttons, below the conversation.
+    composer_h: f32,
+}
+
+// Leaves out the token, which is a plain string while it is being typed.
+impl std::fmt::Debug for ChatState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatState").field("open", &self.open).finish_non_exhaustive()
+    }
+}
+
+impl ChatState {
+    fn show_agent(&mut self, agent: Option<String>) {
+        self.agent = agent;
+        self.ending = None;
+        self.scrolled_up = false;
+        self.draft.clear();
+    }
+
+    /// Picks the agent to show after the node or the list of agents changed.
+    fn follow(&mut self, core_key: &str, live: &LiveDataState) {
+        let agents = &live.agents.agents;
+        let has = |id: &String| agents.iter().any(|agent| agent.id == *id);
+        if live.agents.started != self.started {
+            self.started.clone_from(&live.agents.started);
+            if let Some(id) = self.started.clone().filter(has) {
+                self.core = core_key.to_string();
+                self.show_agent(Some(id));
+                return;
+            }
+        }
+        if self.core != core_key || self.agent.as_ref().is_some_and(|id| !has(id)) {
+            self.core = core_key.to_string();
+            let here = agents.iter().find(|a| SwarmGraph::normalize_orch_key(&a.node) == core_key);
+            self.show_agent(here.map(|agent| agent.id.clone()));
+        }
+    }
+}
+
+/// The switch between the node's details and its chat.
+pub(super) fn draw_core_view_switch(ui: &mut Ui, chat: &mut ChatState) {
+    ui.horizontal(|ui| {
+        ui.spacing = 6.0;
+        if swarm_compact_pill_btn(ui, "Overview", 78.0, !chat.open, None) {
+            chat.open = false;
+        }
+        if swarm_compact_pill_btn(ui, "Chat", 54.0, chat.open, None) {
+            chat.open = true;
+        }
+    });
+    ui.space(8.0);
+}
+
+pub(super) fn draw_chat(
+    ui: &mut Ui,
+    core_key: &str,
+    chat: &mut ChatState,
+    live: &LiveDataState,
+) -> Option<AgentCommand> {
+    let mut command = None;
+    if live.agents.access != Access::In {
+        draw_sign_in(ui, chat, live, &mut command);
+        return command;
+    }
+    chat.follow(core_key, live);
+
+    draw_agent_picker(ui, chat, live);
+    if live.agents.lost {
+        draw_error(ui, "murmurd does not answer. Trying again…");
+    }
+    if let Some(error) = &live.agents.error {
+        draw_error(ui, error);
+    }
+    match live.agents.agents.iter().find(|agent| Some(&agent.id) == chat.agent.as_ref()) {
+        Some(agent) => {
+            draw_conversation(ui, agent, chat);
+            let top = ui.used().max.y;
+            draw_composer(ui, agent, chat, &mut command);
+            let height = ui.used().max.y - top;
+            if (height - chat.composer_h).abs() > 0.5 {
+                chat.composer_h = height;
+                ui.ctx.request_repaint();
+            }
+            if live.agents.shown.as_ref() != Some(&agent.id) {
+                command = command.or(Some(AgentCommand::Show(agent.id.clone())));
+            }
+        }
+        None => draw_start(ui, chat, live, &mut command),
+    }
+    command
+}
+
+fn small(size: f32) -> TextStyle {
+    TextStyle::new(size)
+}
+
+fn eyebrow(ui: &mut Ui, text: &str, color: Color) {
+    ui.styled_text(text, small(9.5).weight(Weight::Semibold).mono(), color);
+    ui.space(3.0);
+}
+
+fn draw_error(ui: &mut Ui, error: &str) {
+    draw_tinted_card(ui, DOT_BAD, |ui| {
+        ui.styled_text(error, small(11.0), TEXT_PRIMARY);
+    });
+    ui.space(8.0);
+}
+
+fn draw_sign_in(
+    ui: &mut Ui,
+    chat: &mut ChatState,
+    live: &LiveDataState,
+    command: &mut Option<AgentCommand>,
+) {
+    if let Some(error) = &live.agents.error {
+        draw_error(ui, error);
+    }
+    draw_recessed_card(ui, |ui| {
+        eyebrow(ui, "AGENT TOKEN", TEXT_MUTED);
+        ui.styled_text(
+            "Run murmurd --new-agent-token on this machine and paste the token here. \
+             Murmur forgets it when it closes.",
+            small(11.0),
+            TEXT_SECONDARY,
+        );
+        ui.space(8.0);
+        let width = ui.available_width();
+        let field = TextEdit::new(&mut chat.token).hint("Token").width(width).password();
+        chat.typing |= ui.add(field).focused;
+        ui.space(8.0);
+        let checking = live.agents.access == Access::Checking;
+        let label = if checking { "Checking…" } else { "Use token" };
+        let ready = !checking && !chat.token.trim().is_empty();
+        if swarm_hud_button(ui, label, None, 92.0, ready, ready) {
+            let token = std::mem::take(&mut chat.token);
+            *command = Some(AgentCommand::SignIn(SecretString::new(token.trim())));
+        }
+    });
+}
+
+/// One pill per agent. Nodes of idle agents fade from the swarm, so this lists them all.
+fn draw_agent_picker(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataState) {
+    const GAP: f32 = 6.0;
+    let mut pills = vec![(None, "New agent".to_string(), None)];
+    pills.extend(live.agents.agents.iter().map(|agent| {
+        let folder = agent.folder.rsplit(['/', '\\']).next().unwrap_or_default();
+        (Some(agent.id.clone()), truncate_chars(folder, 18), Some(agent_status(agent).1))
+    }));
+    let style = small(10.5).weight(Weight::Semibold).mono();
+    let width = |ui: &mut Ui, label: &str| ui.layout_text(label, &style).size.x + 32.0;
+    let mut rows: Vec<Vec<_>> = vec![Vec::new()];
+    let mut left = ui.available_width();
+    for (id, label, dot) in pills {
+        let w = width(ui, &label);
+        if w > left && rows.last().is_some_and(|row| !row.is_empty()) {
+            rows.push(Vec::new());
+            left = ui.available_width();
+        }
+        left -= w + GAP;
+        if let Some(row) = rows.last_mut() {
+            row.push((id, label, dot, w));
+        }
+    }
+    for row in rows {
+        ui.horizontal(|ui| {
+            ui.spacing = GAP;
+            for (id, label, dot, w) in row {
+                if swarm_compact_pill_btn(ui, &label, w, chat.agent == id, dot) && chat.agent != id {
+                    chat.show_agent(id);
+                }
+            }
+        });
+        ui.space(GAP);
+    }
+}
+
+fn draw_start(
+    ui: &mut Ui,
+    chat: &mut ChatState,
+    live: &LiveDataState,
+    command: &mut Option<AgentCommand>,
+) {
+    draw_recessed_card(ui, |ui| {
+        eyebrow(ui, "START CLAUDE CODE", TEXT_MUTED);
+        ui.styled_text(
+            "It works in this folder and asks before it changes anything.",
+            small(11.0),
+            TEXT_SECONDARY,
+        );
+        ui.space(8.0);
+        let width = ui.available_width();
+        let field = TextEdit::new(&mut chat.folder).hint("Full path of a folder").width(width);
+        chat.typing |= ui.add(field).focused;
+        ui.space(8.0);
+        let label = if live.agents.starting { "Starting…" } else { "Start" };
+        let ready = !live.agents.starting && !chat.folder.trim().is_empty();
+        ui.horizontal(|ui| {
+            ui.spacing = 6.0;
+            if swarm_hud_button(ui, label, None, 84.0, ready, ready) {
+                *command = Some(AgentCommand::Start { folder: chat.folder.trim().to_string() });
+            }
+            if swarm_hud_button(ui, "Forget token", None, 104.0, true, false) {
+                *command = Some(AgentCommand::SignOut);
+            }
+        });
+    });
+}
+
+fn agent_status(agent: &AgentView) -> (&'static str, Color) {
+    if agent.ended {
+        ("STOPPED", DOT_BAD)
+    } else if agent.waiting {
+        ("NEEDS YOU", SEMANTIC_AMBER)
+    } else if agent.working {
+        ("WORKING", DOT_OK)
+    } else {
+        ("READY", DOT_IDLE)
+    }
+}
+
+fn draw_conversation(ui: &mut Ui, agent: &AgentView, chat: &mut ChatState) {
+    let height = (ui.available_height() - chat.composer_h).max(80.0);
+    if !chat.scrolled_up {
+        set_scroll_offset(ui, SCROLL, vec2(0.0, chat.scroll_end));
+    }
+    let content_h = ScrollArea::new().id(SCROLL).height(height).fade(10.0, 10.0).show(ui, |ui| {
+        // Leaves room for the scroll bar.
+        let start = ui.next_pos();
+        let width = (ui.available_width() - 12.0).max(160.0);
+        let inner = Rect { min: start, max: vec2(start.x + width, ui.max_rect.max.y) };
+        let (_, used) = ui.in_rect_sized("swarm_chat_lines", inner, |ui| {
+            if agent.cut {
+                ui.styled_text("Older messages are not shown.", small(10.5), TEXT_MUTED);
+                ui.space(8.0);
+            }
+            if agent.chat.is_empty() {
+                ui.styled_text("Send a message to begin.", small(11.5), TEXT_MUTED);
+            }
+            for line in &agent.chat {
+                draw_line(ui, line);
+                ui.space(8.0);
+            }
+        });
+        ui.allocate(vec2(ui.available_width(), used.y));
+        used.y
+    });
+    let offset = scroll_offset(ui, SCROLL).y;
+    let end = (content_h - height).max(0.0);
+    chat.scrolled_up = offset < chat.scroll_end.min(end) - 8.0;
+    if (end - chat.scroll_end).abs() > 0.5 {
+        chat.scroll_end = end;
+        ui.ctx.request_repaint();
+    }
+}
+
+fn draw_line(ui: &mut Ui, line: &ChatLine) {
+    match line {
+        // Not the accent colour: amber is for what needs an answer.
+        ChatLine::You(text) => draw_tinted_card(ui, TEXT_PRIMARY, |ui| {
+            eyebrow(ui, "YOU", TEXT_MUTED);
+            ui.styled_text(text, small(12.0), TEXT_PRIMARY);
+        }),
+        ChatLine::Agent(text) => {
+            ui.styled_text(text.trim_end(), small(12.0), SWARM_OUTPUT_INK);
+        }
+        ChatLine::Thought(text) => {
+            ui.styled_text(text.trim_end(), small(11.0), SWARM_THINK_INK);
+        }
+        ChatLine::Tool { title, status, .. } => {
+            let (label, color) = match status.as_str() {
+                "completed" => ("DONE", DOT_OK),
+                "failed" => ("FAILED", DOT_BAD),
+                "in_progress" => ("RUNNING", SEMANTIC_TEAL),
+                _ => ("PENDING", DOT_IDLE),
+            };
+            draw_recessed_card(ui, |ui| {
+                eyebrow(ui, label, color);
+                ui.styled_text(title, small(11.0).mono(), SWARM_TOOL_INK);
+            });
+        }
+        ChatLine::Asks { what, open: true, .. } => draw_tinted_card(ui, SEMANTIC_AMBER, |ui| {
+            eyebrow(ui, "NEEDS YOU", SEMANTIC_AMBER);
+            ui.styled_text(what, small(11.5), TEXT_PRIMARY);
+            ui.styled_text("Stop refuses this and ends the turn.", small(10.5), TEXT_SECONDARY);
+        }),
+        ChatLine::Asks { what, .. } => {
+            ui.styled_text(what, small(11.0), TEXT_SECONDARY);
+        }
+        ChatLine::Note(text) => {
+            ui.styled_text(text, small(11.0), TEXT_MUTED);
+        }
+    }
+}
+
+fn draw_composer(
+    ui: &mut Ui,
+    agent: &AgentView,
+    chat: &mut ChatState,
+    command: &mut Option<AgentCommand>,
+) {
+    // The message stays in the field until the agent has taken it.
+    if let Some((id, before)) = &chat.sending
+        && !agent.sending
+    {
+        if *id == agent.id && agent.sent > *before {
+            chat.draft.clear();
+            chat.sending = None;
+        } else if *id != agent.id {
+            chat.sending = None;
+        }
+    }
+    ui.space(8.0);
+    let ready = !agent.ended && !agent.working && !agent.sending && !chat.draft.trim().is_empty();
+    let shift = ui.ctx.input.modifiers.shift;
+    // Enter sends and Shift+Enter starts a new line. The field would take both as a new line.
+    let enter = chat.typing_message && !shift && ui.ctx.input.take_key(Key::Enter);
+    if enter {
+        ui.ctx.input.text.retain(|c| c != '\n' && c != '\r');
+    }
+    let width = ui.available_width();
+    let hint = if agent.ended { "This agent has stopped" } else { "Message" };
+    let field = TextEdit::new(&mut chat.draft).hint(hint).rows(3).width(width);
+    chat.typing_message = ui.add(field).focused;
+    chat.typing |= chat.typing_message;
+    ui.space(8.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing = 6.0;
+        let (status, color) = agent_status(agent);
+        draw_rfc_pill(ui, status, Some(color), agent.working || agent.waiting);
+        let ending = chat.ending.as_ref() == Some(&agent.id);
+        let (end_label, end_w) = if ending { ("End for good?", 104.0) } else { ("End", 48.0) };
+        ui.space((ui.available_width() - end_w - 64.0 - 6.0 * 2.0).max(0.0));
+        if swarm_hud_button(ui, end_label, ending.then_some(DOT_BAD), end_w, true, false) {
+            if ending {
+                *command = Some(AgentCommand::End(agent.id.clone()));
+            }
+            chat.ending = (!ending).then(|| agent.id.clone());
+        }
+        if agent.working {
+            if swarm_hud_button(ui, "Stop", None, 64.0, true, false) {
+                *command = Some(AgentCommand::Cancel(agent.id.clone()));
+            }
+        } else if swarm_hud_button(ui, "Send", None, 64.0, ready, ready) || (enter && ready) {
+            chat.sending = Some((agent.id.clone(), agent.sent));
+            chat.scrolled_up = false;
+            let text = chat.draft.trim().to_string();
+            *command = Some(AgentCommand::Send { id: agent.id.clone(), text });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rust_glass::input::Event;
+
+    use super::*;
+
+    struct Screen {
+        ctx: Context,
+        brands: BrandTextureAtlas,
+        state: SwarmCanvasState,
+        live: LiveDataState,
+        time: f64,
+    }
+
+    impl Screen {
+        fn new() -> Self {
+            let mut ctx = Context::new();
+            let brands = BrandTextureAtlas::load(&mut ctx);
+            let mut state = SwarmCanvasState::default();
+            state.select_core();
+            state.chat.open = true;
+            let mut live = LiveDataState::default();
+            live.agents.access = Access::In;
+            let mut screen = Self { ctx, brands, state, live, time: 0.0 };
+            screen.wait();
+            screen
+        }
+
+        fn frame(&mut self, events: &[Event]) -> SwarmAction {
+            self.time += 0.05;
+            self.ctx.begin_frame(vec2(1280.0, 800.0), 1.0, self.time, events);
+            let action = show_swarm_fullscreen(
+                &mut self.ctx,
+                rect(18.0, 76.0, 1244.0, 712.0),
+                Material::THICK,
+                AccentPreset::ProMonochrome,
+                &self.brands,
+                &mut self.state,
+                &self.live,
+            );
+            self.ctx.end_frame();
+            action
+        }
+
+        fn wait(&mut self) {
+            for _ in 0..30 {
+                self.frame(&[]);
+            }
+        }
+
+        fn click(&mut self, x: f32, y: f32) {
+            self.frame(&[Event::PointerMoved(vec2(x, y))]);
+            self.frame(&[Event::PointerDown]);
+            self.frame(&[Event::PointerUp]);
+        }
+
+        fn add_agent(&mut self, id: &str, folder: &str) {
+            let node = format!("Claude Code · {folder}");
+            let folder = format!("/home/me/{folder}");
+            self.live.agents.agents.push(AgentView { id: id.into(), node, folder, ..Default::default() });
+        }
+    }
+
+    #[test]
+    fn typing_a_message_is_not_a_shortcut() {
+        let mut screen = Screen::new();
+        screen.add_agent("a", "site");
+        screen.live.agents.started = Some("a".into());
+        assert_eq!(screen.frame(&[]), SwarmAction::Agent(AgentCommand::Show("a".into())));
+        screen.live.agents.shown = Some("a".into());
+
+        screen.click(1050.0, 690.0);
+        for letter in ["f", "r", "0"] {
+            let key = Key::Char(letter.chars().next().unwrap());
+            screen.frame(&[Event::Key(key), Event::Text(letter.into())]);
+        }
+        assert_eq!(screen.state.chat.draft, "fr0");
+        assert!(screen.state.mode == SwarmMode::Live && screen.state.auto_fit);
+
+        // The message stays in the field until the agent has taken it.
+        let sent = AgentCommand::Send { id: "a".into(), text: "fr0".into() };
+        let enter = [Event::Key(Key::Enter), Event::Text("\n".into())];
+        assert_eq!(screen.frame(&enter), SwarmAction::Agent(sent.clone()));
+        screen.live.agents.agents[0].sending = true;
+        screen.frame(&[]);
+        assert_eq!(screen.state.chat.draft, "fr0");
+        screen.live.agents.agents[0].sending = false;
+        screen.frame(&[]);
+        assert_eq!(screen.state.chat.draft, "fr0", "the agent refused it");
+        assert_eq!(screen.frame(&enter), SwarmAction::Agent(sent));
+        screen.live.agents.agents[0].sent = 1;
+        screen.frame(&[]);
+        assert_eq!(screen.state.chat.draft, "");
+
+        // Outside the field, the shortcuts work again.
+        screen.frame(&[Event::Key(Key::Escape)]);
+        screen.frame(&[]);
+        screen.frame(&[Event::Key(Key::Char('f'))]);
+        assert!(!screen.state.auto_fit);
+    }
+
+    #[test]
+    fn the_chat_follows_its_end_until_scrolled_up() {
+        let mut screen = Screen::new();
+        screen.add_agent("a", "site");
+        screen.live.agents.started = Some("a".into());
+        let say = |screen: &mut Screen| {
+            for i in 0..20 {
+                let line = Arc::new(ChatLine::You(format!("message {i}")));
+                screen.live.agents.agents[0].chat.push(line);
+            }
+            screen.wait();
+            screen.state.chat.scroll_end
+        };
+        let end = say(&mut screen);
+        assert!(end > 100.0 && !screen.state.chat.scrolled_up);
+        assert!(say(&mut screen) > end && !screen.state.chat.scrolled_up);
+
+        screen.frame(&[Event::PointerMoved(vec2(1050.0, 400.0))]);
+        screen.frame(&[Event::Scroll(vec2(0.0, 300.0))]);
+        screen.wait();
+        assert!(screen.state.chat.scrolled_up);
+        say(&mut screen);
+        assert!(screen.state.chat.scrolled_up);
+        screen.frame(&[Event::Scroll(vec2(0.0, -9000.0))]);
+        screen.wait();
+        assert!(!screen.state.chat.scrolled_up);
+    }
+
+    #[test]
+    fn each_node_shows_its_own_agent() {
+        let mut live = LiveDataState::default();
+        let mut chat = ChatState::default();
+        for (id, node) in [("a", "Claude Code · One"), ("b", "Claude Code · Two")] {
+            live.agents.agents.push(AgentView { id: id.into(), node: node.into(), ..Default::default() });
+        }
+        chat.follow("claude code · two", &live);
+        assert_eq!(chat.agent.as_deref(), Some("b"));
+        chat.follow("claude code · one", &live);
+        assert_eq!(chat.agent.as_deref(), Some("a"));
+        live.agents.agents.clear();
+        chat.follow("claude code · one", &live);
+        assert_eq!(chat.agent, None);
+    }
+
+    #[test]
+    fn a_half_typed_token_is_not_printed() {
+        let chat = ChatState { token: "secret".into(), ..Default::default() };
+        assert!(!format!("{chat:?}").contains("secret"));
+    }
+}
