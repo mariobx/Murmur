@@ -37,7 +37,7 @@
 
 ## Quick Start
 
-### 1. Build from Source (Rust 1.88+)
+### 1. Build from Source (Rust 1.90+)
 
 ```bash
 cargo build --release --workspace
@@ -77,6 +77,18 @@ cargo build --release -p murmur-daemon --features web-ui
 Set `web_ui = true` in `~/.config/murmur/config.toml`, start `murmurd` and open `http://localhost:11435/app/`. Browsers only offer WebGPU on `localhost` or over HTTPS, so reach a remote daemon through a tunnel: `ssh -L 11435:127.0.0.1:11435 user@host`.
 
 Run both build steps again after changing the GUI. In a browser the app only talks to the daemon that served it, and the paste buttons do nothing (Ctrl+V works).
+
+### 5. Optional: Install Without the GUI
+
+The gateway, MCP server, hooks and tracing all live in `murmurd`, which contains no GUI code. On a server, or if you only want delegation, build just that:
+
+```bash
+cargo build --release -p murmur-daemon
+install -Dm755 target/release/murmurd ~/.local/bin/murmurd
+murmurd
+```
+
+Step 3 keeps it running in the background. Without the setup wizard, add your GPU machines to `~/.config/murmur/config.toml` (see [Configuration](#configuration-configmurmurconfigtoml)) and point your orchestrator at `http://127.0.0.1:11435/mcp`. The `murmur` commands, such as `murmur run`, come with the GUI and are not included.
 
 ---
 
