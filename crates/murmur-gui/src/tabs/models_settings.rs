@@ -6,13 +6,14 @@ use murmur_core::{
     AppConfig, BackendKind, CodingEvalSummary, DashboardSnapshot, HarnessConnectRequest,
     HarnessKind, HarnessStatus, LocalEngineStatus, MemoryFitStatus, ModelType,
     ProviderStatusEntry, ProviderTestRequest, RemoteNode, RemoteNodeStatus, RemoteProtocol,
-    SdkConnectSnippet, SubscriptionBridgeStatus, UnifiedModelInfo, WakeLockMode,
+    SdkConnectSnippet, SecretString, SubscriptionBridgeStatus, UnifiedModelInfo, WakeLockMode,
     canonical_model_key, default_local_engine_presets, evaluate_model_fit,
     evaluate_provider_statuses,
 };
 use rust_glass::context::Cursor;
 use rust_glass::prelude::*;
 
+use crate::agents::{Access, AgentCommand, AgentsState};
 use crate::brands::{BrandTextureAtlas, draw_brand_texture_medallion};
 use crate::client::{ClientCommand, LiveDataState};
 use crate::wizard::{
@@ -72,6 +73,17 @@ pub struct ModelsSettingsState {
     pub node_action: Option<NodeEditAction>,
     pub open_wizard_requested: bool,
     pub test_pulse_requested: bool,
+    pub agent_token: TokenField,
+}
+
+/// Holds the agent token only until it is used, and keeps it out of debug output.
+#[derive(Clone, Default)]
+pub struct TokenField(String);
+
+impl std::fmt::Debug for TokenField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenField")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +117,7 @@ impl Default for ModelsSettingsState {
             node_action: None,
             open_wizard_requested: false,
             test_pulse_requested: false,
+            agent_token: TokenField::default(),
         }
     }
 }
@@ -595,6 +608,8 @@ pub fn show_models_tab(
             } else {
                 draw_wakelock_card(ui, state, config, snapshot);
                 ui.space(8.0);
+                draw_agent_control_card(ui, &mut state.agent_token, &live.agents, pending_cmds);
+                ui.space(8.0);
                 draw_diagnostics_card(ui, state, demo_running);
             }
         });
@@ -602,6 +617,8 @@ pub fn show_models_tab(
         draw_appearance_section(ui, appearance, state);
         ui.space(8.0);
         draw_wakelock_card(ui, state, config, snapshot);
+        ui.space(8.0);
+        draw_agent_control_card(ui, &mut state.agent_token, &live.agents, pending_cmds);
         ui.space(8.0);
         draw_diagnostics_card(ui, state, demo_running);
     }
@@ -1953,6 +1970,68 @@ fn find_coding_eval<'a>(
     })
 }
 
+/// The switch for agent control. It needs the token, so that no other program can turn it on.
+fn draw_agent_control_card(
+    ui: &mut Ui,
+    token: &mut TokenField,
+    agents: &AgentsState,
+    pending_cmds: &mut Vec<ClientCommand>,
+) {
+    let caption = |ui: &mut Ui, text: &str, color| {
+        ui.space(4.0);
+        ui.styled_text(text, TextStyle::new(11.0), color);
+    };
+    rfc_section(ui, "Agent Control", |ui| {
+        if agents.access == Access::In {
+            let on = agents.switching.unwrap_or(agents.on);
+            draw_setting_control_row(
+                ui,
+                "agent_control_row",
+                Icon::User,
+                if on { DOT_OK } else { TEXT_SECONDARY },
+                "Start and Control Agents",
+                56.0,
+                |ui| {
+                    let mut wanted = on;
+                    ui.add_enabled(agents.switching.is_none() && !agents.lost, |ui| {
+                        ui.add(Toggle::new(&mut wanted));
+                    });
+                    if wanted != on {
+                        pending_cmds.push(ClientCommand::Agent(AgentCommand::Switch(wanted)));
+                    }
+                },
+            );
+            match agents.agents.iter().filter(|agent| !agent.ended).count() {
+                0 => caption(ui, "Start agents from a main agent's Chat view in the Swarm tab.", TEXT_MUTED),
+                1 => caption(ui, "Turning this off ends the agent that is running.", DOT_WARN),
+                n => caption(ui, &format!("Turning this off ends the {n} agents that are running."), DOT_WARN),
+            }
+        } else {
+            let about = "To turn this on or off, run murmurd --new-agent-token on this machine, restart murmurd \
+                         and paste the token here. Murmur forgets it when it closes.";
+            caption(ui, about, TEXT_MUTED);
+            ui.space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                let width = (ui.available_width() - 100.0).max(100.0);
+                ui.add(TextEdit::new(&mut token.0).hint("Agent token").width(width).password());
+                let checking = agents.access == Access::Checking;
+                let label = if checking { "Checking…" } else { "Use token" };
+                let ready = !checking && !token.0.trim().is_empty();
+                if rfc_action_button(ui, label, None, 92.0, ready, ready) {
+                    let token = SecretString::new(std::mem::take(&mut token.0).trim());
+                    pending_cmds.push(ClientCommand::Agent(AgentCommand::SignIn(token)));
+                }
+            });
+        }
+        if agents.lost {
+            caption(ui, "murmurd does not answer. Trying again…", DOT_BAD);
+        } else if let Some(error) = &agents.error {
+            caption(ui, error, DOT_BAD);
+        }
+    });
+}
+
 fn draw_diagnostics_card(ui: &mut Ui, state: &mut ModelsSettingsState, demo_running: bool) {
     rfc_section(ui, "Diagnostics", |ui| {
         let btn_label = if demo_running {
@@ -2525,6 +2604,8 @@ fn fit_rank(status: MemoryFitStatus) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use rust_glass::input::Event;
+
     use super::*;
 
     #[test]
@@ -2542,5 +2623,49 @@ mod tests {
             assert_eq!(protocol_from_idx(protocol_to_idx(proto)), proto);
         }
         assert_eq!(protocol_from_idx(99), RemoteProtocol::OpenAi);
+    }
+
+    /// Clicks all over the card and returns what was sent.
+    fn click_agent_card(token: &mut TokenField, agents: &AgentsState) -> Vec<ClientCommand> {
+        let mut ctx = Context::new();
+        let (mut sent, mut time) = (Vec::new(), 0.0);
+        let mut frame = |events: &[Event]| {
+            time += 0.05;
+            ctx.begin_frame(vec2(600.0, 300.0), 1.0, time, events);
+            region(&mut ctx, "page", rect(0.0, 0.0, 600.0, 300.0), |ui| {
+                draw_agent_control_card(ui, token, agents, &mut sent);
+            });
+            ctx.end_frame();
+        };
+        frame(&[]);
+        for y in (10..200).step_by(10) {
+            for x in [540.0, 560.0] {
+                frame(&[Event::PointerMoved(vec2(x, y as f32))]);
+                frame(&[Event::PointerDown]);
+                frame(&[Event::PointerUp]);
+            }
+        }
+        sent
+    }
+
+    #[test]
+    fn the_agent_switch_needs_a_token() {
+        let mut agents = AgentsState::default();
+        assert!(click_agent_card(&mut TokenField::default(), &agents).is_empty());
+
+        let mut token = TokenField(" secret ".into());
+        assert!(!format!("{token:?}").contains("secret"));
+        let sent = click_agent_card(&mut token, &agents);
+        let [ClientCommand::Agent(AgentCommand::SignIn(secret))] = &sent[..] else { panic!("{sent:?}") };
+        assert!(secret.expose() == "secret" && token.0.is_empty());
+
+        agents.access = Access::In;
+        let sent = click_agent_card(&mut token, &agents);
+        assert!(!sent.is_empty());
+        for command in &sent {
+            assert!(matches!(command, ClientCommand::Agent(AgentCommand::Switch(true))), "{command:?}");
+        }
+        agents.switching = Some(true);
+        assert!(click_agent_card(&mut token, &agents).is_empty());
     }
 }

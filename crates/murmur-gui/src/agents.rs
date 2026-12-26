@@ -30,6 +30,8 @@ const LONG_LINE: usize = 4000;
 pub enum AgentCommand {
     SignIn(SecretString),
     SignOut,
+    /// Turn agent control on or off. Turning it off ends every agent.
+    Switch(bool),
     Start { folder: String },
     /// Follow this agent's conversation. Only one is followed at a time, because browsers allow
     /// few connections.
@@ -58,6 +60,10 @@ pub struct AgentsState {
     /// Counts sign-ins, so that nothing from an earlier one is shown.
     session: u64,
     pub access: Access,
+    /// Whether agent control is on.
+    pub on: bool,
+    /// What it is being switched to.
+    pub switching: Option<bool>,
     pub agents: Vec<AgentView>,
     pub starting: bool,
     /// The agent that was started last.
@@ -353,6 +359,7 @@ impl Session {
             .map_err(|_| Failure { status: None, error: "this murmurd has no agent control".into() })?;
         self.update(|agents| {
             agents.access = Access::In;
+            agents.on = reply["on"] != false;
             agents.lost = false;
             agents.update_list(listed);
         });
@@ -418,6 +425,13 @@ impl Session {
 
     async fn run(self, command: AgentCommand) {
         let done = match command {
+            AgentCommand::Switch(on) => {
+                self.update(|agents| agents.switching = Some(on));
+                let switched = self.call(Method::PUT, "/control", Some(json!({ "on": on }))).await;
+                let _ = self.refresh().await;
+                self.update(|agents| agents.switching = None);
+                switched
+            }
             AgentCommand::Start { folder } => {
                 self.update(|agents| agents.starting = true);
                 let started = self.call(Method::POST, "", Some(json!({ "folder": folder }))).await;
@@ -556,6 +570,7 @@ impl AgentLink {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
 
@@ -666,9 +681,10 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
+        let off = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let (mut stream, log) = (stream.unwrap(), Arc::clone(&log));
+                let (mut stream, log, off) = (stream.unwrap(), Arc::clone(&log), Arc::clone(&off));
                 std::thread::spawn(move || {
                     let mut buffer = [0; 4096];
                     let n = stream.read(&mut buffer).unwrap_or(0);
@@ -684,12 +700,17 @@ mod tests {
                     } else if line.contains("events?after=") {
                         std::thread::sleep(Duration::from_secs(5));
                         ("200 OK", json!({ "missed": false, "events": [], "next": 1, "ended": false }))
+                    } else if line.starts_with("PUT /api/v1/agents/control ") {
+                        off.store(request.ends_with(r#"{"on":false}"#), Ordering::Relaxed);
+                        ("200 OK", json!({ "ok": true }))
+                    } else if off.load(Ordering::Relaxed) {
+                        ("200 OK", json!({ "on": false, "agents": [] }))
                     } else if line.starts_with("POST") {
                         ("409 Conflict", json!({ "ok": false, "error": "the agent is still working" }))
                     } else {
                         let agent = json!({ "id": "a", "node": "Claude Code · x", "session_id": "s",
                             "folder": "/x", "working": false, "waiting": [], "ended": false });
-                        ("200 OK", json!({ "agents": [agent] }))
+                        ("200 OK", json!({ "on": true, "agents": [agent] }))
                     };
                     let body = body.to_string();
                     let _ = write!(
@@ -741,6 +762,13 @@ mod tests {
         let agents = until(&state, |agents| agents.error.is_some()).await;
         assert_eq!(agents.error.as_deref(), Some("the agent is still working"));
         assert_eq!((agents.agents[0].sent, agents.agents[0].sending), (0, false));
+
+        // Whoever has the token stays signed in while agent control is off, to turn it on again.
+        link.handle(&url, AgentCommand::Switch(false));
+        let agents = until(&state, |agents| !agents.on && agents.switching.is_none()).await;
+        assert_eq!((agents.access, agents.agents.len(), agents.error), (Access::In, 0, None));
+        link.handle(&url, AgentCommand::Switch(true));
+        until(&state, |agents| agents.on && agents.agents.len() == 1).await;
 
         link.sign_out();
         let agents = state.lock().unwrap().agents.clone();
