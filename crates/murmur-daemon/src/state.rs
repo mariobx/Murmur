@@ -1686,8 +1686,18 @@ impl DaemonState {
         let mut list: Vec<ScheduledTaskRecord> = by_id
             .into_values()
             .filter(|t| {
-                !(t.state == TaskOrbState::Killed
-                    && now_ms.saturating_sub(t.updated_at_ms) > 10_000)
+                if t.state == TaskOrbState::Killed
+                    && now_ms.saturating_sub(t.updated_at_ms) > 10_000
+                {
+                    return false;
+                }
+                if t.ephemeral_oneshot
+                    && matches!(t.state, TaskOrbState::Done | TaskOrbState::Failed)
+                    && now_ms.saturating_sub(t.updated_at_ms) > 12_000
+                {
+                    return false;
+                }
+                true
             })
             .collect();
         list.sort_by_key(|t| std::cmp::Reverse(t.updated_at_ms));
@@ -4113,6 +4123,27 @@ mod tests {
         assert!(
             state.get_task("ext-cmd-old").is_none(),
             "stale completed ephemeral external task must be garbage-collected"
+        );
+
+        // Newly completed ephemeral command >12s old is excluded from list_all_tasks()
+        state.upsert_scheduled_task(
+            &make_ext(
+                "ext-cmd-recent-done",
+                TaskTriggerKind::OneShot,
+                true,
+                TaskOrbState::Done,
+                None,
+                None,
+                now - 20_000,
+            ),
+            false,
+        );
+        assert!(
+            state
+                .list_all_tasks()
+                .iter()
+                .all(|t| t.id != "ext-cmd-recent-done"),
+            "ephemeral completed tasks older than 12s must not appear in /api/v1/tasks"
         );
     }
 }

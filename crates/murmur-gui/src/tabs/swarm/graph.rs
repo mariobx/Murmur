@@ -625,6 +625,14 @@ impl SwarmGraph {
 
     pub(super) fn sync_tasks(&mut self, tasks: &[ScheduledTaskRecord]) {
         for task in tasks {
+            // Do not materialize already-finished ephemeral one-shot commands on GUI open;
+            // only update ones already visible on the live canvas or actively running/armed.
+            if task.ephemeral_oneshot
+                && task.state.is_terminal()
+                && !self.task_orbs.contains_key(&task.id)
+            {
+                continue;
+            }
             let pulse = task.state == TaskOrbState::Running;
             self.upsert_task_orb(task.clone(), pulse);
         }
@@ -1868,6 +1876,13 @@ impl SwarmGraph {
         snapshot: Option<&DashboardSnapshot>,
     ) {
         for s in summaries {
+            let existing_canon =
+                self.resolve_canonical_req_id(&s.request_id, s.correlation_id.as_deref());
+            // Do not spawn brand-new pods/petals on GUI open for runs that already finished
+            // before the window opened (historical runs belong in Traces & Replay).
+            if s.phase.is_terminal() && !self.runs.contains_key(&existing_canon) {
+                continue;
+            }
             let ev = SwarmEvent::Dispatch {
                 ts_ms: s.started_at_ms,
                 request_id: s.request_id.clone(),

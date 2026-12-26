@@ -2156,3 +2156,89 @@ fn cron_countdown_auto_rolls_past_now() {
         "effective_next_run_ms should roll past now_ms ({now_ms}), got {rolled}"
     );
 }
+
+#[test]
+fn startup_hydration_skips_already_finished_ephemeral_commands_and_terminal_runs() {
+    let mut graph = SwarmGraph::default();
+    let done_cmd = ScheduledTaskRecord {
+        id: "ext-cmd-old-done".to_string(),
+        name: "Finished command".to_string(),
+        orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+        trigger_kind: TaskTriggerKind::OneShot,
+        action_kind: TaskActionKind::Shell,
+        state: TaskOrbState::Done,
+        ephemeral_oneshot: true,
+        ..Default::default()
+    };
+    let running_cmd = ScheduledTaskRecord {
+        id: "ext-cmd-live".to_string(),
+        name: "Live command".to_string(),
+        orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+        trigger_kind: TaskTriggerKind::OneShot,
+        action_kind: TaskActionKind::Shell,
+        state: TaskOrbState::Running,
+        ephemeral_oneshot: true,
+        ..Default::default()
+    };
+    let armed_cron = ScheduledTaskRecord {
+        id: "ext-sched-hourly".to_string(),
+        name: "Hourly cron".to_string(),
+        orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+        trigger_kind: TaskTriggerKind::Cron,
+        action_kind: TaskActionKind::External,
+        state: TaskOrbState::Armed,
+        ephemeral_oneshot: false,
+        ..Default::default()
+    };
+    graph.sync_tasks(&[done_cmd, running_cmd, armed_cron]);
+    assert!(
+        !graph.task_orbs.contains_key("ext-cmd-old-done"),
+        "already-done ephemeral command must not spawn on GUI open"
+    );
+    assert!(graph.task_orbs.contains_key("ext-cmd-live"));
+    assert!(graph.task_orbs.contains_key("ext-sched-hourly"));
+
+    // Terminal summary from before GUI open must not spawn a stale pod, while in-flight does.
+    let done_run = SwarmRunSummary {
+        request_id: "req-old-done".to_string(),
+        correlation_id: None,
+        parent_request_id: None,
+        orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+        agent_name: None,
+        node: "local".to_string(),
+        backend: BackendKind::Strata,
+        model: "qwen4".to_string(),
+        asked_model: "strata/qwen4".to_string(),
+        task_type: None,
+        route_reason: None,
+        attempt: None,
+        phase: SwarmPhase::Done,
+        started_at_ms: 1000,
+        ended_at_ms: Some(2000),
+        prompt_preview: String::new(),
+        system_preview: None,
+        thinking_preview: String::new(),
+        output_preview: String::new(),
+        tool_preview: String::new(),
+        decode_tps: 60.0,
+        latency_ms: 1000.0,
+        ttft_ms: Some(100.0),
+        prompt_tokens: 10,
+        completion_tokens: 20,
+        reasoning_tokens: 0,
+        status_code: 200,
+        error: None,
+        trace_id: None,
+    };
+    let mut live_run = done_run.clone();
+    live_run.request_id = "req-live".to_string();
+    live_run.phase = SwarmPhase::Streaming;
+    live_run.ended_at_ms = None;
+
+    graph.hydrate_from_summaries(&[done_run, live_run], None);
+    assert!(
+        !graph.runs.contains_key("req-old-done"),
+        "already-finished run must not materialize as a fresh pod on GUI open"
+    );
+    assert!(graph.runs.contains_key("req-live"));
+}
