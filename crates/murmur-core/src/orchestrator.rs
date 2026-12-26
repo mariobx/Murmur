@@ -327,7 +327,7 @@ pub struct OrchestrateFileRequest {
     pub edit_mode: OrchestrateEditMode,
     /// Allow shrinking an existing >100-line file by >60% (disables destructive stub-overwrite guard).
     pub allow_shrink: bool,
-    /// Restore pre-existing target file bytes if all attempts fail (default true).
+    /// If all attempts fail, restore the target file, or remove it if this job created it (default true).
     #[serde(default = "default_true", alias = "rollback_on_verify_fail")]
     pub rollback_on_fail: bool,
     /// Optional 1-indexed inclusive `[start_line, end_line]` slice edit window on an existing file.
@@ -420,7 +420,7 @@ pub struct OrchestrateFileResponse {
     pub verify_output: String,
     /// Error message, if any.
     pub error: Option<String>,
-    /// True when a pre-existing target file was atomically restored after all attempts failed.
+    /// True when all attempts failed and the target file was restored, or removed if it was new.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rolled_back: bool,
     /// Attempt history.
