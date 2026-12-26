@@ -5424,7 +5424,8 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
                         { "id": "patch-worker" },
                         { "id": "stub-worker" },
                         { "id": "refusal-worker" },
-                        { "id": "broken-verify-worker" }
+                        { "id": "broken-verify-worker" },
+                        { "id": "slice-worker" }
                     ]
                 }))
             }),
@@ -5438,6 +5439,19 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
                     count.fetch_add(1, Ordering::SeqCst);
                     let model = body["model"].as_str().unwrap_or("").to_string();
                     captured.lock().unwrap().push(body);
+
+                    if model == "slice-worker" {
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"```python\\ndef func_0250(value: int) -> int:\\n    return value + 25000\\n```\"}}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":14}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap();
+                    }
 
                     if model == "refusal-worker" {
                         let sse = concat!(
@@ -5915,4 +5929,38 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
         err_txt.contains("no_think=false"),
         "explicit no_think=false must never be coerced to no_think=true: {nt_json}"
     );
+
+    // 10. Verify target_lines slice edit mode feeds ONLY header + slice and splices cleanly
+    let (_, slice_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_file",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "target": "src/large_module.py",
+            "spec": "Update func_0250 to add 25000",
+            "model": "dyn-gpu/slice-worker",
+            "target_lines": [501, 502],
+            "retries": 0
+        }),
+    )
+    .await;
+    let slice_json: Value =
+        serde_json::from_str(slice_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(slice_json["ok"], true, "{slice_json}");
+    let spliced_disk = std::fs::read_to_string(&large_file).unwrap();
+    assert!(spliced_disk.contains("return value + 25000"));
+    assert!(spliced_disk.contains("def func_0000("));
+    assert!(spliced_disk.contains("# END_MARKER_520"));
+    {
+        let bodies = captured_bodies.lock().unwrap();
+        let last = bodies.last().expect("slice prompt captured");
+        let user_msg = last["messages"][1]["content"].as_str().unwrap_or("");
+        assert!(
+            user_msg.len() < 6_000,
+            "target_lines prompt must be compact (got {} bytes)",
+            user_msg.len()
+        );
+    }
 }

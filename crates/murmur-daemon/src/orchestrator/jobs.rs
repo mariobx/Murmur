@@ -34,6 +34,7 @@ struct JobEntry {
     model: String,
     attempt: u32,
     phase: String,
+    effective_tok_s: f64,
     lines_written: usize,
     content_chars: usize,
     reasoning_chars: usize,
@@ -64,6 +65,7 @@ impl JobEntry {
             attempt: self.attempt,
             phase: self.phase.clone(),
             elapsed_ms,
+            effective_tok_s: self.effective_tok_s,
             lines_written: self.lines_written,
             content_chars: self.content_chars,
             reasoning_chars: self.reasoning_chars,
@@ -149,6 +151,7 @@ impl OrchestrateJobRegistry {
             model: String::new(),
             attempt: 0,
             phase: "queued".to_string(),
+            effective_tok_s: 0.0,
             lines_written: 0,
             content_chars: 0,
             reasoning_chars: 0,
@@ -303,6 +306,7 @@ impl OrchestrateJobRegistry {
                 entry.node = resp.node.clone();
                 entry.model = resp.model.clone();
                 entry.attempt = resp.attempts;
+                entry.effective_tok_s = (resp.effective_tok_s * 10.0).round() / 10.0;
                 entry.lines_written = resp.lines_written;
                 entry.phase = if resp.ok {
                     "done".to_string()

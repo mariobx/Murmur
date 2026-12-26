@@ -1035,6 +1035,103 @@ pub fn detect_refusal_prose(raw_response: &str, extracted: &str, markdown: bool)
     None
 }
 
+/// Extract header/imports context plus the target 1-indexed inclusive `[start_line, end_line]`
+/// slice (with read-only surrounding lines) for surgical large-file editing.
+pub fn build_line_slice_sections(
+    original: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Result<(String, String), String> {
+    let lines: Vec<&str> = original.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return Err("target_lines cannot be used on an empty file".to_string());
+    }
+    if start_line == 0 || end_line < start_line || end_line > total {
+        return Err(format!(
+            "target_lines [{start_line}, {end_line}] out of range for {total}-line file (must be 1..={total})"
+        ));
+    }
+
+    // Header/imports context (first up to 60 lines before the slice, capped at 4 KB).
+    let header_end = (start_line - 1).min(60);
+    let mut header = String::new();
+    for (idx, line) in lines[..header_end].iter().enumerate() {
+        let formatted = format!("{:>4}: {line}\n", idx + 1);
+        if header.len() + formatted.len() > 4 * 1024 {
+            break;
+        }
+        header.push_str(&formatted);
+    }
+
+    let ctx_before_start = start_line.saturating_sub(1).saturating_sub(5);
+    let ctx_before_end = start_line - 1;
+    let ctx_after_start = end_line;
+    let ctx_after_end = (end_line + 5).min(total);
+
+    let mut slice_buf = String::new();
+    if ctx_before_start < ctx_before_end {
+        slice_buf.push_str("## Read-only context above target slice\n");
+        for (i, line) in lines[ctx_before_start..ctx_before_end].iter().enumerate() {
+            slice_buf.push_str(&format!("{:>4}: {line}\n", ctx_before_start + i + 1));
+        }
+    }
+    slice_buf.push_str(&format!(
+        "## Editable target slice (lines {start_line}..={end_line} — output ONLY the replacement for these lines)\n"
+    ));
+    for line in &lines[start_line - 1..end_line] {
+        slice_buf.push_str(line);
+        slice_buf.push('\n');
+    }
+    if ctx_after_start < ctx_after_end {
+        slice_buf.push_str("## Read-only context below target slice\n");
+        for (i, line) in lines[ctx_after_start..ctx_after_end].iter().enumerate() {
+            slice_buf.push_str(&format!("{:>4}: {line}\n", ctx_after_start + i + 1));
+        }
+    }
+
+    Ok((header, slice_buf))
+}
+
+/// Splice replacement text cleanly into 1-indexed inclusive `[start_line, end_line]` of `original`,
+/// preserving untouched lines, CRLF/LF line endings, and trailing newline verbatim.
+pub fn splice_line_slice(
+    original: &str,
+    start_line: usize,
+    end_line: usize,
+    replacement: &str,
+) -> Result<String, String> {
+    let use_crlf = original.contains("\r\n");
+    let had_trailing_nl = original.ends_with('\n');
+    let normalized = if use_crlf {
+        original.replace("\r\n", "\n")
+    } else {
+        original.to_string()
+    };
+    let lines: Vec<&str> = normalized.lines().collect();
+    let total = lines.len();
+    if start_line == 0 || end_line < start_line || end_line > total {
+        return Err(format!(
+            "target_lines [{start_line}, {end_line}] out of range for {total}-line file"
+        ));
+    }
+
+    let clean_rep = replacement.replace("\r\n", "\n");
+    let rep_lines: Vec<&str> = clean_rep.lines().collect();
+
+    let mut out_lines: Vec<&str> = Vec::with_capacity(total + rep_lines.len());
+    out_lines.extend_from_slice(&lines[..start_line - 1]);
+    out_lines.extend_from_slice(&rep_lines);
+    out_lines.extend_from_slice(&lines[end_line..]);
+
+    let sep = if use_crlf { "\r\n" } else { "\n" };
+    let mut joined = out_lines.join(sep);
+    if had_trailing_nl && !joined.is_empty() {
+        joined.push_str(sep);
+    }
+    Ok(joined)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1385,5 +1482,22 @@ int add(int a, int b);
         assert!(detect_refusal_prose(refusal, refusal, true).is_none());
         let fenced = "```python\nmsg = 'I cannot complete this request'\n```";
         assert!(detect_refusal_prose(fenced, "msg = 'I cannot complete this request'", false).is_none());
+    }
+
+    #[test]
+    fn test_line_slice_sections_and_splice() {
+        let orig = "from __future__ import annotations\n\ndef a():\n    return 1\n\ndef b():\n    return 2\n\ndef c():\n    return 3\n";
+        let (hdr, slice) = build_line_slice_sections(orig, 6, 7).expect("slice");
+        assert!(hdr.contains("from __future__ import annotations"));
+        assert!(slice.contains("def b():"));
+        assert!(slice.contains("return 2"));
+
+        let spliced = splice_line_slice(orig, 6, 7, "def b():\n    return 222").expect("splice");
+        assert!(spliced.starts_with("from __future__ import annotations\n"));
+        assert!(spliced.contains("def a():\n    return 1"));
+        assert!(spliced.contains("def b():\n    return 222"));
+        assert!(spliced.contains("def c():\n    return 3\n"));
+        assert!(build_line_slice_sections(orig, 0, 2).is_err());
+        assert!(build_line_slice_sections(orig, 5, 999).is_err());
     }
 }

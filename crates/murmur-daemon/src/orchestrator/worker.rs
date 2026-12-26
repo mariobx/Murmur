@@ -17,9 +17,9 @@ use tokio::time::{Duration, timeout};
 
 use super::router::{LiveModelOffer, recommend_routes, select_anti_thrash_per_node};
 use super::signatures::{
-    apply_search_replace_blocks, detect_destructive_stub_overwrite, detect_refusal_prose,
-    extract_api_signatures, extract_code_from_response, resolve_jailed_path,
-    resolve_workspace_root,
+    apply_search_replace_blocks, build_line_slice_sections, detect_destructive_stub_overwrite,
+    detect_refusal_prose, extract_api_signatures, extract_code_from_response, resolve_jailed_path,
+    resolve_workspace_root, splice_line_slice,
 };
 use crate::cli_bridge::run_cli_bridge_prompt;
 use crate::router::{resolve_remote_node, with_sanitized_header};
@@ -68,7 +68,9 @@ const POST_WRITE_TIMEOUT_SECS: u64 = 30;
 
 /// Reasoning circuit-breaker thresholds when zero visible output has been emitted.
 const NO_THINK_REASONING_ABORT_CHARS: usize = 3_600;
-const THINK_BUDGET_MIN_TOKENS: u64 = 1_500;
+const REPETITIVE_LOOP_MIN_CHARS: usize = 6_000;
+const THINK_BUDGET_MIN_CHARS: usize = 16_200;
+const THINK_BUDGET_MAX_CHARS: usize = 24_000;
 const CHARS_PER_TOKEN_EST: f64 = 3.6;
 
 /// Verification output caps to avoid bloating retry prompts or orchestrator context.
@@ -453,12 +455,35 @@ pub async fn run_orchestrate_file_tracked(
         .as_deref()
         .and_then(|b| std::str::from_utf8(b).ok())
         .map(str::to_string);
-    let use_patch_mode =
-        req.edit_mode == OrchestrateEditMode::Patch && original_existing_content.is_some();
+    let target_slice = req.target_lines;
+    if target_slice.is_some() && original_existing_content.is_none() {
+        return error_file_response(
+            req.target,
+            start,
+            "target_lines requires an existing target file on disk".to_string(),
+        );
+    }
+    let slice_sections: Option<(String, String)> = if let (Some([s_line, e_line]), Some(orig)) =
+        (target_slice, &original_existing_content)
+    {
+        match build_line_slice_sections(orig, s_line, e_line) {
+            Ok(pair) => Some(pair),
+            Err(e) => return error_file_response(req.target, start, e),
+        }
+    } else {
+        None
+    };
+
+    let use_patch_mode = target_slice.is_none()
+        && req.edit_mode == OrchestrateEditMode::Patch
+        && original_existing_content.is_some();
 
     // Never silently truncate the target file in the prompt: workers that receive half a file
-    // drop bottom functions or refuse to edit. Enforce generous verbatim caps instead.
-    if let Some(ref orig) = original_existing_content {
+    // drop bottom functions or refuse to edit. Enforce generous verbatim caps instead (skipped
+    // when target_lines is active because only the header + target slice is sent).
+    if target_slice.is_none()
+        && let Some(ref orig) = original_existing_content
+    {
         let cap = if use_patch_mode {
             MAX_PATCH_TARGET_FILE_BYTES
         } else {
@@ -469,7 +494,7 @@ pub async fn run_orchestrate_file_tracked(
                 req.target,
                 start,
                 format!(
-                    "target file is {} bytes (exceeds {}-byte verbatim limit); split the file or use edit_mode='patch'",
+                    "target file is {} bytes (exceeds {}-byte verbatim limit); split the file or use edit_mode='patch' / target_lines",
                     orig.len(),
                     cap
                 ),
@@ -477,12 +502,15 @@ pub async fn run_orchestrate_file_tracked(
         }
     }
 
-    let base_system_prompt = build_system_prompt(&req, &workspace_root, use_patch_mode);
+    let base_system_prompt =
+        build_system_prompt(&req, &workspace_root, use_patch_mode, target_slice);
     let base_user_prompt = build_user_prompt(
         &req,
         &workspace_root,
         original_existing_content.as_deref(),
         use_patch_mode,
+        slice_sections.as_ref(),
+        target_slice,
     );
 
     let max_attempts = (req.retries.unwrap_or(DEFAULT_RETRIES) + 1).min(MAX_ATTEMPTS);
@@ -627,25 +655,36 @@ pub async fn run_orchestrate_file_tracked(
                 total_prompt_tokens += response.prompt_tokens;
                 total_completion_tokens += response.completion_tokens;
 
-                let code_result: Result<String, String> = if use_patch_mode {
-                    let orig = original_existing_content.as_deref().unwrap_or("");
-                    apply_search_replace_blocks(orig, &response.content)
-                } else {
-                    extract_non_empty_code(&response.content, req.markdown).and_then(|c| {
-                        if let Some(refusal) =
-                            detect_refusal_prose(&response.content, &c, req.markdown)
-                        {
-                            return Err(refusal);
-                        }
-                        if !req.allow_shrink
-                            && let Some(ref orig) = original_existing_content
-                            && let Some(refusal) = detect_destructive_stub_overwrite(orig, &c)
-                        {
-                            return Err(refusal);
-                        }
-                        Ok(c)
-                    })
-                };
+                let code_result: Result<String, String> =
+                    if let Some([s_line, e_line]) = target_slice {
+                        extract_non_empty_code(&response.content, req.markdown).and_then(|piece| {
+                            if let Some(refusal) =
+                                detect_refusal_prose(&response.content, &piece, req.markdown)
+                            {
+                                return Err(refusal);
+                            }
+                            let orig = original_existing_content.as_deref().unwrap_or("");
+                            splice_line_slice(orig, s_line, e_line, &piece)
+                        })
+                    } else if use_patch_mode {
+                        let orig = original_existing_content.as_deref().unwrap_or("");
+                        apply_search_replace_blocks(orig, &response.content)
+                    } else {
+                        extract_non_empty_code(&response.content, req.markdown).and_then(|c| {
+                            if let Some(refusal) =
+                                detect_refusal_prose(&response.content, &c, req.markdown)
+                            {
+                                return Err(refusal);
+                            }
+                            if !req.allow_shrink
+                                && let Some(ref orig) = original_existing_content
+                                && let Some(refusal) = detect_destructive_stub_overwrite(orig, &c)
+                            {
+                                return Err(refusal);
+                            }
+                            Ok(c)
+                        })
+                    };
 
                 let code = match code_result {
                     Ok(c) => c,
@@ -1197,9 +1236,14 @@ fn build_system_prompt(
     req: &OrchestrateFileRequest,
     workspace_root: &Path,
     use_patch_mode: bool,
+    target_slice: Option<[usize; 2]>,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if use_patch_mode {
+    if let Some([s_line, e_line]) = target_slice {
+        parts.push(format!(
+            "You are an expert software engineer. Edit ONLY lines {s_line}..={e_line} of the target file. Output ONLY the replacement code for that line range inside one fenced code block; untouched lines outside that range are preserved verbatim."
+        ));
+    } else if use_patch_mode {
         parts.push(
             "You are an expert software engineer. Emit ONLY surgical SEARCH/REPLACE patch blocks for the requested edits. Never rewrite unchanged code."
                 .to_string(),
@@ -1230,12 +1274,15 @@ fn build_system_prompt(
     parts.join("\n\n")
 }
 
-/// Build the user prompt including context files and complete verbatim existing target content.
+/// Build the user prompt including context files and complete verbatim existing target content
+/// (or header + target slice when `target_lines` is set).
 fn build_user_prompt(
     req: &OrchestrateFileRequest,
     workspace_root: &Path,
     existing_target_content: Option<&str>,
     use_patch_mode: bool,
+    slice_sections: Option<&(String, String)>,
+    target_slice: Option<[usize; 2]>,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
 
@@ -1248,7 +1295,15 @@ fn build_user_prompt(
         }
     }
 
-    if let Some(content) = existing_target_content
+    if let Some((header, slice_body)) = slice_sections {
+        if !header.is_empty() {
+            parts.push(format!(
+                "# File header / imports from {} (read-only)\n{header}",
+                req.target
+            ));
+        }
+        parts.push(format!("# Target slice in {}\n{slice_body}", req.target));
+    } else if let Some(content) = existing_target_content
         && !content.is_empty()
     {
         parts.push(format!("# Current file: {}\n{content}", req.target));
@@ -1263,7 +1318,11 @@ fn build_user_prompt(
         TaskKind::Security => "Write a security analysis.",
     };
     parts.push(format!("# Task\n{task_instruction}"));
-    if use_patch_mode {
+    if let Some([s_line, e_line]) = target_slice {
+        parts.push(format!(
+            "Output ONLY the replacement lines for lines {s_line}..={e_line} inside a single fenced code block (do NOT repeat read-only header or context lines)."
+        ));
+    } else if use_patch_mode {
         parts.push(
             "Output ONLY one or more SEARCH/REPLACE blocks using exact verbatim lines from the current file:\n<<<<<<< SEARCH\n<exact existing lines>\n=======\n<replacement lines>\n>>>>>>> REPLACE"
                 .to_string(),
@@ -1368,6 +1427,7 @@ struct SseStreamTracker {
     content: String,
     visible_content_chars: usize,
     reasoning_chars: usize,
+    reasoning_tail: String,
     in_inline_think: bool,
     tag_tail: String,
     prompt_tokens: u64,
@@ -1375,6 +1435,48 @@ struct SseStreamTracker {
 }
 
 impl SseStreamTracker {
+    fn push_reasoning(&mut self, text: &str) {
+        self.reasoning_chars += text.len();
+        self.reasoning_tail.push_str(text);
+        const MAX_TAIL_BYTES: usize = 2_048;
+        if self.reasoning_tail.len() > MAX_TAIL_BYTES {
+            let mut start = self.reasoning_tail.len() - MAX_TAIL_BYTES;
+            while start < self.reasoning_tail.len() && !self.reasoning_tail.is_char_boundary(start)
+            {
+                start += 1;
+            }
+            self.reasoning_tail.drain(..start);
+        }
+    }
+
+    /// Detect degenerate repetitive reasoning loops (e.g. repeating the same sentence >=4x)
+    /// without interrupting healthy multi-step planning.
+    fn has_repetitive_reasoning_loop(&self) -> bool {
+        if self.reasoning_chars < REPETITIVE_LOOP_MIN_CHARS || self.reasoning_tail.len() < 320 {
+            return false;
+        }
+        // Sample non-whitespace 48-byte windows near the tail and count non-overlapping repeats.
+        let tail = self.reasoning_tail.as_str();
+        let bytes = tail.as_bytes();
+        let win = 48usize;
+        if bytes.len() < win * 4 {
+            return false;
+        }
+        for offset in (0..bytes.len().saturating_sub(win * 4)).step_by(64) {
+            if !tail.is_char_boundary(offset) || !tail.is_char_boundary(offset + win) {
+                continue;
+            }
+            let needle = &tail[offset..offset + win];
+            if needle.trim().len() < 16 {
+                continue;
+            }
+            if tail.matches(needle).count() >= 4 {
+                return true;
+            }
+        }
+        false
+    }
+
     fn push_content_piece(&mut self, piece: &str) {
         self.content.push_str(piece);
         // Track inline `<think>...</think>` across chunk boundaries using a small rolling window.
@@ -1406,14 +1508,14 @@ impl SseStreamTracker {
                 break;
             } else {
                 if let Some(rel) = lower[pos..].find("</think>") {
-                    self.reasoning_chars += rel;
+                    self.push_reasoning(&combined[pos..pos + rel]);
                     self.in_inline_think = false;
                     pos += rel + "</think>".len();
                     continue;
                 }
                 let hold = trailing_tag_prefix_len(&lower[pos..], "</think>");
                 let emit_end = bytes.len() - hold;
-                self.reasoning_chars += emit_end - pos;
+                self.push_reasoning(&combined[pos..emit_end]);
                 if hold > 0 {
                     self.tag_tail.push_str(&combined[emit_end..]);
                 }
@@ -1441,7 +1543,7 @@ impl SseStreamTracker {
                     .or_else(|| delta.get("reasoning"))
                     .and_then(|r| r.as_str())
                 {
-                    self.reasoning_chars += reas.len();
+                    self.push_reasoning(reas);
                 }
                 if let Some(piece) = delta.get("content").and_then(|c| c.as_str()) {
                     self.push_content_piece(piece);
@@ -1452,7 +1554,7 @@ impl SseStreamTracker {
                     .or_else(|| msg.get("reasoning"))
                     .and_then(|r| r.as_str())
                 {
-                    self.reasoning_chars += reas.len();
+                    self.push_reasoning(reas);
                 }
                 if let Some(piece) = msg.get("content").and_then(|c| c.as_str()) {
                     self.push_content_piece(piece);
@@ -1490,15 +1592,28 @@ impl SseStreamTracker {
         if self.visible_content_chars > 0 {
             return None;
         }
-        let threshold_chars = if no_think {
-            NO_THINK_REASONING_ABORT_CHARS
-        } else {
-            let budget_toks = (max_tokens.saturating_mul(65) / 100).max(THINK_BUDGET_MIN_TOKENS);
-            ((budget_toks as f64) * CHARS_PER_TOKEN_EST) as usize
-        };
+        if no_think {
+            if self.reasoning_chars >= NO_THINK_REASONING_ABORT_CHARS {
+                return Some(format!(
+                    "aborted runaway reasoning ({} chars reasoning, 0 chars output, no_think=true)",
+                    self.reasoning_chars
+                ));
+            }
+            return None;
+        }
+        // In thinking mode: abort early on genuine repetitive thought loops (>=6000 chars),
+        // while allowing healthy non-repetitive planning up to 16,200..=24,000 chars.
+        if self.has_repetitive_reasoning_loop() {
+            return Some(format!(
+                "aborted runaway reasoning repetitive loop ({} chars reasoning, 0 chars output, no_think=false)",
+                self.reasoning_chars
+            ));
+        }
+        let scaled = (((max_tokens.saturating_mul(75) / 100) as f64) * CHARS_PER_TOKEN_EST) as usize;
+        let threshold_chars = scaled.clamp(THINK_BUDGET_MIN_CHARS, THINK_BUDGET_MAX_CHARS);
         if self.reasoning_chars >= threshold_chars {
             Some(format!(
-                "aborted runaway reasoning ({} chars reasoning, 0 chars output, no_think={no_think})",
+                "aborted runaway reasoning ({} chars reasoning, 0 chars output, no_think=false)",
                 self.reasoning_chars
             ))
         } else {
@@ -1634,7 +1749,8 @@ async fn call_loopback(
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(attempt_timeout_secs);
+    let attempt_start = Instant::now();
+    let deadline = attempt_start + Duration::from_secs(attempt_timeout_secs);
     let ttft_wait = Duration::from_secs(MAX_TTFT_TIMEOUT_SECS.min(attempt_timeout_secs));
     let mut resp = match timeout(ttft_wait, rb.send()).await {
         Ok(Ok(r)) => r,
@@ -1679,10 +1795,19 @@ async fn call_loopback(
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                let ct = tracker.estimated_completion_tokens();
+                let tps = tok_s(ct, attempt_start.elapsed().as_millis() as u64);
+                let msg = if ct > 0 {
+                    format!(
+                        "attempt timed out after {attempt_timeout_secs}s while streaming ({ct} tokens, {tps:.1} tok/s); increase timeout_secs or use edit_mode='patch'/target_lines"
+                    )
+                } else {
+                    format!("attempt exceeded {attempt_timeout_secs}s wall-clock timeout (0 tokens)")
+                };
                 return Err(CallError::StallOrTimeout {
-                    msg: format!("attempt exceeded {attempt_timeout_secs}s wall-clock timeout"),
+                    msg,
                     prompt_tokens: tracker.prompt_tokens,
-                    completion_tokens: tracker.estimated_completion_tokens(),
+                    completion_tokens: ct,
                 });
             }
             // Before the first real SSE data line arrives (e.g. while NYX llama-server loads a
@@ -1704,10 +1829,22 @@ async fn call_loopback(
                     )));
                 }
                 Err(_) => {
+                    let ct = tracker.estimated_completion_tokens();
+                    let tps = tok_s(ct, attempt_start.elapsed().as_millis() as u64);
                     let msg = if hit_wall_clock {
-                        format!("attempt exceeded {attempt_timeout_secs}s wall-clock timeout")
+                        if ct > 0 {
+                            format!(
+                                "attempt timed out after {attempt_timeout_secs}s while streaming ({ct} tokens, {tps:.1} tok/s); increase timeout_secs or use edit_mode='patch'/target_lines"
+                            )
+                        } else {
+                            format!(
+                                "attempt exceeded {attempt_timeout_secs}s wall-clock timeout (0 tokens)"
+                            )
+                        }
                     } else if received_first_data {
-                        format!("SSE stream stalled for {stall_secs}s without chunks")
+                        format!(
+                            "SSE stream stalled for {stall_secs}s without chunks (after {ct} tokens)"
+                        )
                     } else {
                         format!(
                             "timed out waiting {stall_secs}s for first SSE token (model load/prefill)"
@@ -1716,7 +1853,7 @@ async fn call_loopback(
                     return Err(CallError::StallOrTimeout {
                         msg,
                         prompt_tokens: tracker.prompt_tokens,
-                        completion_tokens: tracker.estimated_completion_tokens(),
+                        completion_tokens: ct,
                     });
                 }
             };
@@ -1958,13 +2095,13 @@ mod tests {
             ..Default::default()
         };
         let root = std::env::temp_dir();
-        let sys = build_system_prompt(&req, &root, false);
-        let usr = build_user_prompt(&req, &root, None, false);
+        let sys = build_system_prompt(&req, &root, false, None);
+        let usr = build_user_prompt(&req, &root, None, false, None, None);
         assert!(sys.contains("Add greet helper"));
         assert!(usr.contains("Write the code for the specified file."));
 
-        let sys_patch = build_system_prompt(&req, &root, true);
-        let usr_patch = build_user_prompt(&req, &root, Some("fn old() {}\n"), true);
+        let sys_patch = build_system_prompt(&req, &root, true, None);
+        let usr_patch = build_user_prompt(&req, &root, Some("fn old() {}\n"), true, None, None);
         assert!(sys_patch.contains("SEARCH/REPLACE"));
         assert!(usr_patch.contains("<<<<<<< SEARCH"));
         assert!(usr_patch.contains("fn old() {}"));
@@ -2114,17 +2251,35 @@ mod tests {
         assert!(t.visible_content_chars > 0);
         assert!(t.check_reasoning_breaker(true, 4096).is_none());
 
-        // 3. Inline <think> split across chunks tracks reasoning vs visible output accurately
+        // 3. Inline <think> split across chunks: repetitive loop aborts at >=6000 chars,
+        //    while non-repetitive 12,000-char planning stays allowed under thinking mode!
         let mut t2 = SseStreamTracker::default();
         t2.push_content_piece("<thi");
         t2.push_content_piece("nk>");
-        t2.push_content_piece(&"x".repeat(10_000));
+        t2.push_content_piece(&"x".repeat(7_000));
         assert_eq!(t2.visible_content_chars, 0);
-        assert!(t2.check_reasoning_breaker(false, 4096).is_some());
+        let loop_reason = t2.check_reasoning_breaker(false, 4096).unwrap();
+        assert!(loop_reason.contains("repetitive loop"), "{loop_reason}");
         t2.push_content_piece("</thi");
         t2.push_content_piece("nk>pub fn ok() {}");
         assert!(t2.visible_content_chars > 0);
         assert!(t2.check_reasoning_breaker(false, 4096).is_none());
+
+        // 4. Non-repetitive 13,000-char planning does NOT abort prematurely when no_think=false
+        let mut t3 = SseStreamTracker::default();
+        let mut diverse = String::new();
+        for i in 0..220 {
+            diverse.push_str(&format!(
+                "Step {i:03}: analyze symbol_{i} dependency graph and edge case {}.\n",
+                i * 17
+            ));
+        }
+        assert!(diverse.len() > 12_000 && diverse.len() < THINK_BUDGET_MIN_CHARS);
+        t3.push_reasoning(&diverse);
+        assert!(
+            t3.check_reasoning_breaker(false, 4096).is_none(),
+            "healthy non-repetitive planning must not abort before 16,200 chars"
+        );
     }
 
     #[test]

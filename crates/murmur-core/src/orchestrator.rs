@@ -324,6 +324,8 @@ pub struct OrchestrateFileRequest {
     /// Restore pre-existing target file bytes if all attempts fail (default true).
     #[serde(default = "default_true")]
     pub rollback_on_fail: bool,
+    /// Optional 1-indexed inclusive `[start_line, end_line]` slice edit window on an existing file.
+    pub target_lines: Option<[usize; 2]>,
 }
 
 impl Default for OrchestrateFileRequest {
@@ -353,6 +355,7 @@ impl Default for OrchestrateFileRequest {
             edit_mode: OrchestrateEditMode::Full,
             allow_shrink: false,
             rollback_on_fail: true,
+            target_lines: None,
         }
     }
 }
@@ -480,6 +483,9 @@ pub struct OrchestrateJobProgress {
     pub phase: String,
     /// Elapsed wall-clock milliseconds since spawn.
     pub elapsed_ms: u64,
+    /// Effective completion throughput in tokens/sec once terminal.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub effective_tok_s: f64,
     /// Lines written when completed.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub lines_written: usize,
@@ -499,6 +505,10 @@ pub struct OrchestrateJobProgress {
 
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// Response returned by `orchestrate_jobs` (`wait`, `status`, `cancel`, `list`).
