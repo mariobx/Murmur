@@ -280,9 +280,9 @@ const STUBBORN: &str = r#"
 trap '' TERM
 sleep 300 & echo $! > child
 echo "$HOME$KEPT" > env
-read -r l; id=$(echo "$l" | sed 's/.*"id":\("[^"]*"\|[0-9]*\).*/\1/')
+read -r l; id=$(echo "$l" | sed 's/.*"id":\("*[^",}]*"*\).*/\1/')
 echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}"
-read -r l; id=$(echo "$l" | sed 's/.*"id":\("[^"]*"\|[0-9]*\).*/\1/')
+read -r l; id=$(echo "$l" | sed 's/.*"id":\("*[^",}]*"*\).*/\1/')
 echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"s1\"}}"
 while :; do sleep 1; done
 "#;

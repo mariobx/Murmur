@@ -8,7 +8,7 @@ const ECHO: &str = r#"
 sleep 300 & echo $! > child
 send() { echo "{\"jsonrpc\":\"2.0\",$1}"; }
 while read -r l; do
-  id=$(echo "$l" | sed 's/.*"id":\("[^"]*"\|[0-9]*\).*/\1/')
+  id=$(echo "$l" | sed 's/.*"id":\("*[^",}]*"*\).*/\1/')
   case "$l" in
     *'"initialize"'*) send "\"id\":$id,\"result\":{\"protocolVersion\":1}" ;;
     *'"session/new"'*) send "\"id\":$id,\"result\":{\"sessionId\":\"s1\"}" ;;
