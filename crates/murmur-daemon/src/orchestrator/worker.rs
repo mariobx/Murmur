@@ -161,6 +161,33 @@ fn is_thinking_native_model(model: &str) -> bool {
         || lower.contains("qwq")
 }
 
+/// Resolve an automatic non-fatal formatter command when `auto_format: true` is requested.
+fn resolve_auto_format_cmd(workspace_root: &Path, target_path: &Path) -> Option<Vec<String>> {
+    let ext = target_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    let target_str = target_path.to_string_lossy().into_owned();
+    match ext.as_str() {
+        "py" | "pyi" => {
+            let venv_ruff = workspace_root.join(".venv/bin/ruff");
+            let ruff_bin = if venv_ruff.is_file() {
+                venv_ruff.to_string_lossy().into_owned()
+            } else {
+                "ruff".to_string()
+            };
+            Some(vec![
+                ruff_bin,
+                "check".to_string(),
+                "--fix".to_string(),
+                target_str,
+            ])
+        }
+        "rs" => Some(vec!["rustfmt".to_string(), target_str]),
+        _ => None,
+    }
+}
+
 /// Detect when `cargo test` or `pytest` exited 0 without actually executing any tests
 /// (e.g. a new Rust module was never declared in `lib.rs` so `cargo test <filter>` matched 0).
 fn detect_zero_tests_matched(cmd: &str, output: &str) -> bool {
@@ -783,10 +810,22 @@ pub async fn run_orchestrate_file_tracked(
                 wrote_target = true;
                 lines_written = code.lines().count();
 
-                // Optional non-fatal formatter / auto-fixer (e.g. ruff check --fix) BEFORE verify_cmd.
+                // Optional non-fatal formatter / auto-fixer (explicit post_write_cmd or auto_format) BEFORE verify_cmd.
                 if let Some(ref fmt_cmd) = post_write_cmd {
                     let _ = run_cmd_with_timeout(fmt_cmd, &workspace_root, POST_WRITE_TIMEOUT_SECS)
                         .await;
+                    if let Ok(formatted) = std::fs::read_to_string(&target_path) {
+                        lines_written = formatted.lines().count();
+                    }
+                } else if req.auto_format
+                    && let Some(argv) = resolve_auto_format_cmd(&workspace_root, &target_path)
+                    && let Some((prog, args)) = argv.split_first()
+                {
+                    let fut = Command::new(prog)
+                        .args(args)
+                        .current_dir(&workspace_root)
+                        .output();
+                    let _ = timeout(Duration::from_secs(POST_WRITE_TIMEOUT_SECS), fut).await;
                     if let Ok(formatted) = std::fs::read_to_string(&target_path) {
                         lines_written = formatted.lines().count();
                     }
@@ -1367,10 +1406,16 @@ fn build_user_prompt(
                 .to_string(),
         );
     } else {
-        parts.push(
-            "Output the complete file content inside a single fenced code block with the appropriate language tag. Do not abbreviate or omit existing code."
-                .to_string(),
-        );
+        let mut output_hint = "Output the complete file content inside a single fenced code block with the appropriate language tag. Do not abbreviate or omit existing code.".to_string();
+        if req.target.ends_with(".py")
+            && matches!(req.task_type, TaskKind::Code | TaskKind::Fix)
+            && !req.spec.contains("__main__")
+        {
+            output_hint.push_str(
+                " Do not add example/demo `if __name__ == \"__main__\":` blocks unless requested.",
+            );
+        }
+        parts.push(output_hint);
     }
 
     parts.join("\n\n")
@@ -2408,5 +2453,30 @@ mod tests {
 
         assert!(detect_zero_tests_matched("pytest -k missing", "collected 0 items\nno tests ran in 0.01s"));
         assert!(!detect_zero_tests_matched("echo ok", cargo_zero));
+    }
+
+    #[test]
+    fn test_resolve_auto_format_cmd_and_py_main_hint() {
+        let root = std::env::temp_dir();
+        let py = root.join("sample.py");
+        let py_cmd = resolve_auto_format_cmd(&root, &py).expect("py formatter");
+        assert!(py_cmd[0].ends_with("ruff"));
+        assert_eq!(&py_cmd[1..3], &["check", "--fix"]);
+
+        let rs = root.join("sample.rs");
+        let rs_cmd = resolve_auto_format_cmd(&root, &rs).expect("rs formatter");
+        assert_eq!(rs_cmd[0], "rustfmt");
+
+        assert!(resolve_auto_format_cmd(&root, &root.join("README.md")).is_none());
+
+        let req = OrchestrateFileRequest {
+            workspace: "/tmp".to_string(),
+            target: "mod.py".to_string(),
+            spec: "Implement helper".to_string(),
+            task_type: TaskKind::Code,
+            ..Default::default()
+        };
+        let usr = build_user_prompt(&req, &root, None, false, None, None);
+        assert!(usr.contains("__main__"));
     }
 }

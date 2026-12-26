@@ -294,8 +294,10 @@ pub struct OrchestrateFileRequest {
     /// Context files.
     pub context_files: Vec<String>,
     /// Optional non-fatal formatter/auto-fixer command run after write and before `verify_cmd`.
-    #[serde(alias = "auto_format_cmd")]
+    #[serde(alias = "auto_format_cmd", alias = "pre_verify_cmd")]
     pub post_write_cmd: Option<String>,
+    /// Auto-detect and run safe formatter (`ruff check --fix` for `.py`, `rustfmt` for `.rs`) before `verify_cmd`.
+    pub auto_format: bool,
     /// Verification command override.
     pub verify_cmd: Option<String>,
     /// Fail verification if `cargo test`/`pytest` exits 0 with 0 matched tests (default false).
@@ -326,7 +328,7 @@ pub struct OrchestrateFileRequest {
     /// Allow shrinking an existing >100-line file by >60% (disables destructive stub-overwrite guard).
     pub allow_shrink: bool,
     /// Restore pre-existing target file bytes if all attempts fail (default true).
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "rollback_on_verify_fail")]
     pub rollback_on_fail: bool,
     /// Optional 1-indexed inclusive `[start_line, end_line]` slice edit window on an existing file.
     pub target_lines: Option<[usize; 2]>,
@@ -345,6 +347,7 @@ impl Default for OrchestrateFileRequest {
             api_from: Vec::new(),
             context_files: Vec::new(),
             post_write_cmd: None,
+            auto_format: false,
             verify_cmd: None,
             require_nonzero_tests: false,
             retries: None,
