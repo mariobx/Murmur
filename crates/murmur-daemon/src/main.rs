@@ -11,10 +11,36 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+const HELP: &str = "\
+Runs the Murmur gateway, MCP server and telemetry service.
+
+Usage: murmurd [OPTIONS]
+
+Options:
+  -h, --help     Print this help
+  -V, --version  Print the version
+
+Settings are read from ~/.config/murmur/config.toml. MURMUR_HOST and MURMUR_PORT
+override the listen address (default 127.0.0.1:11435).";
+
+/// What to print instead of starting, if the arguments ask for it.
+fn info_text(args: impl IntoIterator<Item = String>) -> Option<String> {
+    args.into_iter().find_map(|arg| match arg.as_str() {
+        "-h" | "--help" => Some(HELP.to_string()),
+        "-V" | "--version" => Some(format!("murmurd {}", env!("CARGO_PKG_VERSION"))),
+        _ => None,
+    })
+}
+
 // Cap Tokio workers to 6 instead of spawning one per logical core (32+ on Strix Halo),
 // preventing glibc multi-arena RSS proliferation while keeping async I/O throughput high.
 #[tokio::main(worker_threads = 6)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(text) = info_text(std::env::args().skip(1)) {
+        println!("{text}");
+        return Ok(());
+    }
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
@@ -120,5 +146,23 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::info_text;
+
+    #[test]
+    fn help_and_version_print_instead_of_starting() {
+        let ask = |arg: &str| info_text([arg.to_string()]);
+        for arg in ["-h", "--help"] {
+            assert!(ask(arg).unwrap().contains("Usage: murmurd"));
+        }
+        for arg in ["-V", "--version"] {
+            assert_eq!(ask(arg).unwrap(), format!("murmurd {}", env!("CARGO_PKG_VERSION")));
+        }
+        assert_eq!(info_text([]), None);
+        assert_eq!(ask("--other"), None);
     }
 }
