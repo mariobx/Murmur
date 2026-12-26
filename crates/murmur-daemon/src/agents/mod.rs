@@ -1,0 +1,418 @@
+#![forbid(unsafe_code)]
+
+//! Starts coding agents and talks to them over ACP (Agent Client Protocol).
+//!
+//! Nothing uses this yet, and nobody can approve anything: every permission request is refused.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
+    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionKind,
+    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate, SetSessionModeRequest,
+    TextContent,
+};
+use agent_client_protocol::{ByteStreams, Client, ConnectTo, Error};
+use murmur_core::list_secret_env_keys;
+use serde_json::{Map, Value, json};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+#[cfg(test)]
+mod tests;
+
+const START_LIMIT: Duration = Duration::from_secs(60);
+/// How long an agent gets to stop by itself, and again after SIGTERM.
+const STOP_LIMIT: Duration = Duration::from_secs(3);
+
+/// Claude Code tools that change something or reach outside the folder.
+const CLAUDE_ASK: [&str; 9] = [
+    "Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Skill", "Agent", "mcp__*",
+];
+
+/// How to start one kind of agent.
+#[derive(Debug, Clone, Default)]
+pub struct Launch {
+    program: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    /// Variables of this daemon that the agent must not see.
+    env_remove: Vec<String>,
+    /// Extra settings sent when the session is created.
+    session_meta: Map<String, Value>,
+    /// The mode in which the agent asks first. Starting fails if the agent does not accept it.
+    ask_mode: Option<String>,
+}
+
+impl Launch {
+    /// Claude Code through the `claude-agent-acp` adapter, both installed by the user. It does not
+    /// get the API keys in `secrets_env`, which systemd puts in this daemon's environment.
+    ///
+    /// The adapter follows the user's Claude Code settings, which can approve commands without
+    /// asking. "Ask" rules win over "allow" rules, so the ones here make it ask again.
+    pub fn claude_code(adapter: PathBuf, claude: &Path, secrets_env: &Path) -> Self {
+        let options = json!({ "options": {
+            "allowDangerouslySkipPermissions": false,
+            "settings": { "permissions": {
+                "defaultMode": "default",
+                "disableAutoMode": "disable",
+                "disableBypassPermissionsMode": "disable",
+                "ask": CLAUDE_ASK,
+            } },
+        } });
+        Self {
+            program: adapter,
+            args: Vec::new(),
+            env: vec![("CLAUDE_CODE_EXECUTABLE".into(), claude.display().to_string())],
+            env_remove: list_secret_env_keys(secrets_env),
+            session_meta: Map::from_iter([("claudeCode".to_string(), options)]),
+            ask_mode: Some("default".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentEvent {
+    Text(String),
+    Thought(String),
+    /// A tool call that started or changed, as the agent sent it.
+    Tool(Value),
+    /// The agent asked for permission and was refused. This is the whole request.
+    Refused(Value),
+    TurnEnded { reason: String },
+    /// The agent stopped. Always the last event.
+    Ended { error: Option<String> },
+}
+
+type Events = mpsc::UnboundedReceiver<AgentEvent>;
+
+enum Order {
+    Prompt(String),
+    Cancel,
+    Abort(String),
+}
+
+struct Shared {
+    events: mpsc::UnboundedSender<AgentEvent>,
+    /// Weak, so that dropping the [`Agent`] stops the agent.
+    orders: mpsc::WeakUnboundedSender<Order>,
+    in_turn: AtomicBool,
+    ask_mode: Option<String>,
+    /// The mode the agent last reported.
+    mode: Mutex<Option<String>>,
+}
+
+fn to_json(value: impl serde::Serialize) -> Value {
+    serde_json::to_value(value).unwrap_or_default()
+}
+
+fn failure(reason: String) -> Error {
+    Error::internal_error().data(reason)
+}
+
+impl Shared {
+    fn emit(&self, event: AgentEvent) {
+        // Nobody may be listening while the agent stops.
+        let _ = self.events.send(event);
+    }
+
+    fn set_mode(&self, mode: Option<String>) -> Option<String> {
+        std::mem::replace(&mut *self.mode.lock().unwrap_or_else(PoisonError::into_inner), mode)
+    }
+
+    fn update(&self, update: SessionUpdate) {
+        match update {
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                if let ContentBlock::Text(text) = chunk.content {
+                    self.emit(AgentEvent::Text(text.text));
+                }
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                if let ContentBlock::Text(text) = chunk.content {
+                    self.emit(AgentEvent::Thought(text.text));
+                }
+            }
+            SessionUpdate::ToolCall(call) => self.emit(AgentEvent::Tool(to_json(call))),
+            SessionUpdate::ToolCallUpdate(call) => self.emit(AgentEvent::Tool(to_json(call))),
+            SessionUpdate::CurrentModeUpdate(update) => {
+                let mode = update.current_mode_id.to_string();
+                // Planning changes nothing, and leaving it needs permission.
+                if self.ask_mode.as_ref().is_some_and(|ask| mode != *ask && mode != "plan")
+                    && let Some(orders) = self.orders.upgrade()
+                {
+                    let reason = format!("the agent switched to mode {mode:?}, which may not ask first");
+                    let _ = orders.send(Order::Abort(reason));
+                }
+                self.set_mode(Some(mode));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A running agent with one session. Dropping it stops the agent.
+pub struct Agent {
+    pub session_id: String,
+    orders: mpsc::UnboundedSender<Order>,
+    shared: Arc<Shared>,
+    task: JoinHandle<()>,
+}
+
+impl Agent {
+    /// Starts an agent in `folder` and waits until it is ready for a prompt.
+    pub async fn start(launch: Launch, folder: &Path) -> Result<(Self, Events), String> {
+        let folder = folder.canonicalize().map_err(|e| format!("{}: {e}", folder.display()))?;
+        let mut command = Command::new(&launch.program);
+        command.args(&launch.args).current_dir(&folder);
+        for name in &launch.env_remove {
+            command.env_remove(name);
+        }
+        command
+            .envs(launch.env.iter().cloned())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child =
+            command.spawn().map_err(|e| format!("cannot start {}: {e}", launch.program.display()))?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err("the agent has no input or output".into());
+        };
+        let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
+        Self::connect(&launch, folder, transport, Some(Process::new(child))).await
+    }
+
+    async fn connect(
+        launch: &Launch,
+        folder: PathBuf,
+        transport: impl ConnectTo<Client> + 'static,
+        process: Option<Process>,
+    ) -> Result<(Self, Events), String> {
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let (orders, order_queue) = mpsc::unbounded_channel();
+        let (ready, is_ready) = oneshot::channel();
+        let shared = Arc::new(Shared {
+            events,
+            orders: orders.downgrade(),
+            in_turn: AtomicBool::new(false),
+            ask_mode: launch.ask_mode.clone(),
+            mode: Mutex::default(),
+        });
+        let session = NewSessionRequest::new(folder).meta(launch.session_meta.clone());
+        let talk = converse(Arc::clone(&shared), session, transport, order_queue, ready);
+        let task = tokio::spawn(run(Arc::clone(&shared), talk, process));
+
+        match timeout(START_LIMIT, is_ready).await {
+            Ok(Ok(session_id)) => Ok((Self { session_id, orders, shared, task }, receiver)),
+            Ok(Err(_)) => {
+                while let Some(event) = receiver.recv().await {
+                    if let AgentEvent::Ended { error: Some(error) } = event {
+                        return Err(error);
+                    }
+                }
+                Err("the agent stopped while starting".into())
+            }
+            Err(_) => {
+                task.abort();
+                Err("the agent took too long to start".into())
+            }
+        }
+    }
+
+    /// Sends a message. The answer arrives as events, up to [`AgentEvent::TurnEnded`].
+    pub fn prompt(&self, text: impl Into<String>) -> Result<(), String> {
+        if self.shared.in_turn.swap(true, Ordering::SeqCst) {
+            return Err("the agent is still working".into());
+        }
+        self.orders.send(Order::Prompt(text.into())).map_err(|_| "the agent has stopped".into())
+    }
+
+    /// Stops the current turn. The agent stays ready for another prompt.
+    pub fn cancel(&self) {
+        let _ = self.orders.send(Order::Cancel);
+    }
+
+    /// Stops the agent and everything it started, and waits until that is done.
+    pub async fn stop(self) {
+        drop(self.orders);
+        let _ = self.task.await;
+    }
+}
+
+/// Runs the conversation until either side ends it, then cleans up.
+async fn run(
+    shared: Arc<Shared>,
+    talk: impl Future<Output = Result<(), String>>,
+    mut process: Option<Process>,
+) {
+    let result = match &mut process {
+        Some(process) => tokio::select! {
+            result = talk => result,
+            status = process.child.wait() => Err(match status {
+                Ok(status) => format!("the agent stopped by itself ({status})"),
+                Err(e) => format!("lost the agent: {e}"),
+            }),
+        },
+        None => talk.await,
+    };
+    if let Some(process) = process {
+        process.stop().await;
+    }
+    shared.emit(AgentEvent::Ended { error: result.err() });
+}
+
+async fn converse(
+    shared: Arc<Shared>,
+    session: NewSessionRequest,
+    transport: impl ConnectTo<Client> + 'static,
+    mut orders: mpsc::UnboundedReceiver<Order>,
+    ready: oneshot::Sender<String>,
+) -> Result<(), String> {
+    let (on_update, on_permission) = (Arc::clone(&shared), Arc::clone(&shared));
+    Client
+        .v1()
+        .name("murmur")
+        .on_receive_notification(
+            async move |notification: SessionNotification, _connection| {
+                on_update.update(notification.update);
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: RequestPermissionRequest, responder, _connection| {
+                on_permission.emit(AgentEvent::Refused(to_json(&request.tool_call)));
+                responder.respond(refusal(&request))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .connect_with(transport, async move |agent| {
+            let session = open_session(&shared, &agent, session).await?;
+            let _ = ready.send(session.to_string());
+            while let Some(order) = orders.recv().await {
+                match order {
+                    Order::Prompt(text) => {
+                        let text = ContentBlock::Text(TextContent::new(text));
+                        let answer = agent.send_request(PromptRequest::new(session.clone(), vec![text]));
+                        let shared = Arc::clone(&shared);
+                        agent.spawn(async move {
+                            let reason = match answer.block_task().await {
+                                Ok(end) => to_json(end.stop_reason).as_str().unwrap_or_default().into(),
+                                Err(e) => format!("error: {e}"),
+                            };
+                            shared.in_turn.store(false, Ordering::SeqCst);
+                            shared.emit(AgentEvent::TurnEnded { reason });
+                            Ok(())
+                        })?;
+                    }
+                    Order::Cancel => agent.send_notification(CancelNotification::new(session.clone()))?,
+                    Order::Abort(reason) => {
+                        end_turn(&shared, &agent, &session).await;
+                        return Err(failure(reason));
+                    }
+                }
+            }
+            end_turn(&shared, &agent, &session).await;
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn open_session(
+    shared: &Shared,
+    agent: &ConnectionTo<agent_client_protocol::Agent>,
+    session: NewSessionRequest,
+) -> Result<SessionId, Error> {
+    agent.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
+    let session = agent.send_request(session).block_task().await?.session_id;
+    if let Some(ask) = &shared.ask_mode {
+        shared.set_mode(None);
+        agent.send_request(SetSessionModeRequest::new(session.clone(), ask.clone())).block_task().await?;
+        // An agent may accept the request but choose another mode, which it then reports.
+        if let Some(mode) = shared.set_mode(None).filter(|mode| mode != ask) {
+            return Err(failure(format!("the agent chose mode {mode:?} instead of {ask:?}")));
+        }
+    }
+    Ok(session)
+}
+
+/// Lets a running turn end cleanly before the agent is stopped.
+async fn end_turn(
+    shared: &Shared,
+    agent: &ConnectionTo<agent_client_protocol::Agent>,
+    session: &SessionId,
+) {
+    if !shared.in_turn.load(Ordering::SeqCst)
+        || agent.send_notification(CancelNotification::new(session.clone())).is_err()
+    {
+        return;
+    }
+    let _ = timeout(STOP_LIMIT, async {
+        while shared.in_turn.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
+fn refusal(request: &RequestPermissionRequest) -> RequestPermissionResponse {
+    let refuse = request.options.iter().find(|option| option.kind == PermissionOptionKind::RejectOnce);
+    RequestPermissionResponse::new(match refuse {
+        Some(option) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+            option.option_id.clone(),
+        )),
+        None => RequestPermissionOutcome::Cancelled,
+    })
+}
+
+/// The agent's process and whatever it started in the same process group.
+struct Process {
+    child: Child,
+    #[cfg(unix)]
+    group: Option<rustix::process::Pid>,
+}
+
+impl Process {
+    fn new(child: Child) -> Self {
+        Self {
+            #[cfg(unix)]
+            group: child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32)),
+            child,
+        }
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, signal: rustix::process::Signal) {
+        if let Some(group) = self.group {
+            let _ = rustix::process::kill_process_group(group, signal);
+        }
+    }
+
+    /// Expects the agent's input to be closed, which asks it to finish by itself.
+    async fn stop(mut self) {
+        if timeout(STOP_LIMIT, self.child.wait()).await.is_err() {
+            #[cfg(unix)]
+            self.signal(rustix::process::Signal::TERM);
+            let _ = timeout(STOP_LIMIT, self.child.wait()).await;
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        self.signal(rustix::process::Signal::KILL);
+    }
+}
