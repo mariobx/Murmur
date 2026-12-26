@@ -10,7 +10,9 @@ fn home_dir() -> Option<PathBuf> {
         .and_then(|p| fs::canonicalize(&p).ok())
 }
 
-pub fn resolve_workspace_root(raw: &str) -> Result<PathBuf, String> {
+/// Finds the folder a job may write in: the top of the git repository that
+/// contains `raw`, or `raw` itself if `exact` is set or there is no repository.
+pub fn resolve_workspace_root(raw: &str, exact: bool) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("workspace root path must not be empty".to_string());
@@ -33,6 +35,14 @@ pub fn resolve_workspace_root(raw: &str) -> Result<PathBuf, String> {
         && canon == home
     {
         return Err("refusing to jail to $HOME".to_string());
+    }
+    if exact {
+        // Protected files are recognised by their path from the root, so a root
+        // inside .git would expose its hooks and config.
+        if canon.components().any(|c| c.as_os_str() == ".git") {
+            return Err("refusing to jail to a folder inside .git".to_string());
+        }
+        return Ok(canon);
     }
     // walk up ancestors for .git
     let mut dir = Some(canon.as_path());
@@ -1145,6 +1155,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn exact_workspace_stays_in_the_given_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = fs::canonicalize(tmp.path()).unwrap();
+        let demo = repo.join("demo");
+        let hooks = repo.join(".git/hooks");
+        fs::create_dir_all(&demo).unwrap();
+        fs::create_dir_all(&hooks).unwrap();
+
+        assert_eq!(resolve_workspace_root(demo.to_str().unwrap(), false), Ok(repo.clone()));
+        assert_eq!(resolve_workspace_root(demo.to_str().unwrap(), true), Ok(demo.clone()));
+        assert!(resolve_jailed_path(&demo, "../outside.txt").is_err());
+        assert!(resolve_workspace_root(hooks.to_str().unwrap(), true).is_err());
+        assert!(resolve_workspace_root(repo.join(".git").to_str().unwrap(), true).is_err());
     }
 
     #[test]

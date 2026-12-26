@@ -277,6 +277,8 @@ fn default_true() -> bool {
 pub struct OrchestrateFileRequest {
     /// Workspace path.
     pub workspace: String,
+    /// Use `workspace` as given instead of the top of its git repository (default false).
+    pub exact_workspace: bool,
     /// Target path.
     pub target: String,
     /// Specification.
@@ -340,6 +342,7 @@ impl Default for OrchestrateFileRequest {
     fn default() -> Self {
         Self {
             workspace: String::new(),
+            exact_workspace: false,
             target: String::new(),
             spec: String::new(),
             task_type: TaskKind::default(),
@@ -436,6 +439,8 @@ pub struct OrchestrateFileResponse {
 pub struct OrchestrateBatchRequest {
     /// Workspace path.
     pub workspace: String,
+    /// Use `workspace` as given, for `batch_verify_cmd` and for tasks that inherit it.
+    pub exact_workspace: bool,
     /// Tasks to orchestrate.
     pub tasks: Vec<OrchestrateFileRequest>,
     /// Maximum parallelism.

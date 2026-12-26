@@ -32,6 +32,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         "type": "object",
         "properties": {
             "workspace": { "type": "string", "description": "Optional override; inherits batch workspace if omitted." },
+            "exact_workspace": { "type": "boolean", "default": false, "description": "Use this task's workspace as given instead of the top of its git repository." },
             "target": { "type": "string", "description": "Target file path inside workspace." },
             "spec": { "type": "string", "description": "Detailed implementation spec for this single file." },
             "task_type": { "type": "string", "enum": ["code", "fix", "test", "markdown", "architecture", "security"], "default": "code" },
@@ -185,6 +186,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "workspace": { "type": "string", "description": "Absolute path to the project workspace root." },
+                    "exact_workspace": { "type": "boolean", "default": false, "description": "Use workspace as given. By default, a folder inside a git repository means the top of that repository." },
                     "target": { "type": "string", "description": "Target file path inside workspace." },
                     "spec": { "type": "string", "description": "Detailed implementation spec for this single file." },
                     "task_type": { "type": "string", "enum": ["code", "fix", "test", "markdown", "architecture", "security"], "default": "code" },
@@ -224,6 +226,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "workspace": { "type": "string" },
+                    "exact_workspace": { "type": "boolean", "default": false, "description": "Use workspace as given instead of the top of its git repository, for batch_verify_cmd and for tasks that inherit it." },
                     "max_parallel": { "type": "integer", "default": 6, "description": "Max concurrent workers across fleet (1..=16, default 6)." },
                     "background": { "type": "boolean", "default": false, "description": "If true, spawn all workers immediately and return job_ids for orchestrate_jobs(action='wait')." },
                     "batch_verify_cmd": { "type": "string", "description": "Optional verification command executed ONCE after all parallel tasks finish." },
@@ -1534,6 +1537,7 @@ async fn handle_orchestrate_file(state: &Arc<DaemonState>, args: &Value) -> Valu
 async fn handle_orchestrate_batch(state: &Arc<DaemonState>, args: &Value) -> Value {
     const ALLOWED_BATCH_KEYS: &[&str] = &[
         "workspace",
+        "exact_workspace",
         "tasks",
         "max_parallel",
         "background",
