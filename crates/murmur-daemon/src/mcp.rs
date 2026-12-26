@@ -189,7 +189,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "task_type": { "type": "string", "enum": ["code", "fix", "test", "markdown", "architecture", "security"], "default": "code" },
                     "routing_scope": { "type": "string", "enum": ["local_only", "all", "cloud_only"] },
                     "node": { "type": "string" },
-                    "model": { "type": "string" },
+                    "model": { "type": "string", "description": "Name only the model to allow another machine if one is off; '<node>/<model>' stays on that machine." },
                     "api_from": { "type": "array", "items": { "type": "string" } },
                     "context_files": { "type": "array", "items": { "type": "string" } },
                     "post_write_cmd": { "type": "string", "description": "Optional non-fatal formatter/auto-fixer (aliases: auto_format_cmd, pre_verify_cmd) run after write and before verify_cmd." },

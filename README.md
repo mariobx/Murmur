@@ -23,6 +23,7 @@
   - Native Anthropic Messages API (`/v1/messages`)
   - Native Google Gemini API (`/v1beta/models/{model}:generateContent` & `:streamGenerateContent`)
   - Route explicitly via `<node>/<model>` (e.g. `nous/Hermes-4-70B`, `kimi/kimi-k2.5`, `gpu-box/gemma-4-26b`) or seamlessly across local runtimes.
+  - For file jobs (`orchestrate_file`), name only the model (e.g. `qwen2.5-coder:7b`) to let the job move to another machine that has it when one stops answering. `<node>/<model>` always stays on that machine.
 - **Built-In Streamable HTTP MCP Server (`/mcp`):** Exposes `list_fleet`, `delegate`, `delegate_parallel`, and `report_status` over JSON-RPC 2.0 so any MCP-compatible client can discover and delegate to your entire fleet out of the box.
 - **Agent Lifecycle Hooks (`/api/v1/hooks/{antigravity,claude-code,generic}`):** Fail-open telemetry receivers let cloud-hosted orchestrators and subagents bloom live on the Swarm canvas even when they do not proxy inference through localhost.
 - **Elastic Multi-Project Swarm Visualizer with Official Full-Color Brand Logos:**

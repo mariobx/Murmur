@@ -6055,3 +6055,76 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
             .contains("pub fn complete() -> u32 { 77 }")
     );
 }
+
+/// Two machines offer the same model and one of them stops answering.
+#[tokio::test]
+async fn orchestrate_file_uses_another_machine_unless_one_is_named() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(workspace.join(".git")).expect("workspace");
+
+    let models = || get(|| async { Json(json!({ "data": [{ "id": "same-coder" }] })) });
+    let answer = || async {
+        let code = "```rust\npub fn ok() -> bool { true }\n```";
+        Json(json!({ "choices": [{ "message": { "role": "assistant", "content": code } }] }))
+    };
+    let off = Router::new()
+        .route("/v1/models", models())
+        .route("/v1/chat/completions", post(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+    let on = Router::new()
+        .route("/v1/models", models())
+        .route("/v1/chat/completions", post(answer));
+    let (off_url, _off) = spawn_axum(off).await;
+    let (on_url, _on) = spawn_axum(on).await;
+
+    let base = build_test_daemon(
+        closed_local_url(),
+        closed_local_url(),
+        closed_local_url(),
+        dir.path().join("secrets.env"),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind daemon");
+    let addr = listener.local_addr().expect("local addr");
+    let mut cfg = base.config.clone();
+    cfg.port = addr.port();
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(cfg, store, TelemetryCollector::new()));
+    for (name, url) in [("gpu-a", &off_url), ("gpu-b", &on_url)] {
+        state.upsert_remote_node(murmur_core::RemoteNode {
+            name: name.to_string(),
+            url: format!("{url}/v1"),
+            ephemeral: true,
+            api_key_env: None,
+            protocol: murmur_core::RemoteProtocol::OpenAi,
+        });
+    }
+    let app = build_router(state);
+    let _daemon = tokio::spawn(async move { axum::serve(listener, app).await });
+    let daemon_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let run = |target: &'static str, model: &'static str| {
+        let args = json!({
+            "workspace": workspace.to_string_lossy(),
+            "target": target,
+            "spec": "Create ok",
+            "model": model,
+        });
+        let (client, daemon_url) = (&client, &daemon_url);
+        async move {
+            let (_, body) = call_mcp_tool(client, daemon_url, None, "orchestrate_file", args).await;
+            let text = body["result"]["content"][0]["text"].as_str().unwrap().to_string();
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+
+    let any = run("src/any.rs", "same-coder").await;
+    assert_eq!(any["ok"], true, "{any}");
+    assert_eq!(any["history"][0]["node"], "gpu-a", "the machine that is off goes first: {any}");
+    assert_eq!(any["node"], "gpu-b", "{any}");
+
+    let named = run("src/named.rs", "gpu-a/same-coder").await;
+    assert_eq!(named["ok"], false, "{named}");
+    let history = named["history"].as_array().unwrap();
+    assert!(history.iter().all(|h| h["node"] == "gpu-a"), "{named}");
+}
