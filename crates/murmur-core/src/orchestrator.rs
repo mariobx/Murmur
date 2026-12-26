@@ -300,6 +300,8 @@ pub struct OrchestrateFileRequest {
     pub auto_format: bool,
     /// Verification command override.
     pub verify_cmd: Option<String>,
+    /// Time limit for `verify_cmd` in seconds (clamped 1..=1800, default 120).
+    pub verify_timeout_secs: Option<u64>,
     /// Fail verification if `cargo test`/`pytest` exits 0 with 0 matched tests (default false).
     pub require_nonzero_tests: bool,
     /// Retry count.
@@ -349,6 +351,7 @@ impl Default for OrchestrateFileRequest {
             post_write_cmd: None,
             auto_format: false,
             verify_cmd: None,
+            verify_timeout_secs: None,
             require_nonzero_tests: false,
             retries: None,
             no_think: None,
@@ -441,6 +444,8 @@ pub struct OrchestrateBatchRequest {
     pub background: bool,
     /// Optional verification command executed ONCE after all parallel tasks finish.
     pub batch_verify_cmd: Option<String>,
+    /// Time limit for `batch_verify_cmd` in seconds (clamped 1..=1800, default 120).
+    pub batch_verify_timeout_secs: Option<u64>,
     /// Optional compact response flag (omits verbose per-task history & verify logs).
     pub compact: Option<bool>,
 }
