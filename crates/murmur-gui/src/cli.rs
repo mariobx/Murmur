@@ -1289,6 +1289,7 @@ async fn run_cli_async(base: String, cmd: CliCommand) -> Result<(), String> {
                     max_parallel: args.max_parallel,
                     background: false,
                     batch_verify_cmd: None,
+                    batch_verify_timeout_secs: None,
                     compact: None,
                 }
             } else {

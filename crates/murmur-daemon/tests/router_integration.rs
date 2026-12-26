@@ -5895,6 +5895,34 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
         );
     }
 
+    // 7b. The time limits for verify commands are adjustable
+    let (_, limits) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_batch",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "tasks": [{
+                "target": "src/slow_check.rs",
+                "spec": "Create slow_check",
+                "model": "dyn-gpu/broken-verify-worker",
+                "verify_cmd": "sleep 5",
+                "verify_timeout_secs": 1,
+                "retries": 0
+            }],
+            "batch_verify_cmd": "sleep 5",
+            "batch_verify_timeout_secs": 1,
+            "compact": false
+        }),
+    )
+    .await;
+    let limits: Value =
+        serde_json::from_str(limits["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let expired = "command timed out after 1s";
+    assert_eq!(limits["results"][0]["verify_output"], expired, "{limits}");
+    assert_eq!(limits["batch_verify_output"], expired, "{limits}");
+
     // 8. Verify atomic rollback restores original file bytes when all verify attempts fail
     let rollback_file = workspace.join("src/keep_me.rs");
     let orig_rs = "pub fn original() -> u32 { 7 }\n";
