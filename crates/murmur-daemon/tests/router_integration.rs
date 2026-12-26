@@ -346,10 +346,11 @@ fn mock_strata_router(log: Arc<MockBackendLog>) -> Router {
         .with_state(log)
 }
 
+/// A different URL each time, where nothing listens. The ports are below 1024, so the system
+/// never hands one of them to a server that another test starts.
 fn closed_local_url() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temp");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let port = 700 + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 200;
     format!("http://127.0.0.1:{port}")
 }
 
