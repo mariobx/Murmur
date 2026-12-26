@@ -1010,6 +1010,31 @@ pub fn detect_destructive_stub_overwrite(original: &str, proposed: &str) -> Opti
     None
 }
 
+/// Detect unfenced LLM refusal prose so a model refusal never overwrites a real source file.
+pub fn detect_refusal_prose(raw_response: &str, extracted: &str, markdown: bool) -> Option<String> {
+    if markdown || raw_response.contains("```") {
+        return None;
+    }
+    let lower = extracted.trim().to_ascii_lowercase();
+    const REFUSAL_PHRASES: &[&str] = &[
+        "i cannot complete this request",
+        "i can't complete this request",
+        "i cannot fulfill this request",
+        "the file content provided is truncated",
+        "please provide the complete, untruncated",
+        "please provide the full file",
+        "as an ai language model",
+    ];
+    for phrase in REFUSAL_PHRASES {
+        if lower.contains(phrase) {
+            return Some(format!(
+                "refused to write LLM refusal prose ({phrase:?}) to target file"
+            ));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1350,5 +1375,15 @@ int add(int a, int b);
         // Small <=100 line files are never blocked by shrink guard
         let small = "a\nb\nc\n";
         assert!(detect_destructive_stub_overwrite(small, "a\n").is_none());
+    }
+
+    #[test]
+    fn test_detect_refusal_prose() {
+        let refusal = "I cannot complete this request. The file content provided is truncated in the middle.";
+        assert!(detect_refusal_prose(refusal, refusal, false).is_some());
+        // Markdown mode or fenced code is not blocked
+        assert!(detect_refusal_prose(refusal, refusal, true).is_none());
+        let fenced = "```python\nmsg = 'I cannot complete this request'\n```";
+        assert!(detect_refusal_prose(fenced, "msg = 'I cannot complete this request'", false).is_none());
     }
 }

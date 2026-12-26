@@ -5422,7 +5422,9 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
                         { "id": "forbidden-403" },
                         { "id": "runaway-thinker" },
                         { "id": "patch-worker" },
-                        { "id": "stub-worker" }
+                        { "id": "stub-worker" },
+                        { "id": "refusal-worker" },
+                        { "id": "broken-verify-worker" }
                     ]
                 }))
             }),
@@ -5436,6 +5438,29 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
                     count.fetch_add(1, Ordering::SeqCst);
                     let model = body["model"].as_str().unwrap_or("").to_string();
                     captured.lock().unwrap().push(body);
+
+                    if model == "refusal-worker" {
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"I cannot complete this request. The file content provided is truncated.\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap();
+                    }
+                    if model == "broken-verify-worker" {
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"```rust\\npub fn broken() { 999 }\\n```\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap();
+                    }
 
                     if model == "forbidden-403" {
                         return (
@@ -5783,5 +5808,111 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
             .unwrap()
             .is_empty(),
         "compact sync batch omits per-task history"
+    );
+
+    // 7. Verify >12 KB existing target file is passed UNTRUNCATED to the worker (Entry 3 root cause!)
+    let large_file = workspace.join("src/large_module.py");
+    let mut large_lines: Vec<String> = (0..520)
+        .map(|i| format!("def func_{i:04}(value: int) -> int:\n    return value + {i}"))
+        .collect();
+    large_lines.push("# END_MARKER_520".to_string());
+    let large_content = large_lines.join("\n");
+    assert!(large_content.len() > 20_000);
+    std::fs::write(&large_file, &large_content).expect("write large_module.py");
+
+    let (_, refusal_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_file",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "target": "src/large_module.py",
+            "spec": "Inspect end marker",
+            "model": "dyn-gpu/refusal-worker",
+            "retries": 0
+        }),
+    )
+    .await;
+    let refusal_json: Value =
+        serde_json::from_str(refusal_body["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(refusal_json["ok"], false);
+    assert!(
+        refusal_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("refusal prose"),
+        "{refusal_json}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&large_file).unwrap(),
+        large_content,
+        "refusal prose must never clobber existing target file"
+    );
+    {
+        let bodies = captured_bodies.lock().unwrap();
+        let last = bodies.last().expect("large prompt captured");
+        let user_msg = last["messages"][1]["content"].as_str().unwrap_or("");
+        assert!(
+            user_msg.contains("# END_MARKER_520"),
+            "existing >12 KB target file must NOT be truncated in worker prompt"
+        );
+    }
+
+    // 8. Verify atomic rollback restores original file bytes when all verify attempts fail
+    let rollback_file = workspace.join("src/keep_me.rs");
+    let orig_rs = "pub fn original() -> u32 { 7 }\n";
+    std::fs::write(&rollback_file, orig_rs).expect("write keep_me.rs");
+    let (_, rb_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_file",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "target": "src/keep_me.rs",
+            "spec": "Modify keep_me",
+            "model": "dyn-gpu/broken-verify-worker",
+            "verify_cmd": "exit 1",
+            "retries": 0
+        }),
+    )
+    .await;
+    let rb_json: Value =
+        serde_json::from_str(rb_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rb_json["ok"], false);
+    assert_eq!(rb_json["rolled_back"], true, "{rb_json}");
+    assert_eq!(
+        std::fs::read_to_string(&rollback_file).unwrap(),
+        orig_rs,
+        "failed verification must atomically restore original pre-existing file"
+    );
+
+    // 9. Verify explicit no_think=false inside orchestrate_batch is strictly respected (never flipped to true)
+    let (_, nt_batch) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_batch",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "tasks": [{
+                "target": "src/think_strict.rs",
+                "spec": "Test no_think=false",
+                "model": "dyn-gpu/runaway-thinker",
+                "no_think": false,
+                "retries": 2
+            }]
+        }),
+    )
+    .await;
+    let nt_json: Value =
+        serde_json::from_str(nt_batch["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(nt_json["ok"], false);
+    let err_txt = nt_json["results"][0]["error"].as_str().unwrap_or("");
+    assert!(
+        err_txt.contains("no_think=false"),
+        "explicit no_think=false must never be coerced to no_think=true: {nt_json}"
     );
 }

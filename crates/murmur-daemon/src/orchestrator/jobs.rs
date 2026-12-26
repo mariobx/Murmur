@@ -537,6 +537,7 @@ mod tests {
             effective_tok_s: 50.0,
             verify_output: String::new(),
             error: if ok { None } else { Some("boom".to_string()) },
+            rolled_back: false,
             history: Vec::new(),
         }
     }

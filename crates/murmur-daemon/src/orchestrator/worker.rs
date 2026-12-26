@@ -17,8 +17,9 @@ use tokio::time::{Duration, timeout};
 
 use super::router::{LiveModelOffer, recommend_routes, select_anti_thrash_per_node};
 use super::signatures::{
-    apply_search_replace_blocks, detect_destructive_stub_overwrite, extract_api_signatures,
-    extract_code_from_response, resolve_jailed_path, resolve_workspace_root,
+    apply_search_replace_blocks, detect_destructive_stub_overwrite, detect_refusal_prose,
+    extract_api_signatures, extract_code_from_response, resolve_jailed_path,
+    resolve_workspace_root,
 };
 use crate::cli_bridge::run_cli_bridge_prompt;
 use crate::router::{resolve_remote_node, with_sanitized_header};
@@ -33,7 +34,14 @@ use murmur_core::{
 };
 
 /// Maximum size (in bytes) for a single context or API signature file.
-const MAX_FILE_BYTES: usize = 12 * 1024;
+const MAX_FILE_BYTES: usize = 16 * 1024;
+
+/// Maximum size (in bytes) for an existing target file included verbatim in the worker prompt.
+/// Never silently truncate the target file; larger files fail fast with guidance to use patch mode.
+const MAX_TARGET_FILE_BYTES: usize = 128 * 1024;
+
+/// Maximum size (in bytes) for an existing target file in surgical `edit_mode="patch"`.
+const MAX_PATCH_TARGET_FILE_BYTES: usize = 256 * 1024;
 
 /// Maximum total attempts per file (including first try).
 const MAX_ATTEMPTS: u32 = 5;
@@ -49,8 +57,10 @@ const DEFAULT_ATTEMPT_TIMEOUT_SECS: u64 = 150;
 const MIN_ATTEMPT_TIMEOUT_SECS: u64 = 15;
 const MAX_ATTEMPT_TIMEOUT_SECS: u64 = 600;
 
-/// Max wait for HTTP response headers / TTFT and inter-chunk SSE stalls.
-const MAX_TTFT_TIMEOUT_SECS: u64 = 90;
+/// Max wait for HTTP response headers / model swap (e.g. NYX llama-server router reload)
+/// and inter-chunk SSE stalls once tokens begin flowing.
+const MAX_TTFT_TIMEOUT_SECS: u64 = 120;
+const MAX_FIRST_CHUNK_TIMEOUT_SECS: u64 = 120;
 const MAX_CHUNK_STALL_SECS: u64 = 45;
 
 /// Timeout for post-write auto-formatter/linter commands (seconds).
@@ -133,6 +143,19 @@ pub(crate) fn truncate_head_tail(input: &str, head_bytes: usize, tail_bytes: usi
         &input[..head_end],
         &input[tail_start..]
     )
+}
+
+/// Returns `true` for thinking-native models where flipping `no_think=true` automatically on
+/// retries hurts completion rates (they either ignore `no_think` or need reasoning to emit code).
+fn is_thinking_native_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("kimi")
+        || lower.contains("/k3")
+        || lower.starts_with("k3")
+        || lower.contains("qwen3.5")
+        || lower.contains("qwen3.8")
+        || lower.contains("deepseek-r1")
+        || lower.contains("qwq")
 }
 
 /// Read a file, returning its content truncated to `MAX_FILE_BYTES`.
@@ -421,16 +444,46 @@ pub async fn run_orchestrate_file_tracked(
         );
     }
 
-    let original_existing_content: Option<String> = if target_path.exists() {
-        std::fs::read_to_string(&target_path).ok()
+    let original_existing_bytes: Option<Vec<u8>> = if target_path.exists() {
+        std::fs::read(&target_path).ok()
     } else {
         None
     };
+    let original_existing_content: Option<String> = original_existing_bytes
+        .as_deref()
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(str::to_string);
     let use_patch_mode =
         req.edit_mode == OrchestrateEditMode::Patch && original_existing_content.is_some();
 
+    // Never silently truncate the target file in the prompt: workers that receive half a file
+    // drop bottom functions or refuse to edit. Enforce generous verbatim caps instead.
+    if let Some(ref orig) = original_existing_content {
+        let cap = if use_patch_mode {
+            MAX_PATCH_TARGET_FILE_BYTES
+        } else {
+            MAX_TARGET_FILE_BYTES
+        };
+        if orig.len() > cap {
+            return error_file_response(
+                req.target,
+                start,
+                format!(
+                    "target file is {} bytes (exceeds {}-byte verbatim limit); split the file or use edit_mode='patch'",
+                    orig.len(),
+                    cap
+                ),
+            );
+        }
+    }
+
     let base_system_prompt = build_system_prompt(&req, &workspace_root, use_patch_mode);
-    let base_user_prompt = build_user_prompt(&req, &workspace_root, &target_path, use_patch_mode);
+    let base_user_prompt = build_user_prompt(
+        &req,
+        &workspace_root,
+        original_existing_content.as_deref(),
+        use_patch_mode,
+    );
 
     let max_attempts = (req.retries.unwrap_or(DEFAULT_RETRIES) + 1).min(MAX_ATTEMPTS);
     let attempt_timeout_secs = req
@@ -449,6 +502,7 @@ pub async fn run_orchestrate_file_tracked(
     let mut total_completion_tokens: u64 = 0;
     let mut last_no_think = req.no_think.unwrap_or(false);
     let mut had_non_perm_attempt = false;
+    let mut wrote_target = false;
 
     let verify_cmd = req
         .verify_cmd
@@ -503,12 +557,21 @@ pub async fn run_orchestrate_file_tracked(
         let node = candidate.node.clone();
         let model = candidate.asked_model.clone();
         let model_key = (node.to_ascii_lowercase(), model.to_ascii_lowercase());
-        let effective_no_think = if allow_think_fallback.contains(&model_key) {
-            false
-        } else if forced_no_think.contains(&model_key) {
-            true
-        } else {
-            req.no_think.unwrap_or(candidate.prefer_no_think)
+        // Respect explicit caller `no_think: false` strictly (never coerce false -> true).
+        // For thinking-native models with omitted `no_think`, default to thinking enabled (`false`).
+        let effective_no_think =
+            if req.no_think == Some(false) || allow_think_fallback.contains(&model_key) {
+                false
+            } else if forced_no_think.contains(&model_key) {
+                true
+            } else {
+            req.no_think.unwrap_or_else(|| {
+                if is_thinking_native_model(&model) {
+                    false
+                } else {
+                    candidate.prefer_no_think
+                }
+            })
         };
         last_no_think = effective_no_think;
 
@@ -569,6 +632,11 @@ pub async fn run_orchestrate_file_tracked(
                     apply_search_replace_blocks(orig, &response.content)
                 } else {
                     extract_non_empty_code(&response.content, req.markdown).and_then(|c| {
+                        if let Some(refusal) =
+                            detect_refusal_prose(&response.content, &c, req.markdown)
+                        {
+                            return Err(refusal);
+                        }
                         if !req.allow_shrink
                             && let Some(ref orig) = original_existing_content
                             && let Some(refusal) = detect_destructive_stub_overwrite(orig, &c)
@@ -598,13 +666,17 @@ pub async fn run_orchestrate_file_tracked(
                         final_node = node;
                         final_model = model;
                         if err_msg == "model returned empty code output" {
-                            if !effective_no_think && !allow_think_fallback.contains(&model_key) {
+                            if !effective_no_think
+                                && req.no_think != Some(false)
+                                && !is_thinking_native_model(&final_model)
+                                && !allow_think_fallback.contains(&model_key)
+                            {
                                 forced_no_think.insert(model_key);
                             } else {
                                 blacklisted_models.insert(model_key);
                             }
                         } else {
-                            // Patch mismatch or destructive stub refusal: guide retry cleanly without touching disk!
+                            // Patch mismatch, refusal prose, or destructive stub refusal: guide retry cleanly without touching disk!
                             current_user_prompt = format!(
                                 "{base_user_prompt}\n\n# Previous attempt rejected (attempt {})\n{err_msg}\nFix this and try again.",
                                 attempt + 1
@@ -632,6 +704,7 @@ pub async fn run_orchestrate_file_tracked(
                     final_model = model;
                     break;
                 }
+                wrote_target = true;
                 lines_written = code.lines().count();
 
                 // Optional non-fatal formatter / auto-fixer (e.g. ruff check --fix) BEFORE verify_cmd.
@@ -757,7 +830,9 @@ pub async fn run_orchestrate_file_tracked(
                             } else {
                                 blacklisted_models.insert(model_key.clone());
                             }
-                        } else if !forced_no_think.contains(&model_key)
+                        } else if req.no_think != Some(false)
+                            && !is_thinking_native_model(&model)
+                            && !forced_no_think.contains(&model_key)
                             && !allow_think_fallback.contains(&model_key)
                         {
                             forced_no_think.insert(model_key.clone());
@@ -805,6 +880,18 @@ pub async fn run_orchestrate_file_tracked(
                 final_model = model;
             }
         }
+    }
+
+    // Atomic rollback: if all attempts failed after modifying a pre-existing file, restore its
+    // original bytes so failed runs never leave a working file corrupted on disk.
+    let mut rolled_back = false;
+    if !final_ok
+        && req.rollback_on_fail
+        && wrote_target
+        && let Some(ref orig_bytes) = original_existing_bytes
+        && write_atomic_bytes(&target_path, orig_bytes).is_ok()
+    {
+        rolled_back = true;
     }
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -856,6 +943,7 @@ pub async fn run_orchestrate_file_tracked(
         effective_tok_s,
         verify_output: final_verify_output,
         error: final_error,
+        rolled_back,
         history,
     }
 }
@@ -874,6 +962,7 @@ fn error_file_response(target: String, start: Instant, error: String) -> Orchest
         effective_tok_s: 0.0,
         verify_output: String::new(),
         error: Some(error),
+        rolled_back: false,
         history: Vec::new(),
     }
 }
@@ -1057,6 +1146,7 @@ pub async fn run_orchestrate_batch(
                 effective_tok_s: 0.0,
                 verify_output: String::new(),
                 error: Some(format!("task panicked: {e}")),
+                rolled_back: false,
                 history: Vec::new(),
             }),
         }
@@ -1140,11 +1230,11 @@ fn build_system_prompt(
     parts.join("\n\n")
 }
 
-/// Build the user prompt including context files and current target content.
+/// Build the user prompt including context files and complete verbatim existing target content.
 fn build_user_prompt(
     req: &OrchestrateFileRequest,
     workspace_root: &Path,
-    target_path: &Path,
+    existing_target_content: Option<&str>,
     use_patch_mode: bool,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -1158,11 +1248,10 @@ fn build_user_prompt(
         }
     }
 
-    if target_path.exists() {
-        let content = read_file_capped(target_path);
-        if !content.is_empty() {
-            parts.push(format!("# Current file: {}\n{content}", req.target));
-        }
+    if let Some(content) = existing_target_content
+        && !content.is_empty()
+    {
+        parts.push(format!("# Current file: {}\n{content}", req.target));
     }
 
     let task_instruction = match req.task_type {
@@ -1585,6 +1674,7 @@ async fn call_loopback(
         let mut tracker = SseStreamTracker::default();
         let mut pending: Vec<u8> = Vec::new();
         let mut last_progress_push = Instant::now();
+        let mut received_first_data = false;
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1595,9 +1685,17 @@ async fn call_loopback(
                     completion_tokens: tracker.estimated_completion_tokens(),
                 });
             }
-            let chunk_wait = remaining.min(Duration::from_secs(
-                MAX_CHUNK_STALL_SECS.min(attempt_timeout_secs),
-            ));
+            // Before the first real SSE data line arrives (e.g. while NYX llama-server loads a
+            // swapped GGUF into VRAM/GTT), allow a wider first-chunk window; once tokens flow,
+            // enforce the tighter inter-chunk stall timeout.
+            let stall_secs = if received_first_data {
+                MAX_CHUNK_STALL_SECS.min(attempt_timeout_secs)
+            } else {
+                MAX_FIRST_CHUNK_TIMEOUT_SECS.min(attempt_timeout_secs)
+            };
+            let stall_limit = Duration::from_secs(stall_secs.max(1));
+            let hit_wall_clock = remaining <= stall_limit;
+            let chunk_wait = remaining.min(stall_limit);
             let chunk_opt = match timeout(chunk_wait, resp.chunk()).await {
                 Ok(Ok(opt)) => opt,
                 Ok(Err(e)) => {
@@ -1606,11 +1704,17 @@ async fn call_loopback(
                     )));
                 }
                 Err(_) => {
+                    let msg = if hit_wall_clock {
+                        format!("attempt exceeded {attempt_timeout_secs}s wall-clock timeout")
+                    } else if received_first_data {
+                        format!("SSE stream stalled for {stall_secs}s without chunks")
+                    } else {
+                        format!(
+                            "timed out waiting {stall_secs}s for first SSE token (model load/prefill)"
+                        )
+                    };
                     return Err(CallError::StallOrTimeout {
-                        msg: format!(
-                            "SSE stream stalled for {}s without chunks",
-                            chunk_wait.as_secs()
-                        ),
+                        msg,
                         prompt_tokens: tracker.prompt_tokens,
                         completion_tokens: tracker.estimated_completion_tokens(),
                     });
@@ -1625,6 +1729,9 @@ async fn call_loopback(
             while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
                 let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&line_bytes);
+                if !received_first_data && line.trim_start().starts_with("data:") {
+                    received_first_data = true;
+                }
                 tracker.accumulate_sse_line(&line);
                 if let Some(reason) = tracker.check_reasoning_breaker(no_think, max_tokens) {
                     return Err(CallError::ReasoningBudgetExhausted {
@@ -1719,8 +1826,8 @@ async fn call_cli_bridge(
     })
 }
 
-/// Write `content` to `target_path` atomically via a temp sibling + rename.
-fn write_atomic(target_path: &Path, content: &str) -> std::io::Result<()> {
+/// Write raw `bytes` to `target_path` atomically via a temp sibling + rename.
+fn write_atomic_bytes(target_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1733,9 +1840,14 @@ fn write_atomic(target_path: &Path, content: &str) -> std::io::Result<()> {
         std::process::id()
     );
     let tmp_path: PathBuf = target_path.with_file_name(tmp_name);
-    std::fs::write(&tmp_path, content)?;
+    std::fs::write(&tmp_path, bytes)?;
     std::fs::rename(&tmp_path, target_path)?;
     Ok(())
+}
+
+/// Write `content` to `target_path` atomically via a temp sibling + rename.
+fn write_atomic(target_path: &Path, content: &str) -> std::io::Result<()> {
+    write_atomic_bytes(target_path, content.as_bytes())
 }
 
 /// Run a shell command inside `workspace_root` with timeout.
@@ -1847,14 +1959,15 @@ mod tests {
         };
         let root = std::env::temp_dir();
         let sys = build_system_prompt(&req, &root, false);
-        let usr = build_user_prompt(&req, &root, &root.join("nonexistent_murmur_test.rs"), false);
+        let usr = build_user_prompt(&req, &root, None, false);
         assert!(sys.contains("Add greet helper"));
         assert!(usr.contains("Write the code for the specified file."));
 
         let sys_patch = build_system_prompt(&req, &root, true);
-        let usr_patch = build_user_prompt(&req, &root, &root.join("nonexistent_murmur_test.rs"), true);
+        let usr_patch = build_user_prompt(&req, &root, Some("fn old() {}\n"), true);
         assert!(sys_patch.contains("SEARCH/REPLACE"));
         assert!(usr_patch.contains("<<<<<<< SEARCH"));
+        assert!(usr_patch.contains("fn old() {}"));
     }
 
     #[test]
@@ -2066,5 +2179,17 @@ mod tests {
         );
         let ok = extract_non_empty_code("```rust\npub fn hi() {}\n```", false).unwrap();
         assert_eq!(ok.trim(), "pub fn hi() {}");
+    }
+
+    #[test]
+    fn test_is_thinking_native_model() {
+        assert!(is_thinking_native_model("kimi/k3.2-flash"));
+        assert!(is_thinking_native_model("kimi/kimi-for-coding"));
+        assert!(is_thinking_native_model(
+            "angjelo-3090ti/qwen3.8-27b-coder390:latest"
+        ));
+        assert!(is_thinking_native_model("1070/qwen3.5:9b"));
+        assert!(!is_thinking_native_model("unsloth/Ornith-1.5-35B-A3B"));
+        assert!(!is_thinking_native_model("NYX/gemma-4-26B-A4B-it"));
     }
 }

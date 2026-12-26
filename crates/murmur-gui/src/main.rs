@@ -43,11 +43,46 @@ fn find_murmurd_binary() -> PathBuf {
     PathBuf::from("murmurd")
 }
 
+/// Returns `true` on Linux when systemd user service `murmurd.service` is active or starting.
+/// Prevents the GUI from racing systemd during `systemctl --user restart murmurd.service` and
+/// spawning an unmanaged duplicate daemon that causes `AddrInUse` crash loops.
+fn is_systemd_murmurd_managed() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(output) = Command::new("systemctl")
+            .args(["--user", "is-active", "murmurd.service"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            let state = String::from_utf8_lossy(&output.stdout);
+            let trimmed = state.trim();
+            return matches!(trimmed, "active" | "activating" | "reloading");
+        }
+    }
+    false
+}
+
 /// Ensures a local `murmurd` daemon is reachable before opening the GUI window.
-/// If a daemon is already running (e.g. via systemd), does nothing and never touches it.
-/// Otherwise spawns sibling `murmurd` and stops it cleanly on GUI exit.
+/// If a daemon is already running or managed by systemd, waits briefly and never spawns a competing
+/// child process. Otherwise spawns sibling `murmurd` and stops it cleanly on GUI exit.
 fn ensure_local_daemon(cfg: &AppConfig) -> AutoDaemonGuard {
     if is_local_daemon_listening(cfg.port) {
+        return AutoDaemonGuard(None);
+    }
+
+    if is_systemd_murmurd_managed() {
+        tracing::info!(
+            port = cfg.port,
+            "murmurd.service is managed by systemd; waiting for it instead of spawning a duplicate daemon"
+        );
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < deadline {
+            if is_local_daemon_listening(cfg.port) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
         return AutoDaemonGuard(None);
     }
 

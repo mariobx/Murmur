@@ -267,8 +267,12 @@ pub enum OrchestrateEditMode {
     Patch,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Request to orchestrate a single file.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OrchestrateFileRequest {
     /// Workspace path.
@@ -317,6 +321,40 @@ pub struct OrchestrateFileRequest {
     pub edit_mode: OrchestrateEditMode,
     /// Allow shrinking an existing >100-line file by >60% (disables destructive stub-overwrite guard).
     pub allow_shrink: bool,
+    /// Restore pre-existing target file bytes if all attempts fail (default true).
+    #[serde(default = "default_true")]
+    pub rollback_on_fail: bool,
+}
+
+impl Default for OrchestrateFileRequest {
+    fn default() -> Self {
+        Self {
+            workspace: String::new(),
+            target: String::new(),
+            spec: String::new(),
+            task_type: TaskKind::default(),
+            routing_scope: None,
+            node: None,
+            model: None,
+            api_from: Vec::new(),
+            context_files: Vec::new(),
+            post_write_cmd: None,
+            verify_cmd: None,
+            retries: None,
+            no_think: None,
+            markdown: false,
+            max_tokens: None,
+            orchestrator: None,
+            session_id: None,
+            agent_name: None,
+            parent_request_id: None,
+            background: false,
+            timeout_secs: None,
+            edit_mode: OrchestrateEditMode::Full,
+            allow_shrink: false,
+            rollback_on_fail: true,
+        }
+    }
 }
 
 /// Summary of a single orchestration attempt.
@@ -371,6 +409,9 @@ pub struct OrchestrateFileResponse {
     pub verify_output: String,
     /// Error message, if any.
     pub error: Option<String>,
+    /// True when a pre-existing target file was atomically restored after all attempts failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rolled_back: bool,
     /// Attempt history.
     pub history: Vec<OrchestrateAttemptSummary>,
 }
