@@ -46,8 +46,9 @@ const MAX_PATCH_TARGET_FILE_BYTES: usize = 256 * 1024;
 /// Maximum total attempts per file (including first try).
 const MAX_ATTEMPTS: u32 = 5;
 
-/// Timeout for verification commands (seconds).
+/// Default and longest time limit for verification commands (seconds).
 const VERIFY_TIMEOUT_SECS: u64 = 120;
+const MAX_VERIFY_TIMEOUT_SECS: u64 = 1800;
 
 /// Default retries if not specified.
 const DEFAULT_RETRIES: u32 = 2;
@@ -970,7 +971,7 @@ pub async fn run_orchestrate_file_tracked(
                             req.target
                         )),
                     );
-                    run_verify_cmd(cmd, &workspace_root).await
+                    run_verify_cmd(cmd, &workspace_root, req.verify_timeout_secs).await
                 } else {
                     (true, String::new())
                 };
@@ -1406,7 +1407,7 @@ pub async fn run_orchestrate_batch(
         {
             match resolve_workspace_root(&workspace_default) {
                 Ok(root) => {
-                    let (ok, out) = run_verify_cmd(cmd, &root).await;
+                    let (ok, out) = run_verify_cmd(cmd, &root, req.batch_verify_timeout_secs).await;
                     let capped = if ok {
                         truncate_head_tail(out.trim(), VERIFY_PASS_HEAD_BYTES, VERIFY_PASS_TAIL_BYTES)
                     } else {
@@ -2352,8 +2353,15 @@ async fn run_cmd_with_timeout(cmd: &str, workspace_root: &Path, timeout_secs: u6
 }
 
 /// Run a verification shell command inside `workspace_root` with timeout.
-async fn run_verify_cmd(cmd: &str, workspace_root: &Path) -> (bool, String) {
-    run_cmd_with_timeout(cmd, workspace_root, VERIFY_TIMEOUT_SECS).await
+async fn run_verify_cmd(
+    cmd: &str,
+    workspace_root: &Path,
+    timeout_secs: Option<u64>,
+) -> (bool, String) {
+    let limit = timeout_secs
+        .unwrap_or(VERIFY_TIMEOUT_SECS)
+        .clamp(1, MAX_VERIFY_TIMEOUT_SECS);
+    run_cmd_with_timeout(cmd, workspace_root, limit).await
 }
 
 /// Emit an `OrchestratorPulse` swarm event for UI telemetry.
@@ -2383,13 +2391,16 @@ mod tests {
     #[tokio::test]
     async fn test_run_verify_cmd_pass_and_fail() {
         let dir = std::env::temp_dir();
-        let (ok, out) = run_verify_cmd("echo hello-verify", &dir).await;
+        let (ok, out) = run_verify_cmd("echo hello-verify", &dir, None).await;
         assert!(ok);
         assert!(out.contains("hello-verify"));
 
-        let (ok2, out2) = run_verify_cmd("echo bad-verify >&2; exit 2", &dir).await;
+        let (ok2, out2) = run_verify_cmd("echo bad-verify >&2; exit 2", &dir, None).await;
         assert!(!ok2);
         assert!(out2.contains("bad-verify"));
+        let (ok3, out3) = run_verify_cmd("sleep 5", &dir, Some(1)).await;
+        assert!(!ok3);
+        assert_eq!(out3, "command timed out after 1s");
     }
 
     #[test]

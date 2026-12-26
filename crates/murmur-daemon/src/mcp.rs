@@ -43,6 +43,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             "post_write_cmd": { "type": "string", "description": "Optional non-fatal auto-formatter/linter (aliases: auto_format_cmd, pre_verify_cmd) run after write and before verify_cmd." },
             "auto_format": { "type": "boolean", "default": false, "description": "Auto-run ruff check --fix (.py) or rustfmt (.rs) before verify_cmd." },
             "verify_cmd": { "type": "string" },
+            "verify_timeout_secs": { "type": "integer", "description": "Time limit for verify_cmd in seconds (1..=1800, default 120)." },
             "require_nonzero_tests": { "type": "boolean", "default": false, "description": "Fail verify if cargo test / pytest exits 0 with 0 matched tests." },
             "retries": { "type": "integer", "default": 2 },
             "no_think": { "type": "boolean" },
@@ -195,6 +196,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "post_write_cmd": { "type": "string", "description": "Optional non-fatal formatter/auto-fixer (aliases: auto_format_cmd, pre_verify_cmd) run after write and before verify_cmd." },
                     "auto_format": { "type": "boolean", "default": false, "description": "Auto-run ruff check --fix (.py) or rustfmt (.rs) before verify_cmd." },
                     "verify_cmd": { "type": "string" },
+                    "verify_timeout_secs": { "type": "integer", "description": "Time limit for verify_cmd in seconds (1..=1800, default 120). For long ones, also set background=true." },
                     "require_nonzero_tests": { "type": "boolean", "default": false, "description": "Fail verify if cargo test / pytest exits 0 with 0 matched tests." },
                     "retries": { "type": "integer", "default": 2 },
                     "no_think": { "type": "boolean" },
@@ -225,6 +227,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "max_parallel": { "type": "integer", "default": 6, "description": "Max concurrent workers across fleet (1..=16, default 6)." },
                     "background": { "type": "boolean", "default": false, "description": "If true, spawn all workers immediately and return job_ids for orchestrate_jobs(action='wait')." },
                     "batch_verify_cmd": { "type": "string", "description": "Optional verification command executed ONCE after all parallel tasks finish." },
+                    "batch_verify_timeout_secs": { "type": "integer", "description": "Time limit for batch_verify_cmd in seconds (1..=1800, default 120)." },
                     "compact": { "type": "boolean", "default": true, "description": "For synchronous batches: omit per-task history and cap verify_output to save tokens (default true)." },
                     "tasks": { "type": "array", "items": batch_task_schema }
                 },
@@ -1535,6 +1538,7 @@ async fn handle_orchestrate_batch(state: &Arc<DaemonState>, args: &Value) -> Val
         "max_parallel",
         "background",
         "batch_verify_cmd",
+        "batch_verify_timeout_secs",
         "compact",
     ];
     if let Some(obj) = args.as_object() {
