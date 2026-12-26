@@ -77,7 +77,7 @@ fn looks_like_verify_cmd(cmd: &str) -> bool {
 
 /// Maps a subagent model identifier onto its vendor node so Pods & Petals get the exact
 /// company logo and signature brand color (e.g. `Gemini Helium (Low)` -> `"google"`).
-fn infer_subagent_node(default_node: &str, model: &str) -> String {
+pub(crate) fn infer_subagent_node(default_node: &str, model: &str) -> String {
     let m = model.trim().to_ascii_lowercase();
     let tail = m.rsplit('/').next().unwrap_or(&m);
     if m.contains("gemini") || m.contains("google") {
@@ -116,7 +116,7 @@ fn infer_subagent_node(default_node: &str, model: &str) -> String {
 /// - `call_mcp_tool` with `{ServerName, ToolName}` -> `mcp:<server>.<tool>`
 /// - `mcp__server__tool` -> `mcp:<server>.<tool>`
 /// - Standard tools (`Bash`, `Read`, `run_command`, `apply_patch`, etc.) preserved crisply.
-fn format_tool_label(tool_name: &str, args: Option<&Value>) -> String {
+pub(crate) fn format_tool_label(tool_name: &str, args: Option<&Value>) -> String {
     let trimmed = tool_name.trim();
     if trimmed.eq_ignore_ascii_case("call_mcp_tool") {
         let server = non_empty_str(args.and_then(|a| a.get("ServerName")))
@@ -141,7 +141,7 @@ fn format_tool_label(tool_name: &str, args: Option<&Value>) -> String {
     trimmed.to_string()
 }
 
-fn extract_tool_detail(args: Option<&Value>, payload: &Value) -> Option<String> {
+pub(crate) fn extract_tool_detail(args: Option<&Value>, payload: &Value) -> Option<String> {
     if let Some(a) = args {
         for key in [
             "toolSummary",
@@ -971,6 +971,11 @@ fn record_events_and_sync_external_subagents(
     }
 }
 
+/// Names a session in the traces, the same way for hooks and for agents started from here.
+pub(crate) fn vendor_session_key(harness_name: &str, session: &str) -> String {
+    format!("{}:{session}", harness_name.to_ascii_lowercase().replace(' ', "-"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_vendor_hook_traces(
     state: &DaemonState,
@@ -990,13 +995,15 @@ fn record_vendor_hook_traces(
         .or_else(|| non_empty_str(payload.get("sessionId")))
         .or_else(|| non_empty_str(payload.get("conversation_id")))
         .or_else(|| non_empty_str(payload.get("conversationId")));
-    let session_key = format!(
-        "{}:{}",
-        harness_name.to_ascii_lowercase().replace(' ', "-"),
+    if let Some(id) = &session_id {
+        state.agents.note_hook(id);
+    }
+    let session_key = vendor_session_key(
+        harness_name,
         session_id
             .as_deref()
             .or(workspace.as_deref())
-            .unwrap_or("default")
+            .unwrap_or("default"),
     );
     let prompt = non_empty_str(payload.get("prompt"))
         .or_else(|| non_empty_str(payload.get("user_prompt")))

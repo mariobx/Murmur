@@ -3,7 +3,7 @@ use murmur_core::{TelemetryCollector, TelemetryStore};
 use super::*;
 
 /// Repeats what it is told. "wait" goes on until it is cancelled, and "run" asks for permission
-/// and repeats the answer.
+/// and repeats the answer. After "run on" it also keeps working until it is cancelled.
 const ECHO: &str = r#"
 sleep 300 & echo $! > child
 send() { echo "{\"jsonrpc\":\"2.0\",$1}"; }
@@ -15,12 +15,19 @@ while read -r l; do
     *'"session/cancel"'*) send "\"id\":$turn,\"result\":{\"stopReason\":\"cancelled\"}" ;;
     *'"optionId"'*)
       send "\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$(echo "$l" | sed 's/.*"optionId":"\([^"]*\)".*/\1/')\"}}}"
-      send "\"id\":$turn,\"result\":{\"stopReason\":\"end_turn\"}" ;;
+      [ "$text" = "run on" ] || send "\"id\":$turn,\"result\":{\"stopReason\":\"end_turn\"}" ;;
     *'"session/prompt"'*)
       turn=$id
       text=$(echo "$l" | sed 's/.*"text":"\([^"]*\)".*/\1/')
-      if [ "$text" = run ]; then
-        send "\"id\":77,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"t1\",\"rawInput\":{\"command\":\"make\"}},\"options\":[{\"optionId\":\"always\",\"name\":\"Always\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"name\":\"Once\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"No\",\"kind\":\"reject_once\"}]}"
+      if [ "$text" = tool ]; then
+        for update in '"sessionUpdate":"tool_call","rawInput":{},"status":"pending"' \
+          '"sessionUpdate":"tool_call_update","rawInput":{"command":"make"}' \
+          '"sessionUpdate":"tool_call_update","status":"completed"'; do
+          echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"toolCallId\":\"t1\",\"title\":\"Bash\",$update}}}"
+        done
+      fi
+      if [ "$text" = run ] || [ "$text" = "run on" ]; then
+        send "\"id\":77,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"t1\",\"title\":\"make\",\"rawInput\":{\"command\":\"make\"}},\"options\":[{\"optionId\":\"always\",\"name\":\"Always\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"name\":\"Once\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"No\",\"kind\":\"reject_once\"}]}"
         continue
       fi
       send "\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"you said $text\"}}}"
@@ -30,7 +37,7 @@ done
 "#;
 
 fn echo(_: &AppConfig) -> Result<Launch, String> {
-    Ok(Launch { program: "sh".into(), args: vec!["-c".into(), ECHO.into()], ..Launch::default() })
+    Ok(Launch { name: "Claude Code", program: "sh".into(), args: vec!["-c".into(), ECHO.into()], ..Launch::default() })
 }
 
 struct Daemon {
@@ -186,6 +193,100 @@ async fn a_permission_request_waits_for_one_answer() {
         next = after;
     }
     daemon.state.agents.stop_all().await;
+}
+
+impl Daemon {
+    /// Status and detail of the agent's node, once its status is `status`.
+    async fn node(&self, status: &str) -> murmur_core::SwarmOrchestratorState {
+        for _ in 0..200 {
+            let mut nodes = self.state.swarm_snapshot().orchestrators;
+            assert!(nodes.len() <= 1, "{nodes:?}");
+            if let Some(node) = nodes.pop().filter(|node| node.status == status) {
+                return node;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never {status}: {:?}", self.state.swarm_snapshot().orchestrators);
+    }
+
+    async fn hook(&self, event: &str, more: Value) {
+        let mut body = json!({ "hook_event_name": event, "session_id": "s1", "cwd": self.folder.path() });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let url = self.url.replace("/agents", "/hooks/claude-code");
+        assert!(self.client.post(url).json(&body).send().await.unwrap().status().is_success());
+    }
+
+    /// The names of the recorded spans.
+    async fn spans(&self) -> Vec<String> {
+        // Traces are written in the background.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let store = self.state.store.lock().unwrap();
+        let spans = store.query_traces(&Default::default()).unwrap().spans;
+        let traces: std::collections::BTreeSet<_> = spans.into_iter().map(|span| span.trace_id).collect();
+        let mut names = Vec::new();
+        for trace in traces {
+            let detail = store.get_trace_detail(&trace).unwrap().unwrap();
+            names.extend(detail.spans.into_iter().map(|span| span.span_name));
+        }
+        names
+    }
+}
+
+#[tokio::test]
+async fn an_agent_has_one_node_that_shows_when_it_needs_you() {
+    let daemon = daemon(true, true).await;
+    let first = daemon.start().await;
+    let second = daemon.start().await;
+    let node = daemon.node("idle").await;
+    let folder = daemon.folder.path().file_name().unwrap().to_str().unwrap();
+    assert_eq!(node.name, format!("Claude Code · {folder}"));
+    let (_, list) = daemon.call(Method::GET, "", Value::Null).await;
+    assert_eq!(list["agents"][0]["node"], node.name);
+
+    daemon.say(&first, "run").await;
+    let (events, _) = daemon.read(&first, 0, "permission").await;
+    let node = daemon.node("waiting").await;
+    assert_eq!(node.goal.as_deref(), Some("run"));
+    assert_eq!(node.detail.as_deref(), Some("make"));
+
+    // Neither the hooks nor another agent in the folder hide it for long.
+    daemon.say(&second, "one").await;
+    daemon.read(&second, 0, "turn_ended").await;
+    daemon.node("waiting").await;
+
+    let request = events.last().unwrap()["data"]["id"].as_u64().unwrap();
+    let path = format!("/{first}/permissions/{request}");
+    daemon.call(Method::POST, &path, json!({ "option": "no" })).await;
+    assert_eq!(daemon.node("idle").await.detail, None);
+
+    daemon.say(&second, "run on").await;
+    let (events, _) = daemon.read(&second, 3, "permission").await;
+    daemon.node("waiting").await;
+    let request = events.last().unwrap()["data"]["id"].as_u64().unwrap();
+    let path = format!("/{second}/permissions/{request}");
+    daemon.call(Method::POST, &path, json!({ "option": "once" })).await;
+    assert_ne!(daemon.node("active").await.detail.as_deref(), Some("make"));
+    daemon.state.agents.stop_all().await;
+}
+
+#[tokio::test]
+async fn each_tool_call_is_traced_once() {
+    for hooked in [false, true] {
+        let daemon = daemon(true, true).await;
+        let id = daemon.start().await;
+        if hooked {
+            let tool = json!({ "tool_name": "Bash", "tool_use_id": "t1", "tool_input": { "command": "make" } });
+            daemon.hook("UserPromptSubmit", json!({ "prompt": "tool" })).await;
+            daemon.hook("PreToolUse", tool.clone()).await;
+            daemon.hook("PostToolUse", tool).await;
+        }
+        daemon.say(&id, "tool").await;
+        daemon.read(&id, 0, "turn_ended").await;
+        let spans = daemon.spans().await;
+        assert_eq!(spans.len(), 2, "hooked {hooked}: {spans:?}");
+        assert_eq!(spans.iter().filter(|name| name.contains("Bash")).count(), 1, "{spans:?}");
+        daemon.state.agents.stop_all().await;
+    }
 }
 
 #[tokio::test]

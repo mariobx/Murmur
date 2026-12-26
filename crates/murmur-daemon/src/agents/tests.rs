@@ -120,7 +120,13 @@ async fn start_with(start_mode: &'static str) -> Result<(Agent, Events), String>
 }
 
 async fn next(events: &mut Events) -> AgentEvent {
-    timeout(Duration::from_secs(5), events.recv()).await.expect("no event came").expect("events ended")
+    loop {
+        let event = timeout(Duration::from_secs(5), events.recv()).await;
+        match event.expect("no event came").expect("events ended") {
+            AgentEvent::User(_) => {}
+            event => return event,
+        }
+    }
 }
 
 /// Text up to the end of the turn, and why it ended.

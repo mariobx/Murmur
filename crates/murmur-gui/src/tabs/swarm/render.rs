@@ -699,6 +699,8 @@ pub(super) fn orchestrator_status_presentation(
         "verifying" | "testing" | "validating" | "verify" => ("VERIFYING", SEMANTIC_TEAL, true),
         "planning" | "thinking" | "reasoning" | "plan" => ("PLANNING", SEMANTIC_PURPLE, true),
         "triage" | "auditing" | "reviewing" | "audit" => ("TRIAGE", SEMANTIC_AMBER, true),
+        // An agent started from Murmur waits for an approval or an answer.
+        "waiting" => ("NEEDS YOU", SEMANTIC_AMBER, true),
         "error" | "failed" | "blocked" => ("ERROR", DOT_BAD, true),
         "" | "idle" | "done" | "ready" | "standby" => {
             if active_routes > 0 {
@@ -1089,7 +1091,9 @@ pub(super) fn draw_center_core(
             )
         };
 
-        let footer_text = if core_active_routes > 0 {
+        let footer_text = if status_text == "NEEDS YOU" {
+            "Waiting for your answer".to_string()
+        } else if core_active_routes > 0 {
             format!(
                 "{core_active_routes} route{} · {}",
                 if core_active_routes == 1 { "" } else { "s" },

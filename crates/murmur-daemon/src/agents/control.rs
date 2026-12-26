@@ -5,9 +5,10 @@
 //! It is off unless `agent_control` is set, and every request needs the token. Until remote
 //! control exists, it only answers this machine, whatever address the daemon listens on.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,12 +18,12 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use murmur_core::AppConfig;
+use murmur_core::{AppConfig, compose_orchestrator_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::{Agent, AgentEvent, Answers, Launch, lock, to_json};
+use super::{Agent, AgentEvent, Answers, Launch, lock, report, to_json};
 use crate::cli_bridge::find_in_path;
 use crate::state::DaemonState;
 use crate::token::AgentToken;
@@ -52,6 +53,8 @@ pub struct Agents {
     pub(crate) token: AgentToken,
     launch: fn(&AppConfig) -> Result<Launch, String>,
     running: Mutex<Running>,
+    /// What each node in the swarm view shows, and the request it waits for.
+    pub(super) shown: Mutex<HashMap<String, (Status, Option<Value>)>>,
 }
 
 #[derive(Default)]
@@ -63,13 +66,18 @@ struct Running {
 
 impl Default for Agents {
     fn default() -> Self {
-        Self { token: AgentToken::default(), launch: claude_code, running: Mutex::default() }
+        Self { token: AgentToken::default(), launch: claude_code, running: Mutex::default(), shown: Mutex::default() }
     }
 }
 
-struct Entry {
-    session_id: String,
+pub(super) struct Entry {
+    pub(super) name: &'static str,
+    /// The agent's node in the swarm view. Agents of one kind in one folder share it.
+    pub(super) node: String,
+    pub(super) session_id: String,
     folder: PathBuf,
+    /// The agent's own hooks report this session too, so they write its traces.
+    pub(super) hooked: AtomicBool,
     /// Taken when the agent is told to stop.
     agent: Mutex<Option<Agent>>,
     log: Mutex<Log>,
@@ -137,17 +145,40 @@ struct EventsPage {
     ended: bool,
 }
 
+/// What an agent is doing, least urgent first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Status {
+    Idle,
+    Working,
+    Waiting,
+}
+
 impl Entry {
-    fn push(&self, event: AgentEvent) {
+    fn status(&self) -> Status {
+        if !lock(&self.log).waiting.is_empty() {
+            Status::Waiting
+        } else if self.is_working() {
+            Status::Working
+        } else {
+            Status::Idle
+        }
+    }
+
+    fn is_working(&self) -> bool {
+        lock(&self.agent).as_ref().is_some_and(Agent::is_working)
+    }
+
+    pub(super) fn push(&self, event: AgentEvent) {
         lock(&self.log).push(event);
         self.changed.send_replace(());
     }
 
     fn describe(&self, id: &str) -> Value {
-        let working = lock(&self.agent).as_ref().is_some_and(Agent::is_working);
+        let working = self.is_working();
         let log = lock(&self.log);
         json!({
             "id": id,
+            "node": self.node,
             "session_id": self.session_id,
             "folder": self.folder,
             "working": working,
@@ -177,7 +208,7 @@ impl Agents {
         Ok(())
     }
 
-    async fn start(&self, config: &AppConfig, folder: PathBuf) -> Result<Value, Refusal> {
+    async fn start(&self, state: &Arc<DaemonState>, folder: PathBuf) -> Result<Value, Refusal> {
         if !folder.is_absolute() || !folder.is_dir() {
             let error = format!("{} is not the full path of a folder", folder.display());
             return Err((StatusCode::BAD_REQUEST, error));
@@ -188,11 +219,16 @@ impl Agents {
         getrandom::fill(&mut id).map_err(|e| failed(e.to_string()))?;
         let id = format!("{:016x}", u64::from_be_bytes(id));
 
-        let launch = (self.launch)(config).map_err(failed)?;
-        let (agent, mut events) = Agent::start(launch, &folder).await.map_err(failed)?;
+        let folder = folder.canonicalize().map_err(|e| failed(e.to_string()))?;
+        let launch = (self.launch)(&state.config).map_err(failed)?;
+        let name = launch.name;
+        let (agent, events) = Agent::start(launch, &folder).await.map_err(failed)?;
         let entry = Arc::new(Entry {
+            name,
+            node: compose_orchestrator_id(name, folder.to_str(), None),
             session_id: agent.session_id.clone(),
             folder,
+            hooked: AtomicBool::new(false),
             agent: Mutex::new(Some(agent)),
             log: Mutex::default(),
             changed: watch::Sender::new(()),
@@ -206,18 +242,31 @@ impl Agents {
             entry.stop().await;
             return Err(refusal);
         }
-        let log = Arc::clone(&entry);
-        tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                log.push(event);
-            }
-        });
+        tokio::spawn(report::follow(Arc::downgrade(state), Arc::clone(&entry), events));
         Ok(entry.describe(&id))
     }
 
     fn get(&self, id: &str) -> Result<Arc<Entry>, Refusal> {
         let entry = lock(&self.running).agents.get(id).cloned();
         entry.ok_or_else(|| (StatusCode::NOT_FOUND, "no such agent".into()))
+    }
+
+    /// What the most urgent agent on this node is doing, and a request that waits for an answer.
+    pub(super) fn node_status(&self, node: &str) -> (Status, Option<Value>) {
+        let running = lock(&self.running);
+        let agents = || running.agents.values().filter(|entry| entry.node == node);
+        let status = agents().map(|entry| entry.status()).max().unwrap_or(Status::Idle);
+        let request = agents().find_map(|entry| lock(&entry.log).waiting.values().next().cloned());
+        (status, request)
+    }
+
+    /// Remembers that the agent with this session reports its own work through hooks.
+    pub(crate) fn note_hook(&self, session_id: &str) {
+        for entry in lock(&self.running).agents.values() {
+            if entry.session_id == session_id {
+                entry.hooked.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Stops every agent and lets no new one start.
@@ -309,7 +358,7 @@ struct StartRequest {
 }
 
 async fn start(State(state): State<Arc<DaemonState>>, Json(request): Json<StartRequest>) -> Response {
-    match state.agents.start(&state.config, request.folder).await {
+    match state.agents.start(&state, request.folder).await {
         Ok(agent) => Json(agent).into_response(),
         Err(refusal) => refuse(refusal),
     }
@@ -336,30 +385,7 @@ async fn message(
     Path(id): Path<String>,
     Json(MessageRequest { text }): Json<MessageRequest>,
 ) -> Response {
-    let entry = match state.agents.get(&id) {
-        Ok(entry) => entry,
-        Err(refusal) => return refuse(refusal),
-    };
-    let sent = {
-        let agent = lock(&entry.agent);
-        // Held until the message is in the log, so that the answer comes after it.
-        let mut log = lock(&entry.log);
-        let sent = match agent.as_ref() {
-            Some(agent) => agent.prompt(text.clone()),
-            None => Err("the agent has stopped".into()),
-        };
-        if sent.is_ok() {
-            log.push(AgentEvent::User(text));
-        }
-        sent
-    };
-    match sent {
-        Ok(()) => {
-            entry.changed.send_replace(());
-            Json(json!({ "ok": true })).into_response()
-        }
-        Err(error) => refuse((StatusCode::CONFLICT, error)),
-    }
+    tell(&state, &id, |agent| agent.prompt(text))
 }
 
 async fn cancel(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {
@@ -385,7 +411,7 @@ async fn answer_permission(
     Path((id, request)): Path<(String, u64)>,
     Json(PermissionAnswer { option }): Json<PermissionAnswer>,
 ) -> Response {
-    answer(&state, &id, |agent| agent.answer_permission(request, option))
+    tell(&state, &id, |agent| agent.answer_permission(request, option))
 }
 
 #[derive(Deserialize)]
@@ -399,19 +425,19 @@ async fn answer_question(
     Path((id, request)): Path<(String, u64)>,
     Json(QuestionAnswer { answers }): Json<QuestionAnswer>,
 ) -> Response {
-    answer(&state, &id, |agent| agent.answer_question(request, answers))
+    tell(&state, &id, |agent| agent.answer_question(request, answers))
 }
 
-fn answer(state: &DaemonState, id: &str, give: impl FnOnce(&Agent) -> Result<(), String>) -> Response {
+fn tell(state: &DaemonState, id: &str, give: impl FnOnce(&Agent) -> Result<(), String>) -> Response {
     let entry = match state.agents.get(id) {
         Ok(entry) => entry,
         Err(refusal) => return refuse(refusal),
     };
-    let given = match lock(&entry.agent).as_ref() {
+    let told = match lock(&entry.agent).as_ref() {
         Some(agent) => give(agent),
         None => Err("the agent has stopped".into()),
     };
-    match given {
+    match told {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(error) => refuse((StatusCode::CONFLICT, error)),
     }
