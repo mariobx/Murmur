@@ -155,7 +155,7 @@ pub async fn execute_task_now(
 
 fn resolve_task_cwd(workspace: Option<&str>) -> Result<PathBuf, String> {
     if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
-        resolve_workspace_root(ws)
+        resolve_workspace_root(ws, false)
     } else {
         std::env::current_dir().map_err(|e| format!("failed to resolve current directory: {e}"))
     }

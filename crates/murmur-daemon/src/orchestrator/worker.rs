@@ -478,7 +478,7 @@ pub async fn run_orchestrate_file_tracked(
 
     update_job("", "", 0, "routing", 0, 0);
 
-    let workspace_root = match resolve_workspace_root(&req.workspace) {
+    let workspace_root = match resolve_workspace_root(&req.workspace, req.exact_workspace) {
         Ok(p) => p,
         Err(e) => {
             return error_file_response(req.target, start, e);
@@ -1408,7 +1408,7 @@ pub async fn run_orchestrate_batch(
     let (batch_verify_passed, batch_verify_output) =
         if let Some(cmd) = req.batch_verify_cmd.as_deref().map(str::trim).filter(|c| !c.is_empty())
         {
-            match resolve_workspace_root(&workspace_default) {
+            match resolve_workspace_root(&workspace_default, req.exact_workspace) {
                 Ok(root) => {
                     let (ok, out) = run_verify_cmd(cmd, &root, req.batch_verify_timeout_secs).await;
                     let capped = if ok {

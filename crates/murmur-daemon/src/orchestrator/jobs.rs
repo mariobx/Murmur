@@ -230,6 +230,7 @@ impl OrchestrateJobRegistry {
             task.background = false;
             if task.workspace.trim().is_empty() {
                 task.workspace = req.workspace.clone();
+                task.exact_workspace |= req.exact_workspace;
             }
             let job_id = self.allocate_job(&task.target, task.agent_name.clone());
             job_ids.push(job_id.clone());

@@ -6178,6 +6178,32 @@ async fn orchestrate_file_uses_another_machine_unless_one_is_named() {
     assert_eq!(any["history"][0]["node"], "gpu-a", "the machine that is off goes first: {any}");
     assert_eq!(any["node"], "gpu-b", "{any}");
 
+    // A subfolder means the whole repository, unless the caller asks for that folder.
+    let demo = workspace.join("demo");
+    std::fs::create_dir(&demo).expect("demo");
+    for (exact, root) in [(false, &workspace), (true, &demo)] {
+        let args = json!({
+            "workspace": demo.to_string_lossy(),
+            "exact_workspace": exact,
+            "tasks": [{
+                "target": "src/where.rs",
+                "spec": "Create ok",
+                "model": "gpu-b/same-coder",
+                "verify_cmd": "test -f src/where.rs"
+            }],
+            "batch_verify_cmd": "pwd",
+        });
+        let (_, body) = call_mcp_tool(&client, &daemon_url, None, "orchestrate_batch", args).await;
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        let batch: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(batch["ok"], true, "{batch}");
+        let root = std::fs::canonicalize(root).unwrap();
+        assert_eq!(batch["batch_verify_output"], root.to_str().unwrap());
+        assert!(root.join("src/where.rs").is_file(), "exact={exact}");
+        std::fs::remove_file(root.join("src/where.rs")).unwrap();
+        assert!(!demo.join("src/where.rs").exists() && !workspace.join("src/where.rs").exists());
+    }
+
     let named = run("src/named.rs", "gpu-a/same-coder").await;
     assert_eq!(named["ok"], false, "{named}");
     let history = named["history"].as_array().unwrap();

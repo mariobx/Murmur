@@ -1285,6 +1285,7 @@ async fn run_cli_async(base: String, cmd: CliCommand) -> Result<(), String> {
             {
                 OrchestrateBatchRequest {
                     workspace: workspace.to_string_lossy().into_owned(),
+                    exact_workspace: false,
                     tasks,
                     max_parallel: args.max_parallel,
                     background: false,
