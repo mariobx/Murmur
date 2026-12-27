@@ -2449,12 +2449,56 @@ fn handle_stream_event(
     updated_remote_nodes
 }
 
+/// Keep the dashboard's FIFO intact while letting chat run during slow I/O.
+/// A node switch or shutdown is a barrier for both types of command.
+struct CommandInbox {
+    rx: mpsc::UnboundedReceiver<ClientCommand>,
+    deferred: VecDeque<ClientCommand>,
+}
+
+impl CommandInbox {
+    fn new(rx: mpsc::UnboundedReceiver<ClientCommand>) -> Self {
+        Self { rx, deferred: VecDeque::new() }
+    }
+
+    async fn recv(&mut self) -> Option<ClientCommand> {
+        match self.deferred.pop_front() {
+            Some(command) => Some(command),
+            None => self.rx.recv().await,
+        }
+    }
+
+    async fn during<T>(
+        &mut self,
+        request: impl Future<Output = T>,
+        mut dispatch: impl FnMut(AgentCommand),
+    ) -> Option<T> {
+        tokio::pin!(request);
+        loop {
+            if matches!(self.deferred.back(), Some(ClientCommand::SwitchNode { .. } | ClientCommand::Shutdown)) {
+                // Cancel the read when the switch is next. Otherwise finish
+                // normally so earlier dashboard actions keep their context.
+                return if self.deferred.len() == 1 { None } else { Some(request.await) };
+            }
+            tokio::select! {
+                biased;
+                result = &mut request => return Some(result),
+                cmd = self.rx.recv() => match cmd {
+                    Some(ClientCommand::Agent(command)) => dispatch(command),
+                    other => self.deferred.push_back(other.unwrap_or(ClientCommand::Shutdown)),
+                }
+            }
+        }
+    }
+}
+
 async fn worker_loop(
     initial_node: NodeTarget,
     state: Arc<Mutex<LiveDataState>>,
     waker: Arc<Mutex<Option<Waker>>>,
-    mut rx: mpsc::UnboundedReceiver<ClientCommand>,
+    rx: mpsc::UnboundedReceiver<ClientCommand>,
 ) {
+    let mut rx = CommandInbox::new(rx);
     let http = platform::http_client();
 
     let seen_primary_corrs: Arc<Mutex<HashMap<String, Instant>>> =
@@ -2487,12 +2531,18 @@ async fn worker_loop(
 
     loop {
         let current_epoch = primary_epoch.load(Ordering::Acquire);
-        let online = fetch_initial_data(&http, &base_url, &window, &state, &waker).await;
+        let online = rx.during(
+            fetch_initial_data(&http, &base_url, &window, &state, &waker),
+            |cmd| agents.handle(&base_url, cmd),
+        ).await.unwrap_or(false);
         if online {
             backoff_secs = 1;
             peer_mgr.sync_from_state(&base_url, current_epoch, &swarm_ctx);
             let ws_url = ws_stream_url(&base_url);
-            if let Ok(mut ws) = platform::connect_ws(&ws_url).await {
+            if let Some(Ok(mut ws)) = rx.during(
+                platform::connect_ws(&ws_url),
+                |cmd| agents.handle(&base_url, cmd),
+            ).await {
                 platform::spawn(hydrate_primary_swarm_state(
                     swarm_ctx.clone(),
                     base_url.clone(),
@@ -2540,19 +2590,25 @@ async fn worker_loop(
                             });
                         }
                         _ = history_tick.tick() => {
-                            fetch_history_only(&http, &base_url, &window, &state, &waker).await;
+                            let _ = rx.during(
+                                fetch_history_only(&http, &base_url, &window, &state, &waker),
+                                |cmd| agents.handle(&base_url, cmd),
+                            ).await;
                         }
                         _ = evals_tick.tick() => {
-                            let mut woke = fetch_coding_evals_inner(&http, &base_url, &state).await;
-                            if fetch_traces_inner(&http, &base_url, &trace_filter, &state).await {
-                                woke = true;
-                            }
-                            if fetch_trace_analytics_inner(&http, &base_url, &trace_window, &state).await {
-                                woke = true;
-                            }
-                            if woke {
-                                wake_ui(&waker);
-                            }
+                            let refresh = async {
+                                let mut woke = fetch_coding_evals_inner(&http, &base_url, &state).await;
+                                if fetch_traces_inner(&http, &base_url, &trace_filter, &state).await {
+                                    woke = true;
+                                }
+                                if fetch_trace_analytics_inner(&http, &base_url, &trace_window, &state).await {
+                                    woke = true;
+                                }
+                                if woke {
+                                    wake_ui(&waker);
+                                }
+                            };
+                            let _ = rx.during(refresh, |cmd| agents.handle(&base_url, cmd)).await;
                         }
                         cmd = rx.recv() => {
                             match cmd {
@@ -2578,7 +2634,10 @@ async fn worker_loop(
                                 }
                                 Some(ClientCommand::FetchHistory(next_win)) => {
                                     window = next_win.clone();
-                                    fetch_history_only(&http, &base_url, &next_win, &state, &waker).await;
+                                    let _ = rx.during(
+                                        fetch_history_only(&http, &base_url, &next_win, &state, &waker),
+                                        |cmd| agents.handle(&base_url, cmd),
+                                    ).await;
                                 }
                                 Some(ClientCommand::LoadModel { model, backend }) => {
                                     let h = http.clone();
@@ -2893,7 +2952,11 @@ async fn worker_loop(
                                 }
                                 Some(ClientCommand::Agent(command)) => agents.handle(&base_url, command),
                                 Some(ClientCommand::RefreshNow) => {
-                                    fetch_initial_data(&http, &base_url, &window, &state, &waker).await;
+                                    let refreshed = rx.during(
+                                        fetch_initial_data(&http, &base_url, &window, &state, &waker),
+                                        |cmd| agents.handle(&base_url, cmd),
+                                    ).await;
+                                    if refreshed.is_none() { continue; }
                                     peer_mgr.sync_from_state(&base_url, current_epoch, &swarm_ctx);
                                     platform::spawn(hydrate_primary_swarm_state(
                                         swarm_ctx.clone(),
@@ -3155,6 +3218,52 @@ mod tests {
     use futures_util::SinkExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn agent_commands_bypass_a_stalled_dashboard_without_overtaking_node_switches() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut inbox = CommandInbox::new(rx);
+        let send = |id: &str| ClientCommand::Agent(AgentCommand::Send {
+            id: id.into(), text: "message".into(),
+        });
+        tx.send(ClientCommand::FetchHistory("1h".into())).unwrap();
+        tx.send(send("first")).unwrap();
+        tx.send(ClientCommand::RefreshNow).unwrap();
+        tx.send(send("second")).unwrap();
+        tx.send(ClientCommand::SwitchNode { name: "new".into(), base_url: "new".into() }).unwrap();
+        tx.send(send("after")).unwrap();
+        let mut handled = Vec::new();
+        // No timers or network needed. Polling once drains the ready commands
+        // while an unrelated dashboard request stays pending.
+        {
+            let waiting = inbox.during(std::future::pending::<()>(), |cmd| {
+                let AgentCommand::Send { id, .. } = cmd else { panic!("unexpected command") };
+                handled.push(id);
+            });
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        }
+        assert_eq!(handled, ["first", "second"]);
+        assert!(matches!(inbox.recv().await, Some(ClientCommand::FetchHistory(w)) if w == "1h"));
+        // A subsequent refresh must still respect the deferred switch.
+        assert_eq!(inbox.during(async { 12 }, |_| panic!("wrong node")).await, Some(12));
+        assert!(matches!(inbox.recv().await, Some(ClientCommand::RefreshNow)));
+        let read = inbox.during(std::future::pending::<()>(), |_| panic!("wrong node"));
+        assert_eq!(futures_util::poll!(std::pin::pin!(read)), std::task::Poll::Ready(None));
+        assert!(matches!(inbox.recv().await, Some(ClientCommand::SwitchNode { .. })));
+        assert!(matches!(inbox.recv().await,
+            Some(ClientCommand::Agent(AgentCommand::Send { id, .. })) if id == "after"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_stalled_dashboard_read() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut inbox = CommandInbox::new(rx);
+        tx.send(ClientCommand::Shutdown).unwrap();
+        let read = inbox.during(std::future::pending::<()>(), |_| panic!("unexpected agent"));
+        assert_eq!(futures_util::poll!(std::pin::pin!(read)), std::task::Poll::Ready(None));
+        assert!(matches!(inbox.recv().await, Some(ClientCommand::Shutdown)));
+    }
 
     #[test]
     fn push_bounded_never_panics_on_multibyte_utf8_boundaries() {

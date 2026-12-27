@@ -42,6 +42,7 @@ pub mod harnesses;
 mod report;
 mod vendor_live;
 mod live;
+mod antigravity;
 mod claude_live;
 mod claude_messages;
 mod worker;

@@ -25,12 +25,29 @@ pub(super) struct Request {
     text: Option<String>,
     #[serde(default)]
     delivery: Delivery,
+    #[serde(skip)]
+    focused: bool,
 }
 
-pub(super) async fn handle(Json(mut req): Json<Request>) -> Response {
+#[derive(Deserialize)]
+pub(super) struct View {
+    #[serde(default)]
+    focused: bool,
+}
+
+pub(super) async fn handle(
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::state::DaemonState>>,
+    peer: crate::api::OptionalPeerAddr,
+    axum::extract::Query(view): axum::extract::Query<View>,
+    Json(mut req): Json<Request>,
+) -> Response {
+    if req.harness == "antigravity" && !peer.is_loopback() {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"Open Antigravity on this machine."}))).into_response();
+    }
+    req.focused = view.focused && req.id.is_some() && req.text.is_none();
     // Claude first lists open chats, then reads the selected chat via the SDK.
     let seconds = if req.harness == "claude-code" && req.id.is_some() { 11 } else { 6 };
-    let result = tokio::time::timeout(Duration::from_secs(seconds), query(&mut req)).await;
+    let result = tokio::time::timeout(Duration::from_secs(seconds), query(&mut req, &state.config.secrets_env_path)).await;
     match result {
         Ok(Ok(data)) => ([("cache-control", "no-store")], Json(data)).into_response(),
         other => {
@@ -44,7 +61,7 @@ pub(super) async fn handle(Json(mut req): Json<Request>) -> Response {
     }
 }
 
-async fn query(req: &mut Request) -> Result<Value, String> {
+async fn query(req: &mut Request, secrets_env: &Path) -> Result<Value, String> {
     if !req.folder.is_absolute() || !req.folder.is_dir() {
         return Err("Choose the full project folder.".into());
     }
@@ -64,6 +81,9 @@ async fn query(req: &mut Request) -> Result<Value, String> {
     if req.text.is_some() {
         return Err("This conversation is view only. Reply in its original client.".into());
     }
+    if req.harness == "antigravity" {
+        return super::antigravity::discover(&req.folder, req.id.as_deref(), secrets_env).await;
+    }
     let threads = match req.harness.as_str() {
         "claude-code" => super::claude_live::discover(&req.folder).await?,
         #[cfg(not(unix))]
@@ -82,6 +102,9 @@ async fn query(req: &mut Request) -> Result<Value, String> {
 pub(super) async fn already_open(
     name: &str, folder: &Path, id: &str, account: Option<&murmur_core::AgentAccount>,
 ) -> Result<bool, String> {
+    if name.eq_ignore_ascii_case("antigravity") {
+        return super::antigravity::is_open(id, account.map(|a| a.home.as_path()));
+    }
     if let Some(account) = account {
         // Never inspect the default profile's server when resuming a named account.
         match account.vendor.as_str() {
@@ -97,7 +120,7 @@ pub(super) async fn already_open(
                 }
                 let req = Request {
                     harness: "codex".into(), folder: folder.into(), id: None, instance: None,
-                    text: None, delivery: Delivery::Queue,
+                    text: None, delivery: Delivery::Queue, focused: false,
                 };
                 let data = tokio::time::timeout(Duration::from_secs(5), codex::query(&req, &socket))
                     .await.map_err(|_| "Cannot check which Codex chats are open.")??;
@@ -123,9 +146,9 @@ pub(super) async fn already_open(
     };
     let mut req = Request {
         harness: harness.into(), folder: folder.into(), id: None, instance: None, text: None,
-        delivery: Delivery::Queue,
+        delivery: Delivery::Queue, focused: false,
     };
-    let Ok(Ok(data)) = tokio::time::timeout(Duration::from_secs(5), query(&mut req)).await else {
+    let Ok(Ok(data)) = tokio::time::timeout(Duration::from_secs(5), query(&mut req, Path::new(""))).await else {
         return Ok(false);
     };
     Ok(data["threads"].as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == id)))
@@ -235,7 +258,7 @@ mod codex {
         let ids = list["data"].as_array().ok_or(DOWN)?;
         let mut threads = Vec::new();
         for id in ids.iter().filter_map(Value::as_str) {
-            if req.text.is_some() && req.id.as_deref() != Some(id) { continue; }
+            if (req.focused || req.text.is_some()) && req.id.as_deref() != Some(id) { continue; }
             let data = rpc(&mut ws, "thread/read", json!({"threadId":id,"includeTurns":false})).await?;
             let thread = &data["thread"];
             if !matches(thread, id, &req.folder) { continue; }
@@ -270,6 +293,9 @@ mod codex {
             return Ok(json!({"queued":true}));
         }
         let queue = rpc(&mut ws, "thread/queue/list", json!({"threadId":id,"limit":64})).await?;
+        // Keep socket identity, loaded membership and project checks on fast reads.
+        // The GUI periodically requests a full list to reconcile other threads.
+        if req.focused { result["focused"] = json!(true); }
         result["pending"] = json!(pending(&queue));
         let turns = rpc(&mut ws, "thread/turns/list",
             json!({"threadId":id,"limit":8,"itemsView":"full","deferImages":true})).await?;

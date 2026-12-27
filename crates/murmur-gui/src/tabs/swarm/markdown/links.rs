@@ -53,11 +53,11 @@ pub(super) fn parse_link(text: &str, at: usize) -> Option<(Span, usize)> {
     Some((Span { text:label.into(), look:Look::Plain, link:Some(link) }, len))
 }
 
-pub(super) fn draw(ui: &mut Ui, rect: Rect, target: &str, label: &str) -> Color {
-    link_widget(ui, rect, target, label, crate::platform::open_url)
+pub(super) fn draw(ui: &mut Ui, rect: Rect, target: &str, label: &str, selection: &mut selection::Frame) -> Color {
+    link_widget(ui, rect, target, label, selection, crate::platform::open_url)
 }
 
-fn link_widget(ui: &mut Ui, rect: Rect, target: &str, label: &str, open: impl FnOnce(&str) -> bool) -> Color {
+fn link_widget(ui: &mut Ui, rect: Rect, target: &str, label: &str, selection: &mut selection::Frame, open: impl FnOnce(&str) -> bool) -> Color {
     let id = ui.next_id().with(target);
     let response = ui.interact(id, rect, Sense::Click).on_hover_text(ui, target);
     if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Link, rect) {
@@ -71,7 +71,8 @@ fn link_widget(ui: &mut Ui, rect: Rect, target: &str, label: &str, open: impl Fn
     };
     let line = Rect::from_min_size(vec2(rect.min.x, rect.max.y - 1.0), vec2(rect.width(), 1.0));
     ui.painter().fill(line, 0.0, ink.alpha(0.65));
-    if response.clicked() {
+    selection.watch(&response);
+    if selection.link_click(&response) {
         open(target);
     }
     ink
@@ -90,7 +91,9 @@ mod tests {
         for (i, input) in [vec![], vec![Event::PointerMoved(vec2(20., 12.))], vec![Event::PointerDown], vec![Event::PointerUp], vec![]].iter().enumerate() {
             ctx.begin_frame(vec2(200., 80.), 1., i as f64 * 0.1, input);
             region(&mut ctx, "links", rect(0., 0., 200., 80.), |ui| {
-                link_widget(ui, rect(10., 5., 70., 20.), url, "guide", |link| {
+                let doc = Rc::new(Document { parts: vec![], text: "guide".into() });
+                let mut selection = selection::Frame::new(ui, Id::new("select"), &doc);
+                link_widget(ui, rect(10., 5., 70., 20.), url, "guide", &mut selection, |link| {
                     opened.push(link.to_owned());
                     true
                 });
@@ -99,6 +102,33 @@ mod tests {
             assert_eq!(opened.len(), usize::from(i >= 3));
         }
         assert_eq!(opened, [url]);
+    }
+
+    #[test]
+    fn dragging_on_a_link_never_opens_it_even_when_released_on_the_same_word() {
+        use rust_glass::input::Event;
+        let mut ctx = Context::new();
+        let doc = Rc::new(Document { parts: vec![], text: "guide".into() });
+        for (i, event) in [
+            Event::PointerMoved(vec2(20., 12.)),
+            Event::PointerDown,
+            Event::PointerMoved(vec2(46., 12.)),
+            Event::PointerMoved(vec2(20., 12.)),
+            Event::PointerUp,
+        ].into_iter().enumerate() {
+            ctx.begin_frame(vec2(200., 80.), 1., 1. + i as f64 * 0.1, &[event]);
+            region(&mut ctx, "links", rect(0., 0., 200., 80.), |ui| {
+                let mut selection = selection::Frame::new(ui, Id::new("select"), &doc);
+                let rect = rect(10., 5., 70., 20.);
+                selection.area(ui, rect);
+                link_widget(ui, rect, "https://example.org", "guide", &mut selection, |_| {
+                    panic!("drag opened a link")
+                });
+                selection.piece(0..5, rect.min, ui.layout_text(&doc.text, &TextStyle::new(12.)));
+                selection.finish(ui, &doc);
+            });
+            ctx.end_frame();
+        }
     }
 
     #[test]

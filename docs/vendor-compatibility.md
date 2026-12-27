@@ -9,12 +9,22 @@ Reviewed December 27, 2026. The catalog has 23 entries. Two use OpenCode. An ins
 - **New / Saved** starts a separate ACP adapter. Resume only a conversation that has closed in its original client. The [session list protocol](https://agentclientprotocol.com/protocol/session-list) supports filtering by folder and pagination. Murmur follows up to 32 pages and 4096 records, checks canonical project paths, and rejects conflicting locations and repeated cursors. When listing is available, it checks the requested ID again before loading. For adapters supporting load alone, the vendor enforces folder scope on an explicit load.
 - **Slash commands** come from the [adapter's session updates](https://agentclientprotocol.com/protocol/slash-commands). Run terminal-only commands in their original client. Murmur keeps the draft.
 
+## Working in a chat
+
+Drag across a message to select text. Double-click a word or press Ctrl+A with a message selected to select the whole message. Ctrl+C copies the selection as displayed. **Copy** copies the original Markdown. In the composer use Ctrl+V, or **Paste** in the native app, to replace a selection or insert at the caret. Ctrl+Z undoes the paste. Use Command on macOS. Enter sends and Shift+Enter inserts a line break.
+
+For a live Codex thread, **Send** steers an active turn or submits to the vendor queue when idle. **Queue** explicitly waits. The visible chat refreshes more frequently during a reply. A linked Git checkout used by a local MCP worker stays under the initiating chat when Murmur can verify the session or uniquely identify the active parent project. The worker still runs in its requested directory.
+
+For an existing Antigravity CLI conversation, open the project node and select **Chat**. Murmur checks the default profile's ACP session list for that exact folder and checks the local CLI presence lock. While the terminal holds the chat, reply there or use [Agent View](https://antigravity.google/docs/cli/agent-view/) on a shared server. After closing the original session, **Continue here** requests the same saved ID through ACP. For a chat you can type into directly from the start, use **New / Saved → Antigravity**.
+
+The live Antigravity viewer reads recent completed messages from the CLI's local transcript on this machine. It shows up to 64 messages from the last MiB, with up to 8192 characters per message. The CLI's local transcript and lock formats may change. If unavailable, use the original client. Profile-specific saved chats remain available through **New / Saved** when the vendor supports them.
+
 ## Primary adapters
 
 | Adapter | Launch and setup | Evidence |
 | --- | --- | --- |
 | Codex | [codex-acp](https://github.com/agentclientprotocol/codex-acp) for ACP. Use a shared [Codex app server](https://developers.openai.com/codex/app-server/) for Live. | ACP project listing and live read verified locally. Steering and stale-turn rejection tested with two isolated clients and a mock model. |
-| Antigravity | [agy acp](https://antigravity.google/docs/cli/reference/). Use [Agent View](https://antigravity.google/docs/cli/agent-view/) for an existing server conversation. | ACP initialization and project listing verified locally. |
+| Antigravity | [agy acp](https://antigravity.google/docs/cli/reference/). Use [Agent View](https://antigravity.google/docs/cli/agent-view/) for an existing server conversation. | ACP initialization and project listing verified locally. Live viewing requires the local default profile and a compatible CLI transcript. |
 | Claude Code | Murmur uses [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) and an installed [Claude CLI](https://code.claude.com/docs/en/cli-reference). | Fixture tests cover discovery, including duplicate processes and project boundaries. No account-backed test in this audit. |
 | Cursor | [cursor-agent acp](https://cursor.com/docs/cli/acp) | Launch checked against the [registry](https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json). |
 | Gemini CLI | [gemini --acp](https://geminicli.com/docs/cli/acp-mode/) | Vendor command reference. |

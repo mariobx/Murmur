@@ -159,6 +159,8 @@ pub struct AgentView {
     pub answering: bool,
     /// How many messages the agent has taken from here.
     pub sent: u64,
+    /// Includes refused attempts so the composer can unlock without losing a draft.
+    pub send_attempts: u64,
     /// What the user allowed for the rest of the conversation, by id.
     pub allowed: Vec<(u64, Allowance)>,
     pub chat: Vec<Arc<ChatLine>>,
@@ -634,6 +636,7 @@ impl Session {
                     if let Some(agent) = agents.agent(&id) {
                         agent.sending = false;
                         agent.sent += sent.is_ok() as u64;
+                        agent.send_attempts += 1;
                     }
                 });
                 sent

@@ -78,6 +78,7 @@ pub(super) fn place_table(
     y: &mut f32,
     pieces: &mut Vec<Piece>,
     rules: &mut Vec<f32>,
+    text: &mut String,
 ) {
     let Some(header) = rows.first().filter(|h| !h.is_empty()) else { return };
     let base = TextStyle::new(size);
@@ -94,11 +95,13 @@ pub(super) fn place_table(
             Look::Plain => (base, color),
         };
         *y += 4.0;
-        for band in row.chunks(across) {
+        if index > 0 { text.push('\n'); }
+        for (band_index, band) in row.chunks(across).enumerate() {
             let mut height = size;
             for (col, spans) in band.iter().enumerate() {
+                if band_index > 0 || col > 0 { text.push('\t'); }
                 let origin = vec2(col as f32 * (cell_width + gap), *y);
-                height = height.max(place_line(ui, spans, looks, origin, cell_width, pieces));
+                height = height.max(place_line(ui, spans, looks, origin, cell_width, pieces, text));
             }
             *y += height + 2.0;
         }
@@ -146,11 +149,12 @@ mod tests {
         region(&mut ctx, "table", rect(0.0, 0.0, 400.0, 400.0), |ui| {
             for width in [72.0, 130.0, 320.0] {
                 let (mut y, mut pieces, mut rules) = (0.0, vec![], vec![]);
-                place_table(ui, &rows, 12.0, TEXT_PRIMARY, width, &mut y, &mut pieces, &mut rules);
+                let mut text = String::new();
+                place_table(ui, &rows, 12.0, TEXT_PRIMARY, width, &mut y, &mut pieces, &mut rules, &mut text);
                 assert_eq!(rules.len(), 2);
-                assert!(pieces.iter().any(|piece| piece.text == "last"));
+                assert!(pieces.iter().any(|piece| &text[piece.text.clone()] == "last"));
                 for piece in pieces {
-                    let size = ui.layout_text(&piece.text, &piece.style).size;
+                    let size = ui.layout_text(&text[piece.text.clone()], &piece.style).size;
                     assert!(piece.at.x + size.x <= width + 0.5);
                     assert!(piece.at.y + size.y <= y + 0.5);
                 }

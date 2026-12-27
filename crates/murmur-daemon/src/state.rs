@@ -659,6 +659,26 @@ impl SwarmTracker {
         (candidate_key, composed, ws)
     }
 
+    fn mcp_chat_owners(
+        &self, harness: &str, session: Option<&str>, now_ms: i64,
+    ) -> Vec<SwarmOrchestratorState> {
+        self.orchestrators.iter().filter_map(|(key, owner)| {
+            if owner.workspace.is_none() || owner.updated_at_ms <= 0
+                || !split_orchestrator_id(&owner.name).0.eq_ignore_ascii_case(harness)
+            {
+                return None;
+            }
+            let active = now_ms.saturating_sub(owner.updated_at_ms) <= HIVE_ORCH_STALE_IDLE_MS
+                || self.runs.values().any(|run| !run.phase.is_terminal()
+                    && run.orchestrator.eq_ignore_ascii_case(&owner.name));
+            let matches = owner.active_sessions.iter().any(|id| {
+                session.is_none_or(|sid| sid == id)
+                    && self.session_to_orch.get(id) == Some(key)
+            });
+            (active && matches).then(|| owner.clone())
+        }).collect()
+    }
+
     pub fn recent_active_orchestrator(&self, now_ms: i64, max_age_ms: i64) -> Option<String> {
         let mut best: Option<&SwarmOrchestratorState> = None;
         for orch in self.orchestrators.values() {
@@ -2302,6 +2322,15 @@ impl DaemonState {
         let run = tracker.runs.get(id)?;
         (run.node == node && run.correlation_id.as_deref() == Some(id)
             && !run.phase.is_terminal() && run.ended_at_ms.is_none()).then(|| run.clone())
+    }
+
+    /// Snapshot the candidate chat owners before the MCP caller reads any Git
+    /// metadata. A session that moved must not match an older active_sessions entry.
+    pub(crate) fn mcp_chat_owners(
+        &self, harness: &str, session: Option<&str>,
+    ) -> Vec<SwarmOrchestratorState> {
+        let tracker = self.hive.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.mcp_chat_owners(harness, session, now_epoch_ms())
     }
 
     /// Returns the most recently active canonical orchestrator within `max_age_ms`

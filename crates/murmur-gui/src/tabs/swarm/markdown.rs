@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use super::*;
 mod links;
+mod selection;
 mod table;
 
 const INDENT: f32 = 14.0;
@@ -201,7 +202,7 @@ fn bold_span(text: &str, at: usize) -> Option<usize> {
 #[derive(Clone)]
 struct Piece {
     at: Vec2,
-    text: String,
+    text: std::ops::Range<usize>,
     style: TextStyle,
     color: Color,
     link: Option<Rc<str>>,
@@ -210,7 +211,43 @@ struct Piece {
 #[derive(Clone)]
 enum Part {
     Lines { pieces: Vec<Piece>, rules: Vec<f32>, height: f32 },
-    Code(String, String),
+    Code(String, std::ops::Range<usize>),
+}
+
+/// Pieces point into one copyable string. Soft wraps add no characters.
+struct Document {
+    parts: Vec<Part>,
+    text: String,
+}
+
+/// Preserve literal tool output, including shell syntax, while allowing selection.
+pub(super) fn draw_plain(ui: &mut Ui, text: &str, style: TextStyle, color: Color) {
+    let id = ui.next_id().with("literal");
+    let doc = ui.ctx.try_get::<Rc<Document>>(id).filter(|doc| doc.text == text).unwrap_or_else(|| {
+        let doc = Rc::new(Document { parts: vec![], text: text.into() });
+        ui.ctx.set(id, Rc::clone(&doc));
+        doc
+    });
+    let mut selection = selection::Frame::new(ui, id.with("select"), &doc);
+    literal(ui, &doc.text, 0..text.len(), style, color, &mut selection);
+    selection.finish(ui, &doc);
+}
+
+fn literal(
+    ui: &mut Ui,
+    text: &str,
+    range: std::ops::Range<usize>,
+    style: TextStyle,
+    color: Color,
+    selection: &mut selection::Frame,
+) {
+    let width = ui.available_width().max(1.0);
+    let style = style.wrap(width);
+    let response = ui.styled_text(text, style, color);
+    selection.area(ui, Rect::from_min_size(response.rect.min, vec2(width, response.rect.height())));
+    if selection.tracking() {
+        selection.piece(range, response.rect.min, ui.layout_text(text, &style));
+    }
 }
 
 pub(super) fn draw_markdown(ui: &mut Ui, text: &str, size: f32, color: Color) {
@@ -219,33 +256,41 @@ pub(super) fn draw_markdown(ui: &mut Ui, text: &str, size: f32, color: Color) {
     let mut hasher = std::hash::DefaultHasher::new();
     (text, size.to_bits(), width.to_bits(), [color.r, color.g, color.b, color.a].map(f32::to_bits)).hash(&mut hasher);
     let key = hasher.finish();
-    let known = ui.ctx.try_get::<(u64, Rc<Vec<Part>>)>(id).filter(|known| known.0 == key);
-    let parts = known.map(|known| known.1).unwrap_or_else(|| {
+    let known = ui.ctx.try_get::<(u64, Rc<Document>)>(id).filter(|known| known.0 == key);
+    let doc = known.map(|known| known.1).unwrap_or_else(|| {
         let parts = Rc::new(place(ui, &parse(text), size, color, width));
         ui.ctx.set(id, (key, Rc::clone(&parts)));
         parts
     });
-    for part in parts.iter() {
+    let mut selection = selection::Frame::new(ui, id.with("select"), &doc);
+    for part in &doc.parts {
         match part {
             Part::Code(language, code) => draw_recessed_card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.styled_text(language, TextStyle::new(11.0).mono(), SWARM_TOOL_INK);
                     if swarm_hud_button(ui, "Copy", None, 54.0, !code.is_empty(), false) {
-                        ui.ctx.copy_text(code.clone());
+                        ui.ctx.copy_text(&doc.text[code.clone()]);
                     }
                 });
-                let style = TextStyle::new(size - 0.5).mono().wrap(ui.available_width().max(1.0));
-                ui.styled_text(code, style, SWARM_OUTPUT_INK);
+                literal(
+                    ui, &doc.text[code.clone()], code.clone(),
+                    TextStyle::new(size - 0.5).mono(), SWARM_OUTPUT_INK, &mut selection,
+                );
             }),
             Part::Lines { pieces, rules, height } => {
                 let area = ui.allocate(vec2(width, *height));
+                selection.area(ui, area);
                 for piece in pieces {
-                    let layout = ui.layout_text(&piece.text, &piece.style);
+                    let text = &doc.text[piece.text.clone()];
+                    let layout = ui.layout_text(text, &piece.style);
                     let at = area.min + piece.at;
                     let ink = if let Some(target) = &piece.link {
-                        links::draw(ui, Rect::from_min_size(at, layout.size), target, &piece.text)
+                        links::draw(ui, Rect::from_min_size(at, layout.size), target, text, &mut selection)
                     } else { piece.color };
                     ui.painter().text(at, &layout, ink);
+                    if selection.tracking() {
+                        selection.piece(piece.text.clone(), at, layout);
+                    }
                 }
                 for y in rules {
                     let rule = Rect::from_min_size(area.min + vec2(0.0, *y), vec2(width, 1.0));
@@ -253,31 +298,37 @@ pub(super) fn draw_markdown(ui: &mut Ui, text: &str, size: f32, color: Color) {
                 }
                 let id = ui.next_id();
                 if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Label, area) {
-                    let words: Vec<_> = pieces.iter().map(|piece| piece.text.as_str()).collect();
-                    node.label(words.join(" "));
+                    if let (Some(first), Some(last)) = (pieces.first(), pieces.last()) {
+                        node.label(&doc.text[first.text.start..last.text.end]);
+                    }
                 }
             }
         }
     }
+    selection.finish(ui, &doc);
 }
 
-fn place(ui: &mut Ui, blocks: &[Block], size: f32, color: Color, width: f32) -> Vec<Part> {
+fn place(ui: &mut Ui, blocks: &[Block], size: f32, color: Color, width: f32) -> Document {
     let mut parts = Vec::new();
+    let mut text = String::new();
     let (mut pieces, mut rules, mut y) = (Vec::new(), Vec::new(), 0.0);
-    for block in blocks {
+    for (i, block) in blocks.iter().enumerate() {
+        if i > 0 { text.push('\n'); }
         match block {
             Block::Gap => y += if y > 0.0 { size * 0.6 } else { 0.0 },
             Block::Rule => {
                 rules.push(y + 4.0);
                 y += 9.0;
             }
-            Block::Table(rows) => table::place_table(ui, rows, size, color, width, &mut y, &mut pieces, &mut rules),
+            Block::Table(rows) => table::place_table(ui, rows, size, color, width, &mut y, &mut pieces, &mut rules, &mut text),
             Block::Code(language, code) => {
                 if y > 0.0 {
                     let (pieces, rules) = (std::mem::take(&mut pieces), std::mem::take(&mut rules));
                     parts.push(Part::Lines { pieces, rules, height: std::mem::take(&mut y) });
                 }
-                parts.push(Part::Code(language.clone(), code.clone()));
+                let start = text.len();
+                text.push_str(code);
+                parts.push(Part::Code(language.clone(), start..text.len()));
             }
             Block::Line { indent, marker, heading, spans } => {
                 let mut x = (*indent as f32 * INDENT).min(width * 0.3);
@@ -285,9 +336,11 @@ fn place(ui: &mut Ui, blocks: &[Block], size: f32, color: Color, width: f32) -> 
                 if *heading > 0 && y > 0.0 { y += 4.0; }
                 if !marker.is_empty() {
                     let marker_w = ui.layout_text(marker, &base).size.x;
-                    let text = if marker == ">" { "│".into() } else { marker.clone() };
+                    let start = text.len();
+                    text.push_str(if marker == ">" { "│" } else { marker });
                     let at = vec2(x, y);
-                    pieces.push(Piece { at, text, style: base, color: if marker == ">" { SEMANTIC_TEAL } else { TEXT_SECONDARY }, link: None });
+                    pieces.push(Piece { at, text: start..text.len(), style: base, color: if marker == ">" { SEMANTIC_TEAL } else { TEXT_SECONDARY }, link: None });
+                    text.push(' ');
                     x += INDENT.max(marker_w + 6.0);
                 }
                 let looks = |look| match look {
@@ -298,14 +351,14 @@ fn place(ui: &mut Ui, blocks: &[Block], size: f32, color: Color, width: f32) -> 
                     Look::Plain if marker == ">" => (base, TEXT_SECONDARY),
                     Look::Plain => (base, color),
                 };
-                y += place_line(ui, spans, looks, vec2(x, y), (width - x).max(1.0), &mut pieces);
+                y += place_line(ui, spans, looks, vec2(x, y), (width - x).max(1.0), &mut pieces, &mut text);
             }
         }
     }
     if y > 0.0 {
         parts.push(Part::Lines { pieces, rules, height: y });
     }
-    parts
+    Document { parts, text }
 }
 
 /// Places one line of the source, wrapped at `width`. Returns its height.
@@ -316,24 +369,30 @@ fn place_line(
     start: Vec2,
     width: f32,
     pieces: &mut Vec<Piece>,
+    plain_text: &mut String,
 ) -> f32 {
+    let start_byte = plain_text.len();
+    for span in spans { plain_text.push_str(&span.text); }
     // The library can wrap text of one kind itself.
     if let [Span { text, look, link: None }] = spans {
         let (style, color) = looks(*look);
         let style = style.wrap(width);
         let height = ui.layout_text(text, &style).size.y;
-        pieces.push(Piece { at: start, text: text.clone(), style, color, link: None });
+        pieces.push(Piece { at: start, text: start_byte..plain_text.len(), style, color, link: None });
         return height;
     }
     // Words are kept whole, also if only a part of one is bold.
-    let mut words: Vec<Vec<(&str, &Span)>> = vec![Vec::new()];
+    let mut words = vec![Vec::new()];
+    let mut offset = start_byte;
     for span in spans {
         for (i, word) in span.text.split([' ', '\t']).enumerate() {
             if i > 0 {
                 words.push(Vec::new());
+                offset += 1;
             }
             if let Some(last) = words.last_mut().filter(|_| !word.is_empty()) {
-                last.push((word, span));
+                last.push((word, span, offset..offset + word.len()));
+                offset += word.len();
             }
         }
     }
@@ -342,7 +401,7 @@ fn place_line(
     let row_h = ui.layout_text("a", &plain).size.y;
     let (mut x, mut y) = (0.0, 0.0);
     for word in words.iter().filter(|word| !word.is_empty()) {
-        let measure = |ui: &mut Ui, (text, look): &(&str, &Span)| ui.layout_text(text, &looks(look.look).0).size.x;
+        let measure = |ui: &mut Ui, (text, look, _): &(&str, &Span, _)| ui.layout_text(text, &looks(look.look).0).size.x;
         let word_w: f32 = word.iter().map(|part| measure(ui, part)).sum();
         if x > 0.0 && x + word_w > width {
             (x, y) = (0.0, y + row_h);
@@ -355,11 +414,11 @@ fn place_line(
                 // Too long for any row, such as a path: it gets rows of its own.
                 let style = style.wrap(width);
                 let height = ui.layout_text(part.0, &style).size.y;
-                pieces.push(Piece { at: start + vec2(0.0, y), text: part.0.into(), style, color, link: part.1.link.clone() });
+                pieces.push(Piece { at: start + vec2(0.0, y), text: part.2.clone(), style, color, link: part.1.link.clone() });
                 y += height;
                 x = 0.0;
             } else {
-                pieces.push(Piece { at, text: part.0.into(), style, color, link: part.1.link.clone() });
+                pieces.push(Piece { at, text: part.2.clone(), style, color, link: part.1.link.clone() });
                 x += w;
             }
         }
@@ -443,16 +502,16 @@ mod tests {
         let mut ctx = Context::new();
         ctx.begin_frame(vec2(400.0, 400.0), 1.0, 0.0, &[]);
         region(&mut ctx, "page", rect(0.0, 0.0, 400.0, 400.0), |ui| {
-            let parts = place(ui, &parse(&text), 12.0, TEXT_PRIMARY, 200.0);
-            let [Part::Lines { pieces, height, .. }] = &parts[..] else { panic!() };
-            let words: Vec<_> = pieces.iter().flat_map(|piece| piece.text.split(' ')).collect();
+            let doc = place(ui, &parse(&text), 12.0, TEXT_PRIMARY, 200.0);
+            let [Part::Lines { pieces, height, .. }] = &doc.parts[..] else { panic!() };
+            let words: Vec<_> = pieces.iter().flat_map(|piece| doc.text[piece.text.clone()].split(' ')).collect();
             let expected = text.replace("- ", "• ").replace("**", "").replace('`', "").replace("twice,", "twice ,");
             assert_eq!(words.join(" "), expected);
             let mut last = vec2(-1.0, 0.0);
             for piece in pieces {
-                let size = ui.layout_text(&piece.text, &piece.style).size;
-                assert!(piece.at.x + size.x <= 200.5 && piece.at.y + size.y <= height + 0.5, "{}", piece.text);
-                assert!(piece.at.y > last.y || piece.at.x > last.x, "{} is on top of another", piece.text);
+                let size = ui.layout_text(&doc.text[piece.text.clone()], &piece.style).size;
+                assert!(piece.at.x + size.x <= 200.5 && piece.at.y + size.y <= height + 0.5, "{}", &doc.text[piece.text.clone()]);
+                assert!(piece.at.y > last.y || piece.at.x > last.x, "{} is on top of another", &doc.text[piece.text.clone()]);
                 last = piece.at;
             }
         });

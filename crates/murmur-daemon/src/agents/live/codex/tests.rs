@@ -28,6 +28,7 @@ impl Fixture {
             instance: Some(instance(&self.socket).unwrap()),
             text: text.map(str::to_owned),
             delivery: Delivery::Queue,
+            focused: false,
         }
     }
 
@@ -47,6 +48,7 @@ enum Action {
     Discover,
     Read,
     ReadLegacy,
+    Focused,
     WrongProject,
     Confirm,
     QueueActive,
@@ -113,7 +115,7 @@ async fn serve(listener: &UnixListener, cwd: &Path, action: Action) {
 
     match action {
         Action::Discover | Action::WrongProject => {}
-        Action::Read | Action::ReadLegacy => {
+        Action::Read | Action::ReadLegacy | Action::Focused => {
             let queue = receive(&mut ws, "thread/queue/list").await;
             assert_eq!(queue["params"], json!({"threadId":"open","limit":64}));
             if matches!(action, Action::ReadLegacy) {
@@ -226,6 +228,13 @@ async fn discovery_and_read_show_only_the_selected_top_level_conversation() {
     let legacy = fixture.run(&req, &fixture.project, Action::ReadLegacy).await.unwrap();
     assert_eq!(legacy["pending"], json!([]));
     assert_eq!(legacy["lines"], view["lines"]);
+    assert!(view.get("focused").is_none());
+    req.focused = true;
+    let mut focused = fixture.run(&req, &fixture.project, Action::Focused).await.unwrap();
+    assert_eq!(focused.as_object_mut().unwrap().remove("focused"), Some(json!(true)));
+    assert_eq!(focused, view);
+    let wrong = fixture.run(&req, fixture.root.path(), Action::WrongProject).await;
+    assert_eq!(wrong.unwrap_err(), STALE);
 }
 
 #[test]

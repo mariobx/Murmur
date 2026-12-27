@@ -2016,10 +2016,12 @@ async fn call_loopback(
         &orch_name,
         128,
     );
+    // The owner can be a parent chat while file edits run in a linked checkout.
+    let (_, display_folder) = murmur_core::split_orchestrator_id(&orch_name);
     rb = with_sanitized_header(
         rb,
         reqwest::header::HeaderName::from_static(MURMUR_HDR_WORKSPACE),
-        &req.workspace,
+        display_folder.as_deref().unwrap_or(&req.workspace),
         512,
     );
     if let Some(ref agent) = req.agent_name {

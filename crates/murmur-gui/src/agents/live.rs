@@ -1,5 +1,6 @@
 //! Only the currently selected project's authenticated view. No public swarm payloads.
 use super::*;
+use web_time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,9 +32,51 @@ pub struct LiveChats {
     /// Completed send attempts, including failures, so a stale poll cannot replace the new view.
     pub attempts: u64,
     pub receipt: Option<String>,
+    pub(crate) sent_at: Option<Instant>,
+    pub(crate) discovered_at: Option<Instant>,
+    pub(crate) poll_cost: Duration,
+    /// A send can finish before the read it superseded. Wait for that read
+    /// to exit before starting another, and ignore its stale contents.
+    pub(crate) pending_poll: Option<u64>,
 }
 
 impl LiveChats {
+    fn recent_send(&self, id: &str) -> bool {
+        self.receipt.as_deref() == Some(id)
+            && self.sent_at.is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+    }
+
+    fn active(&self, id: &str) -> bool {
+        self.threads.iter().any(|t| {
+            t.id == id && matches!(t.status.as_str(), "active" | "busy" | "running")
+        })
+    }
+
+    fn focused(&self, id: Option<&str>, instance: Option<&str>) -> bool {
+        self.harness == "codex" && instance.is_some() && self.instance.as_deref() == instance
+            && self.discovered_at.is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+            && id.is_some_and(|id| self.active(id) || self.recent_send(id))
+    }
+
+    /// Start-to-start spacing for the visible conversation. Briefly refresh
+    /// faster after delivery even when the last snapshot still says idle.
+    pub(crate) fn poll_interval(&self, id: Option<&str>) -> Duration {
+        let Some(id) = id else { return Duration::from_secs(8) };
+        let active = self.active(id);
+        let base = if self.instance.is_none() {
+            // A read-only Claude refresh starts both the CLI and the SDK.
+            Duration::from_secs(if active { 2 } else { 8 })
+        } else if self.recent_send(id) {
+            Duration::from_millis(180)
+        } else if active {
+            Duration::from_millis(350)
+        } else {
+            Duration::from_secs(2)
+        };
+        // Keep a quiet interval between expensive transcript reads.
+        base.max(self.poll_cost.saturating_mul(2).min(Duration::from_secs(12)))
+    }
+
     fn begin(&mut self, folder: &str, harness: &str, sending: bool) -> Option<u64> {
         // Send takes priority over background refresh, even if the poll is already in flight.
         if self.sending || (self.busy && !sending) { return None; }
@@ -43,30 +86,70 @@ impl LiveChats {
                 folder: folder.into(), harness: harness.into(), attempts: self.attempts, ..Default::default()
             };
         }
+        if !sending { self.pending_poll = Some(self.attempts); }
         self.busy = true;
         self.sending = sending;
         Some(self.attempts)
     }
 
     fn finish(&mut self, attempts: u64, sending: bool) -> bool {
-        if self.attempts != attempts || self.sending != sending { return false; }
-        self.busy = false;
-        self.sending = false;
-        self.complete = true;
         if sending {
+            if !self.sending || self.attempts != attempts { return false; }
+            self.sending = false;
+            self.busy = self.pending_poll.is_some();
             self.attempts += 1;
             self.receipt = None;
+            self.sent_at = None;
+        } else {
+            if self.pending_poll != Some(attempts) { return false; }
+            self.pending_poll = None;
+            self.busy = self.sending;
+            if self.sending || self.attempts != attempts { return false; }
         }
+        self.complete = true;
         true
     }
 
     fn apply(&mut self, requested: Option<String>, mut reply: Value) {
         let threads: Vec<Thread> = serde_json::from_value(reply["threads"].take()).unwrap_or_default();
-        self.threads = threads.into_iter().filter(|t| t.folder == self.folder && !t.id.is_empty()).collect();
-        self.instance = reply["instance"].as_str().map(String::from);
+        let mut threads: Vec<_> = threads.into_iter()
+            .filter(|t| t.folder == self.folder && !t.id.is_empty()).collect();
+        let instance = reply["instance"].as_str().map(String::from);
+        // Only an explicitly partial reply preserves sibling chats. Older
+        // daemons ignore the query parameter and return a full listing.
+        if reply["focused"] == true {
+            if instance.is_none() || instance != self.instance || threads.len() != 1
+                || requested.as_ref() != Some(&threads[0].id)
+            {
+                self.discovered_at = None;
+                return;
+            }
+            let selected = threads.pop().unwrap();
+            if let Some(row) = self.threads.iter_mut().find(|row| row.id == selected.id) {
+                *row = selected;
+            } else {
+                self.discovered_at = None;
+                return;
+            }
+        } else {
+            self.discovered_at = Some(Instant::now());
+            self.threads = threads;
+        }
+        let shown = requested.filter(|id| self.threads.iter().any(|t| t.id == *id));
+        if instance != self.instance {
+            self.sent_at = None;
+            self.receipt = None;
+        }
+        let mut lines = if shown.is_some() { chat_lines(&reply) } else { Vec::new() };
+        if instance == self.instance && shown == self.shown {
+            for (new, old) in lines.iter_mut().zip(&self.lines) {
+                if **new == **old { *new = Arc::clone(old); }
+            }
+        }
+        self.instance = instance;
+        self.shown = shown;
         self.notice = reply["notice"].as_str().map(String::from);
-        self.shown = requested.filter(|id| self.threads.iter().any(|t| t.id == *id));
-        self.lines = if self.shown.is_some() { chat_lines(&reply) } else { Vec::new() };
+        self.lines = lines;
     }
 }
 
@@ -74,21 +157,30 @@ impl Session {
     pub(super) async fn live(&self, folder: String, harness: String, id: Option<String>,
                             instance: Option<String>, text: Option<String>, delivery: LiveDelivery) {
         let sending = text.is_some();
-        let Some(Some(attempts)) = self.update(|state| {
+        let Some(Some((attempts, focused))) = self.update(|state| {
             if !state.on { return None; }
-            state.live.begin(&folder, &harness, sending)
+            let attempts = state.live.begin(&folder, &harness, sending)?;
+            let focused = !sending && state.live.focused(id.as_deref(), instance.as_deref());
+            Some((attempts, focused))
         }) else { return };
         let mut body = json!({"folder":folder,"harness":harness,"id":id,"instance":instance,"text":text});
         if sending { body["delivery"] = json!(delivery); }
-        let reply = self.call(Method::POST, "/live", Some(body)).await;
+        let start = Instant::now();
+        let path = if focused { "/live?focused=true" } else { "/live" };
+        let reply = self.call(Method::POST, path, Some(body)).await;
+        let elapsed = start.elapsed();
         self.update(|state| {
             let live = &mut state.live;
             if !state.on || live.folder != folder || live.harness != harness { return; }
             if !live.finish(attempts, sending) { return; }
             match reply {
-                Ok(value) if !sending => live.apply(id, value),
+                Ok(value) if !sending => {
+                    live.poll_cost = elapsed;
+                    live.apply(id, value);
+                }
                 Ok(value) if value["queued"] == true || (delivery == LiveDelivery::Auto && value["steered"] == true) => {
                     live.receipt = id;
+                    live.sent_at = Some(Instant::now());
                     state.error = None;
                 }
                 result if sending => {
@@ -103,6 +195,9 @@ impl Session {
                     live.shown = None;
                     live.lines.clear();
                     live.instance = None;
+                    live.discovered_at = None;
+                    live.sent_at = None;
+                    live.receipt = None;
                 }
                 _ => {}
             }
@@ -178,6 +273,90 @@ mod tests {
         view.apply(Some("chat".into()), snapshot);
         assert_eq!(view.lines.len(), 1);
         assert_eq!(*view.lines[0], ChatLine::Agent("working".into()));
+    }
+
+    fn discovered() -> LiveChats {
+        let mut view = LiveChats { folder: "/p".into(), harness: "codex".into(), ..Default::default() };
+        view.apply(Some("one".into()), json!({
+            "instance":"server",
+            "threads":[{"id":"one","folder":"/p","status":"active"},
+                       {"id":"two","folder":"/p","status":"idle"}],
+            "lines":[{"role":"agent","text":"hello"}]
+        }));
+        view
+    }
+
+    #[test]
+    fn selected_chat_polls_faster_but_idle_and_slow_reads_back_off() {
+        let mut view = discovered();
+        assert_eq!(view.poll_interval(None), Duration::from_secs(8));
+        assert!(view.poll_interval(Some("one")) < Duration::from_millis(500));
+        assert_eq!(view.poll_interval(Some("two")), Duration::from_secs(2));
+        assert!(view.focused(Some("one"), Some("server")));
+        assert!(!view.focused(Some("one"), Some("different")));
+        assert!(!view.focused(Some("two"), Some("server")));
+        assert!(!view.focused(None, Some("server")));
+        view.receipt = Some("two".into());
+        view.sent_at = Some(Instant::now());
+        assert!(view.poll_interval(Some("two")) < Duration::from_millis(250));
+        assert!(view.focused(Some("two"), Some("server")));
+        view.poll_cost = Duration::from_millis(510);
+        assert!(view.poll_interval(Some("two")) >= Duration::from_secs(1));
+        view.discovered_at = Some(Instant::now() - Duration::from_secs(6));
+        assert!(!view.focused(Some("one"), Some("server")));
+    }
+
+    #[test]
+    fn focused_snapshot_updates_only_the_requested_conversation_until_rediscovery() {
+        let mut view = discovered();
+        let first = Arc::clone(&view.lines[0]);
+        let discovery = view.discovered_at;
+        let mut reply = json!({
+            "instance":"server", "focused":true,
+            "threads":[{"id":"one","folder":"/p","status":"idle"}],
+            "lines":[{"role":"agent","text":"hello"}, {"role":"user","text":"new"}]
+        });
+        view.apply(Some("one".into()), reply.clone());
+        assert_eq!(view.discovered_at, discovery);
+        assert_eq!(view.threads.len(), 2);
+        assert_eq!(view.threads[0].status, "idle");
+        assert_eq!(view.threads[1].id, "two");
+        assert!(Arc::ptr_eq(&first, &view.lines[0]));
+        assert_eq!(view.lines.len(), 2);
+        // An older daemon responds with a complete list even for a focused request.
+        reply.as_object_mut().unwrap().remove("focused");
+        view.apply(Some("one".into()), reply);
+        assert_eq!(view.threads.len(), 1);
+        assert_eq!(view.lines.len(), 2);
+    }
+
+    #[test]
+    fn focused_snapshot_never_imports_another_server_project_or_chat() {
+        for (server, folder, id) in [("different", "/p", "one"), ("server", "/other", "one"),
+                                      ("server", "/p", "two")] {
+            let mut view = discovered();
+            view.apply(Some("one".into()), json!({
+                "instance":server, "focused":true,
+                "threads":[{"id":id,"folder":folder,"status":"idle"}],
+                "lines":[{"role":"agent","text":"wrong"}]
+            }));
+            assert_eq!(*view.lines[0], ChatLine::Agent("hello".into()));
+            assert_eq!(view.threads.len(), 2);
+            assert!(view.discovered_at.is_none());
+        }
+    }
+
+    #[test]
+    fn a_send_that_finishes_first_does_not_start_a_second_overlapping_poll() {
+        let mut view = discovered();
+        let poll = view.begin("/p", "codex", false).unwrap();
+        let send = view.begin("/p", "codex", true).unwrap();
+        assert!(view.finish(send, true));
+        assert!(!view.sending);
+        assert!(view.begin("/p", "codex", false).is_none());
+        assert!(!view.finish(poll, false));
+        assert!(!view.busy);
+        assert!(view.begin("/p", "codex", false).is_some());
     }
 
     #[test]

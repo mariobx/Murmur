@@ -43,7 +43,12 @@ pub(super) struct ChatState {
     /// The start that was last noticed.
     started: Option<String>,
     /// The message on its way: the agent and how many it had taken before.
-    sending: Option<(String, u64)>,
+    sending: Option<(String, u64, u64, String)>,
+    /// Re-enter the focused TextEdit next frame so its caret and undo stack apply.
+    paste: Option<String>,
+    /// Only set for a conversation we displayed in this exact folder.
+    handoff: Option<(String, String)>,
+    editing_folder: bool,
     /// The agent whose End button was pressed once.
     ending: Option<String>,
     /// The conversation was scrolled away from its end.
@@ -73,12 +78,36 @@ impl ChatState {
             self.drafts.insert(key, std::mem::take(&mut self.draft));
         }
         self.draft = agent.as_ref().and_then(|id| self.drafts.remove(id)).unwrap_or_default();
+        self.paste = None;
+        self.handoff = None;
+        self.editing_folder = false;
+        self.typing_message = false;
         self.agent = agent;
         self.ending = None;
         self.scrolled_up = false;
         self.answers = AnswerState::default();
         self.seen_request = None;
         self.allowed_open = false;
+    }
+
+    fn finish_acp_send(&mut self, live: &LiveDataState) {
+        let Some((id, sent, attempts, submitted)) = &self.sending else { return };
+        let Some(agent) = live.agents.agents.iter().find(|a| a.id == *id) else {
+            self.sending = None;
+            return;
+        };
+        if agent.sending || (agent.send_attempts == *attempts && agent.sent == *sent) {
+            return;
+        }
+        if agent.sent > *sent {
+            let draft = if self.agent.as_ref() == Some(id) {
+                Some(&mut self.draft)
+            } else {
+                self.drafts.get_mut(id)
+            };
+            if let Some(text) = draft && text == submitted { text.clear(); }
+        }
+        self.sending = None;
     }
 
     // A stale worktree node can survive in a client snapshot during a daemon
@@ -131,7 +160,7 @@ impl ChatState {
             self.show_agent(only.map(|a| a.id.clone()));
         }
         if self.folder.trim().is_empty()
-            && !self.typing
+            && !self.typing && !self.editing_folder
             && let Some(folder) = resolve_core_folder(core_key, live)
         {
             self.folder = folder;
@@ -202,8 +231,9 @@ pub(super) fn draw_chat(
     }
     chat.follow(core_key, live);
 
-    let poll = chat.poll_live(live);
-    let picking = chat.harness.as_deref().is_some_and(|h|
+    chat.finish_acp_send(live);
+    let poll = if chat.editing_folder { None } else { chat.poll_live(live) };
+    let picking = !chat.editing_folder && chat.harness.as_deref().is_some_and(|h|
         !live.agents.harnesses.is_empty() && !chat.folder.is_empty()
             && !chat.picker.starting_new(&chat.folder, h));
     if picking {
@@ -251,6 +281,13 @@ pub(super) fn draw_chat(
             draw_start(ui, chat, live, &mut command);
             draw_saved_chats(ui, chat, live, &mut command);
         }
+    }
+    if chat.editing_folder {
+        if !chat.typing && !chat.folder.trim().is_empty() {
+            chat.folder = chat.folder.trim().to_owned();
+            chat.choose(None);
+        }
+        return command;
     }
     command.or(poll)
 }
@@ -498,6 +535,7 @@ fn draw_start(
             }
         }
         ui.space(8.0);
+        let previous_folder = chat.folder.clone();
         let width = ui.available_width();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -523,6 +561,14 @@ fn draw_start(
             chat.typing |= ui.add(field).focused;
         }
         ui.space(6.0);
+        if chat.folder != previous_folder {
+            // Editing a path must not trigger discovery or re-pin another
+            // conversation midway through typing the folder name.
+            chat.editing_folder = true;
+            chat.account = None;
+            chat.approve_all = false;
+            chat.poll = None;
+        }
         let account_ready = draw_account_picker(ui, chat, live);
         // A warning, and the tick is white, like the accent of one theme.
         let accent = std::mem::replace(&mut ui.ctx.theme.accent, SEMANTIC_AMBER);
@@ -584,6 +630,7 @@ fn draw_saved_chats(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataState, com
     );
     ui.space(6.0);
     let height = ui.available_height().max(80.0);
+    let agy_live = chat.harness.as_deref() == Some("antigravity") && chat.account.is_none() && chat.same_scope(live);
     ScrollArea::new().id("swarm_saved_chats").height(height).fade(10.0, 10.0).show(ui, |ui| {
         for saved in &chats.list {
             draw_recessed_card(ui, |ui| {
@@ -592,7 +639,11 @@ fn draw_saved_chats(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataState, com
                 let title = if saved.title.trim().is_empty() { "Untitled" } else { saved.title.trim() };
                 ui.styled_text(&crate::requests::plain(&truncate_chars(title, 90)), small(11.5), TEXT_PRIMARY);
                 ui.space(6.0);
-                let ready = !live.agents.starting;
+                let open = agy_live && live.agents.live.threads.iter().any(|t| t.id == saved.id);
+                let ready = !live.agents.starting && !open;
+                if open {
+                    ui.styled_text("Open in Antigravity. Close it there before continuing here.", small(10.5).wrap(ui.available_width()), TEXT_MUTED);
+                }
                 if swarm_hud_button(ui, "Continue", None, 80.0, ready, false) {
                     let (folder, chat_id) = (folder.to_string(), Some(saved.id.clone()));
                     *command = Some(AgentCommand::Start {
@@ -650,7 +701,7 @@ fn draw_conversation(
         let start = ui.next_pos();
         let width = (ui.available_width() - 12.0).max(160.0);
         let inner = Rect { min: start, max: vec2(start.x + width, ui.max_rect.max.y) };
-        let (_, used) = ui.in_rect_sized("swarm_chat_lines", inner, |ui| {
+        let (_, used) = ui.in_rect_sized(("swarm_chat_lines", &agent.id), inner, |ui| {
             if agent.cut {
                 ui.styled_text("Older messages are not shown.", small(10.5), TEXT_MUTED);
                 ui.space(8.0);
@@ -693,22 +744,39 @@ fn draw_conversation(
     }
 }
 
+fn copy_message(ui: &mut Ui, text: &str) {
+    let button = ui.allocate_response(vec2(58.0, 20.0), Sense::Click);
+    let color = if button.hovered { SEMANTIC_TEAL } else { TEXT_MUTED };
+    if button.hovered { ui.ctx.cursor = Cursor::Pointer; }
+    let label = ui.layout_text("Copy", &small(10.5));
+    let mut painter = ui.painter();
+    painter.icon(vec2(button.rect.min.x + 8.0, button.rect.center().y), 12.0, Icon::Copy, color);
+    painter.text(vec2(button.rect.min.x + 19.0, button.rect.center().y - label.size.y * 0.5), &label, color);
+    if button.clicked {
+        ui.ctx.copy_text(text);
+        ui.ctx.toast(Some(Icon::Copy), "Message copied");
+    }
+    let _ = button.on_hover_text(ui, "Copy the original message, including Markdown");
+}
+
 fn draw_line(ui: &mut Ui, line: &ChatLine) {
     match line {
         // Not the accent colour: amber is for what needs an answer.
         ChatLine::You(text) => draw_tinted_card(ui, TEXT_PRIMARY, |ui| {
-            eyebrow(ui, "YOU", TEXT_MUTED);
+            ui.horizontal(|ui| { eyebrow(ui, "YOU", TEXT_MUTED); copy_message(ui, text); });
             draw_markdown(ui, text, 12.0, TEXT_PRIMARY);
         }),
         ChatLine::Queued(text) => draw_tinted_card(ui, SEMANTIC_TEAL, |ui| {
-            eyebrow(ui, "QUEUED", SEMANTIC_TEAL);
+            ui.horizontal(|ui| { eyebrow(ui, "QUEUED", SEMANTIC_TEAL); copy_message(ui, text); });
             draw_markdown(ui, text, 12.0, TEXT_SECONDARY);
         }),
         ChatLine::Agent(text) => {
             draw_markdown(ui, text, 12.0, SWARM_OUTPUT_INK);
+            copy_message(ui, text);
         }
         ChatLine::Thought(text) => {
             draw_markdown(ui, text, 11.0, SWARM_THINK_INK);
+            copy_message(ui, text);
         }
         ChatLine::Tool { title, status, .. } => {
             let (label, color) = match status.as_str() {
@@ -718,18 +786,57 @@ fn draw_line(ui: &mut Ui, line: &ChatLine) {
                 _ => ("PENDING", DOT_IDLE),
             };
             draw_recessed_card(ui, |ui| {
-                eyebrow(ui, label, color);
-                ui.styled_text(title, small(11.0).mono(), SWARM_TOOL_INK);
+                ui.horizontal(|ui| { eyebrow(ui, label, color); copy_message(ui, title); });
+                super::markdown::draw_plain(ui, title, small(11.0).mono(), SWARM_TOOL_INK);
             });
         }
         ChatLine::Asks { what, outcome, .. } => {
             let outcome = outcome.unwrap_or("Waiting");
-            ui.styled_text(&format!("{outcome}: {what}"), small(11.0), TEXT_SECONDARY);
+            super::markdown::draw_plain(ui, &format!("{outcome}: {what}"), small(11.0), TEXT_SECONDARY);
         }
         ChatLine::Note(text) => {
-            ui.styled_text(text, small(11.0), TEXT_MUTED);
+            super::markdown::draw_plain(ui, text, small(11.0), TEXT_MUTED);
         }
     }
+}
+
+/// Use the same editor for attached vendor threads and ACP. Clipboard text
+/// enters through TextEdit so replacing a selection and undo work normally.
+fn draw_message_input(ui: &mut Ui, chat: &mut ChatState, hint: &str) -> bool {
+    let composing = ui.ctx.input.preedit.is_some();
+    let enter = chat.typing_message && !composing && !ui.ctx.input.modifiers.shift
+        && ui.ctx.input.take_key(Key::Enter);
+    if enter && matches!(ui.ctx.input.text.as_str(), "\n" | "\r" | "\r\n") {
+        ui.ctx.input.text.clear();
+    }
+    let id = ui.make_id(("composer", &chat.agent));
+    ui.scope_id(id, |ui| ui.horizontal(|ui| {
+        ui.spacing = 6.0;
+        let width = ui.available_width();
+        let show_paste = cfg!(not(target_arch = "wasm32")) && width >= 206.0;
+        let field_w = if show_paste { width - 62.0 } else { width };
+        let original = std::mem::take(&mut ui.ctx.input.text);
+        let mut typed = if composing { String::new() } else { chat.paste.take().unwrap_or_default() };
+        typed.push_str(&original);
+        ui.ctx.input.text = if typed.contains(['\t', '\r']) {
+            typed.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ")
+        } else { typed };
+        let field = ui.add(TextEdit::new(&mut chat.draft).hint(hint).rows(3).width(field_w));
+        ui.ctx.input.text = original;
+        chat.typing_message = field.focused;
+        if show_paste && swarm_hud_button(ui, "Paste", None, 56.0, !composing, false) {
+            if let Some(clip) = crate::platform::read_clipboard() {
+                chat.paste = Some(clip);
+                ui.ctx.set_focus(Some(field.id));
+                chat.typing_message = true;
+                ui.ctx.request_repaint();
+            } else {
+                ui.ctx.toast(None, "Clipboard text unavailable. Try the paste shortcut.");
+            }
+        }
+        chat.typing |= chat.typing_message;
+    }));
+    enter
 }
 
 fn draw_composer(
@@ -738,29 +845,10 @@ fn draw_composer(
     chat: &mut ChatState,
     command: &mut Option<AgentCommand>,
 ) {
-    // The message stays in the field until the agent has taken it.
-    if let Some((id, before)) = &chat.sending
-        && !agent.sending
-    {
-        if *id == agent.id && agent.sent > *before {
-            chat.draft.clear();
-            chat.sending = None;
-        } else if *id != agent.id {
-            chat.sending = None;
-        }
-    }
     ui.space(8.0);
-    let shift = ui.ctx.input.modifiers.shift;
-    // Enter sends and Shift+Enter starts a new line. The field would take both as a new line.
-    let enter = chat.typing_message && !shift && ui.ctx.input.take_key(Key::Enter);
-    if enter {
-        ui.ctx.input.text.retain(|c| c != '\n' && c != '\r');
-    }
-    let width = ui.available_width();
     let hint = if agent.ended { "This agent has stopped" } else { "Message" };
-    let field = TextEdit::new(&mut chat.draft).hint(hint).rows(3).width(width);
-    chat.typing_message = ui.add(field).focused;
-    chat.typing |= chat.typing_message;
+    let enter = draw_message_input(ui, chat, hint);
+    let pending = agent.sending || chat.sending.is_some();
     let name = slash_name(&chat.draft);
     let supported = name.is_none_or(|name| agent.commands.iter().any(|cmd| cmd.name == name));
     if !supported {
@@ -773,7 +861,7 @@ fn draw_composer(
             ui.styled_text(&label, small(10.5), TEXT_SECONDARY);
         }
     }
-    let ready = supported && !agent.ended && !agent.working && !agent.sending && !chat.draft.trim().is_empty();
+    let ready = supported && !agent.ended && !agent.working && !pending && !chat.draft.trim().is_empty();
     ui.space(8.0);
 
     ui.horizontal(|ui| {
@@ -793,8 +881,9 @@ fn draw_composer(
             if swarm_hud_button(ui, "Stop", None, 64.0, true, false) {
                 *command = Some(AgentCommand::Cancel(agent.id.clone()));
             }
-        } else if swarm_hud_button(ui, "Send", None, 64.0, ready, ready) || (enter && ready) {
-            chat.sending = Some((agent.id.clone(), agent.sent));
+        } else if swarm_hud_button(ui, if pending { "Sending…" } else { "Send" }, None, 64.0, ready, ready) || (enter && ready) {
+            chat.sending = Some((agent.id.clone(), agent.sent, agent.send_attempts, chat.draft.clone()));
+            ui.ctx.request_repaint();
             chat.scrolled_up = false;
             let text = chat.draft.trim().to_string();
             *command = Some(AgentCommand::Send { id: agent.id.clone(), text });
@@ -888,10 +977,12 @@ mod tests {
         let sent = AgentCommand::Send { id: "a".into(), text: "fr0".into() };
         let enter = [Event::Key(Key::Enter), Event::Text("\n".into())];
         assert_eq!(screen.frame(&enter), SwarmAction::Agent(sent.clone()));
+        assert_ne!(screen.frame(&enter), SwarmAction::Agent(sent.clone()), "second Enter before acknowledgment");
         screen.live.agents.agents[0].sending = true;
         screen.frame(&[]);
         assert_eq!(screen.state.chat.draft, "fr0");
         screen.live.agents.agents[0].sending = false;
+        screen.live.agents.agents[0].send_attempts += 1;
         screen.frame(&[]);
         assert_eq!(screen.state.chat.draft, "fr0", "the agent refused it");
         assert_eq!(screen.frame(&enter), SwarmAction::Agent(sent));
@@ -904,6 +995,49 @@ mod tests {
         screen.frame(&[]);
         screen.frame(&[Event::Key(Key::Char('f'))]);
         assert!(!screen.state.auto_fit);
+    }
+
+    #[test]
+    fn paste_replaces_the_selection_and_can_be_undone() {
+        use rust_glass::input::Modifiers;
+        let mut screen = Screen::new();
+        screen.add_agent("a", "site");
+        screen.live.agents.started = Some("a".into());
+        screen.frame(&[]);
+        screen.live.agents.shown = Some("a".into());
+        screen.click(1050.0, 690.0);
+        screen.frame(&[Event::Text("café".into())]);
+        let ctrl = Modifiers { command: true, ctrl: true, ..Default::default() };
+        screen.frame(&[Event::Modifiers(ctrl), Event::Key(Key::Char('a'))]);
+        screen.frame(&[Event::Paste("first\r\n\tsecond".into())]);
+        assert_eq!(screen.state.chat.draft, "first\n    second");
+        screen.frame(&[Event::Key(Key::Char('z'))]);
+        assert_eq!(screen.state.chat.draft, "café");
+        // The Paste button feeds the same editor rather than appending at the end.
+        screen.state.chat.paste = Some("λ".into());
+        screen.frame(&[]);
+        assert_eq!(screen.state.chat.draft, "λ");
+        screen.frame(&[]);
+        assert_eq!(screen.state.chat.draft, "λ");
+    }
+
+    #[test]
+    fn ack_keeps_later_edits_and_never_clears_the_other_chat() {
+        let mut chat = ChatState {
+            agent: Some("a".into()), draft: "new edit".into(),
+            sending: Some(("a".into(), 0, 0, "submitted".into())), ..Default::default()
+        };
+        let mut live = LiveDataState::default();
+        live.agents.agents.push(AgentView {
+            id: "a".into(), sent: 1, send_attempts: 1, ..Default::default()
+        });
+        chat.show_agent(Some("b".into()));
+        chat.draft = "second chat".into();
+        chat.finish_acp_send(&live);
+        assert_eq!(chat.draft, "second chat");
+        chat.show_agent(Some("a".into()));
+        assert_eq!(chat.draft, "new edit");
+        assert!(chat.sending.is_none());
     }
 
     #[test]

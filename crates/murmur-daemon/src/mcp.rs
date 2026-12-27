@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod attribution;
+
 use std::sync::Arc;
 
 use axum::{
@@ -591,13 +593,13 @@ pub(crate) async fn mcp_post_handler(
                         }]
                     }),
                 "list_fleet" => handle_list_fleet(&state, &args, peer.is_loopback()).await,
-                "delegate" => wrap_tool_json(handle_delegate(&state, &args).await),
-                "delegate_parallel" => wrap_tool_json(handle_delegate_parallel(&state, &args).await),
-                "report_status" => wrap_tool_json(handle_report_status(&state, &args).await),
+                "delegate" => wrap_tool_json(handle_delegate(&state, &args, peer.is_loopback()).await),
+                "delegate_parallel" => wrap_tool_json(handle_delegate_parallel(&state, &args, peer.is_loopback()).await),
+                "report_status" => wrap_tool_json(handle_report_status(&state, &args, peer.is_loopback()).await),
                 "route_task" => wrap_tool_json(handle_route_task(&state, &args).await),
-                "orchestrate_file" => wrap_tool_json(handle_orchestrate_file(&state, &args).await),
+                "orchestrate_file" => wrap_tool_json(handle_orchestrate_file(&state, &args, peer.is_loopback()).await),
                 "orchestrate_batch" => {
-                    wrap_tool_json(handle_orchestrate_batch(&state, &args).await)
+                    wrap_tool_json(handle_orchestrate_batch(&state, &args, peer.is_loopback()).await)
                 }
                 "orchestrate_jobs" => wrap_tool_json(handle_orchestrate_jobs(&state, &args).await),
                 "orchestrator_mode" => wrap_tool_json(handle_orchestrator_mode(&state, &args)),
@@ -1069,10 +1071,11 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value, local: bool) 
 }
 
 /// Sends one prompt and, if `verify_cmd` is set, checks the answer and retries with the errors.
-async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
+async fn handle_delegate(state: &Arc<DaemonState>, args: &Value, local: bool) -> Value {
     let fail = |text: String| json!({ "isError": true, "content": [{ "type": "text", "text": text }] });
+    let display = attribution::owner(state, args, local).await;
     let cmd = match args.get("verify_cmd") {
-        None | Some(Value::Null) => return delegate_once(state, args, "").await,
+        None | Some(Value::Null) => return delegate_once(state, args, "", display.as_ref()).await,
         Some(v) => match v.as_str().map(str::trim).filter(|c| !c.is_empty()) {
             Some(cmd) => cmd,
             // Never report an unchecked answer as if it had been checked.
@@ -1093,7 +1096,7 @@ async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
     let mut feedback = String::new();
     let mut attempt = 1;
     loop {
-        let mut out = delegate_once(state, args, &feedback).await;
+        let mut out = delegate_once(state, args, &feedback, display.as_ref()).await;
         if out.get("ok") != Some(&json!(true)) {
             return out;
         }
@@ -1126,7 +1129,9 @@ async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
 }
 
 /// Sends the prompt with `feedback` added to its end, and collects the answer.
-async fn delegate_once(state: &Arc<DaemonState>, args: &Value, feedback: &str) -> Value {
+async fn delegate_once(
+    state: &Arc<DaemonState>, args: &Value, feedback: &str, display: Option<&attribution::Owner>,
+) -> Value {
     let prompt = match args.get("prompt").and_then(|v| v.as_str()) {
         Some(p) => p.to_string(),
         None => {
@@ -1173,10 +1178,13 @@ async fn delegate_once(state: &Arc<DaemonState>, args: &Value, feedback: &str) -
         .get("session_id")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    let explicit_orch = args
-        .get("orchestrator")
-        .and_then(|v| v.as_str())
-        .map(|s| compose_orchestrator_id(s, workspace.as_deref(), session_id.as_deref()));
+    // Only the Swarm label follows the parent chat. Execution, account matching
+    // and Thisbe grants must still use the caller's exact workspace.
+    let display_workspace = display.map(|o| o.workspace.as_str()).or(workspace.as_deref());
+    let explicit_orch = display.map(|o| o.name.clone()).or_else(|| {
+        args["orchestrator"].as_str()
+            .map(|s| compose_orchestrator_id(s, workspace.as_deref(), session_id.as_deref()))
+    });
     let orchestrator = explicit_orch.or_else(|| state.recent_active_orchestrator(5_000));
     let agent_name = args
         .get("agent_name")
@@ -1388,7 +1396,7 @@ async fn delegate_once(state: &Arc<DaemonState>, args: &Value, feedback: &str) -
             128,
         );
     }
-    if let Some(ref ws) = workspace {
+    if let Some(ws) = display_workspace {
         req = crate::router::with_sanitized_header(
             req,
             axum::http::HeaderName::from_static(MURMUR_HDR_WORKSPACE),
@@ -1675,7 +1683,7 @@ fn accumulate_delegate_sse_line(
     }
 }
 
-async fn handle_delegate_parallel(state: &Arc<DaemonState>, args: &Value) -> Value {
+async fn handle_delegate_parallel(state: &Arc<DaemonState>, args: &Value, local: bool) -> Value {
     let tasks = match args.get("tasks").and_then(|v| v.as_array()) {
         Some(t) => t,
         None => {
@@ -1727,7 +1735,7 @@ async fn handle_delegate_parallel(state: &Arc<DaemonState>, args: &Value) -> Val
         }).collect::<Vec<_>>();
     // Bound simultaneous work without dropping later accounts. Preserve request order.
     let results: Vec<Value> = stream::iter(queued)
-        .map(|task| async move { handle_delegate(state, &task).await })
+        .map(|task| async move { handle_delegate(state, &task, local).await })
         .buffered(16)
         .collect().await;
     let succeeded = results
@@ -1743,7 +1751,7 @@ async fn handle_delegate_parallel(state: &Arc<DaemonState>, args: &Value) -> Val
     })
 }
 
-async fn handle_report_status(state: &Arc<DaemonState>, args: &Value) -> Value {
+async fn handle_report_status(state: &Arc<DaemonState>, args: &Value, local: bool) -> Value {
     let raw_orch = match args.get("orchestrator").and_then(|v| v.as_str()) {
         Some(o) => o.to_string(),
         None => {
@@ -1758,7 +1766,9 @@ async fn handle_report_status(state: &Arc<DaemonState>, args: &Value) -> Value {
         .get("session_id")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let orchestrator = compose_orchestrator_id(&raw_orch, workspace, session_id.as_deref());
+    let orchestrator = attribution::owner(state, args, local).await
+        .map(|owner| owner.name)
+        .unwrap_or_else(|| compose_orchestrator_id(&raw_orch, workspace, session_id.as_deref()));
 
     let status = args
         .get("status")
@@ -1940,7 +1950,7 @@ async fn handle_route_task(state: &Arc<DaemonState>, args: &Value) -> Value {
     val
 }
 
-async fn handle_orchestrate_file(state: &Arc<DaemonState>, args: &Value) -> Value {
+async fn handle_orchestrate_file(state: &Arc<DaemonState>, args: &Value, local: bool) -> Value {
     if let Some(obj) = args.as_object() {
         for req_key in ["workspace", "target", "spec"] {
             if obj
@@ -1956,12 +1966,15 @@ async fn handle_orchestrate_file(state: &Arc<DaemonState>, args: &Value) -> Valu
             }
         }
     }
-    let req: OrchestrateFileRequest = match serde_json::from_value(args.clone()) {
+    let mut req: OrchestrateFileRequest = match serde_json::from_value(args.clone()) {
         Ok(r) => r,
         Err(e) => {
             return json!({ "ok": false, "error": format!("Invalid orchestrate_file args: {e}") });
         }
     };
+    if let Some(owner) = attribution::owner(state, args, local).await {
+        req.orchestrator = Some(owner.name);
+    }
     if req.background {
         let target = req.target.clone();
         let job_id = state.orchestrate_jobs.spawn_file_job(Arc::clone(state), req);
@@ -1981,7 +1994,7 @@ async fn handle_orchestrate_file(state: &Arc<DaemonState>, args: &Value) -> Valu
     serde_json::to_value(resp).unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
 }
 
-async fn handle_orchestrate_batch(state: &Arc<DaemonState>, args: &Value) -> Value {
+async fn handle_orchestrate_batch(state: &Arc<DaemonState>, args: &Value, local: bool) -> Value {
     const ALLOWED_BATCH_KEYS: &[&str] = &[
         "workspace",
         "exact_workspace",
@@ -2029,12 +2042,20 @@ async fn handle_orchestrate_batch(state: &Arc<DaemonState>, args: &Value) -> Val
             _ => {}
         }
     }
-    let req: OrchestrateBatchRequest = match serde_json::from_value(args.clone()) {
+    let mut req: OrchestrateBatchRequest = match serde_json::from_value(args.clone()) {
         Ok(r) => r,
         Err(e) => {
             return json!({ "ok": false, "error": format!("Invalid orchestrate_batch args: {e}") });
         }
     };
+    for task in &mut req.tasks {
+        if task.orchestrator.is_none() { continue; }
+        let folder = if task.workspace.trim().is_empty() { &req.workspace } else { &task.workspace };
+        let scope = json!({"workspace":folder, "orchestrator":task.orchestrator, "session_id":task.session_id});
+        if let Some(owner) = attribution::owner(state, &scope, local).await {
+            task.orchestrator = Some(owner.name);
+        }
+    }
     if req.background {
         let job_ids = state
             .orchestrate_jobs
