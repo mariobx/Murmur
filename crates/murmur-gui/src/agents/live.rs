@@ -1,0 +1,131 @@
+//! Only the currently selected project's authenticated view. No public swarm payloads.
+use super::*;
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Thread {
+    pub id: String,
+    pub title: Option<String>,
+    pub folder: String,
+    pub status: String,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct LiveChats {
+    pub folder: String,
+    pub harness: String,
+    pub instance: Option<String>,
+    pub threads: Vec<Thread>,
+    pub lines: Vec<Arc<ChatLine>>,
+    pub shown: Option<String>,
+    pub notice: Option<String>,
+    pub busy: bool,
+    pub complete: bool,
+    pub sent: u64,
+    pub receipt: Option<String>,
+}
+
+impl LiveChats {
+    fn apply(&mut self, requested: Option<String>, mut reply: Value) {
+        let threads: Vec<Thread> = serde_json::from_value(reply["threads"].take()).unwrap_or_default();
+        self.threads = threads.into_iter().filter(|t| t.folder == self.folder && !t.id.is_empty()).collect();
+        self.instance = reply["instance"].as_str().map(String::from);
+        self.notice = reply["notice"].as_str().map(String::from);
+        self.shown = requested.filter(|id| self.threads.iter().any(|t| t.id == *id));
+        self.lines = if self.shown.is_some() { chat_lines(&reply) } else { Vec::new() };
+    }
+}
+
+impl Session {
+    pub(super) async fn live(&self, folder: String, harness: String, id: Option<String>,
+                            instance: Option<String>, text: Option<String>) {
+        let sending = text.is_some();
+        if self.update(|state| {
+            let live = &mut state.live;
+            if live.busy || !state.on { return false; }
+            if live.folder != folder || live.harness != harness {
+                if sending { return false; }
+                *live = LiveChats { folder:folder.clone(), harness:harness.clone(), ..Default::default() };
+            }
+            live.busy = true;
+            true
+        }) != Some(true) { return; }
+        let body = json!({"folder":folder,"harness":harness,"id":id,"instance":instance,"text":text});
+        let reply = self.call(Method::POST, "/live", Some(body)).await;
+        self.update(|state| {
+            let live = &mut state.live;
+            if !state.on || live.folder != folder || live.harness != harness { return; }
+            live.busy = false;
+            live.complete = true;
+            match reply {
+                Ok(value) if !sending => live.apply(id, value),
+                Ok(value) if value["queued"] == true => {
+                    live.sent += 1;
+                    live.receipt = id;
+                    state.error = None;
+                }
+                result if sending => {
+                    state.error = Some(result.err().map(|e| e.error)
+                        .unwrap_or_else(|| "Check the original chat before retrying.".into()));
+                }
+                Err(failure) => {
+                    live.notice = Some(if failure.status.is_some_and(|s| s.as_u16() == 404 || s.as_u16() == 405) {
+                        "Update and restart murmurd to open existing chats.".into()
+                    } else { failure.error });
+                    live.threads.clear();
+                    live.shown = None;
+                    live.lines.clear();
+                    live.instance = None;
+                }
+                _ => {}
+            }
+        });
+    }
+}
+
+fn chat_lines(reply: &serde_json::Value) -> Vec<Arc<ChatLine>> {
+    reply
+        .get("lines")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|line| {
+                    let role = line.get("role")?.as_str()?;
+                    let text = line.get("text")?.as_str()?;
+                    let cl = match role {
+                        "user" => ChatLine::You(text.to_string()),
+                        "agent" => ChatLine::Agent(text.to_string()),
+                        _ => return None,
+                    };
+                    Some(Arc::new(cl))
+                })
+                .take(64)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn maps_known_roles_and_skips_bad() {
+        let v = json!({
+            "lines": [
+                {"role": "user", "text": "hi"},
+                {"role": "agent", "text": "hello"},
+                {"role": "system", "text": "skip"},
+                {"role": "user"},
+                {"text": "no role"},
+                {"role": "agent", "text": 42},
+                "junk"
+            ]
+        });
+        let out = chat_lines(&v);
+        assert_eq!(out.len(), 2);
+        assert_eq!(*out[0], ChatLine::You("hi".into()));
+        assert_eq!(*out[1], ChatLine::Agent("hello".into()));
+    }
+
+}

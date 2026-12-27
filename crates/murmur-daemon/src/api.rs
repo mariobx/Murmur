@@ -2180,7 +2180,7 @@ async fn create_task_handler(
         Some(now_ms)
     };
     let rec = murmur_core::ScheduledTaskRecord {
-        id: format!("task-{}", state.next_request_id()),
+        id: format!("task-{}-{}", now_ms, state.next_request_id()),
         name: murmur_core::truncate_utf8(name, 120),
         orchestrator,
         workspace: req.workspace,
@@ -2262,17 +2262,6 @@ async fn task_action_handler(
         })
         .into_response();
     }
-    let Some(mut task) = state.get_task(&id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(murmur_core::TaskActionResponse {
-                ok: false,
-                task: None,
-                message: format!("task not found: {id}"),
-            }),
-        )
-            .into_response();
-    };
     match action.as_str() {
         "run_now" => match crate::task_runner::execute_task_now(Arc::clone(&state), &id).await {
             Ok(updated) => Json(murmur_core::TaskActionResponse {
@@ -2282,7 +2271,7 @@ async fn task_action_handler(
             })
             .into_response(),
             Err(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                if err == "task not found" { StatusCode::NOT_FOUND } else { StatusCode::CONFLICT },
                 Json(murmur_core::TaskActionResponse {
                     ok: false,
                     task: None,
@@ -2292,13 +2281,16 @@ async fn task_action_handler(
                 .into_response(),
         },
         "pause" | "resume" | "kill" => {
-            task.state = match action.as_str() {
+            let next = match action.as_str() {
                 "pause" => murmur_core::TaskOrbState::Paused,
                 "resume" => murmur_core::TaskOrbState::Armed,
                 _ => murmur_core::TaskOrbState::Killed,
             };
-            task.updated_at_ms = crate::state::now_epoch_ms();
-            state.upsert_scheduled_task(&task, action == "resume");
+            let Some(task) = state.set_task_state(&id, next) else {
+                return (StatusCode::NOT_FOUND, Json(murmur_core::TaskActionResponse {
+                    ok: false, task: None, message: format!("task not found: {id}"),
+                })).into_response();
+            };
             Json(murmur_core::TaskActionResponse {
                 ok: true,
                 task: Some(task),

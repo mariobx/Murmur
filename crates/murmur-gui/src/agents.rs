@@ -14,6 +14,9 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
+mod live;
+pub use live::LiveChats;
+
 use crate::client::{LiveDataState, wake_ui};
 use crate::platform::{self, Task};
 use crate::requests::{Allowance, Request, plain};
@@ -41,6 +44,7 @@ pub enum AgentCommand {
     /// Follow this agent's conversation. Only one is followed at a time, because browsers allow
     /// few connections.
     Show(String),
+    Live { folder:String, harness:String, id:Option<String>, instance:Option<String>, text:Option<String> },
     Send { id: String, text: String },
     /// Answer a permission request with one of its options, or refuse it. `for_agent` also allows
     /// what the request offered for the rest of the conversation.
@@ -93,6 +97,7 @@ pub struct AgentsState {
     /// The agent that was started last.
     pub started: Option<String>,
     pub chats: Option<SavedChats>,
+    pub live: LiveChats,
     /// The agent whose conversation is followed.
     pub shown: Option<String>,
     pub error: Option<String>,
@@ -119,6 +124,8 @@ pub struct SavedChat {
 
 #[derive(Debug, Clone, Default)]
 pub struct AgentView {
+    pub session_id: String,
+    pub commands: Vec<SlashCommand>,
     pub id: String,
     /// The agent's node in the swarm view.
     pub node: String,
@@ -154,8 +161,19 @@ pub enum ChatLine {
     Note(String),
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct SlashCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 #[derive(Deserialize)]
 struct Listed {
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    commands: Vec<SlashCommand>,
     id: String,
     node: String,
     folder: String,
@@ -192,6 +210,8 @@ impl AgentsState {
                 AgentView {
                     id: new.id,
                     node: new.node,
+                    session_id: new.session_id,
+                    commands: new.commands,
                     folder: new.folder,
                     working: new.working,
                     approve_all: new.approve_all,
@@ -448,6 +468,7 @@ impl Session {
             agents.access = Access::In;
             agents.uses_token = self.entered;
             agents.on = reply["on"] != false;
+            if !agents.on { agents.live = LiveChats::default(); }
             agents.lost = false;
             if let Some(harnesses) = fetched_harnesses {
                 agents.harnesses = harnesses;
@@ -517,6 +538,10 @@ impl Session {
 
     async fn run(self, command: AgentCommand) {
         let done = match command {
+            AgentCommand::Live { folder, harness, id, instance, text } => {
+                self.live(folder, harness, id, instance, text).await;
+                return;
+            }
             AgentCommand::Switch(on) => {
                 self.update(|agents| agents.switching = Some(on));
                 let switched = self.call(Method::PUT, "/control", Some(json!({ "on": on }))).await;

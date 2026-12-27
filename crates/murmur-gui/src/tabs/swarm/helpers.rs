@@ -104,6 +104,14 @@ pub(super) fn infer_endpoint_brand(
     let tail = m.rsplit('/').next().unwrap_or(&m);
     let is_ide_copilot = n.contains("copilot") || u.contains("githubcopilot");
 
+    // A directly delegated CLI keeps its own badge even if its model is from another vendor.
+    match n.as_str() {
+        "antigravity-cli" => return EndpointBrand::Antigravity,
+        "codex-cli" => return EndpointBrand::OpenAi,
+        "claude-cli" => return EndpointBrand::Anthropic,
+        _ => {}
+    }
+
     // 1. Model family first: calling Claude/DeepSeek/OpenAI/Grok/Mistral/Gemini/Kimi via
     //    multi-model aggregators like Nous or OpenRouter gets that model's true vendor brand!
     if m.contains("anthropic") || m.contains("claude") {
@@ -387,12 +395,33 @@ pub(super) fn extract_new_tool_call_name(text: &str, buf_was_empty: bool) -> Opt
     if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')) {
         return None;
     }
-    let cleaned = if let Some(rest) = candidate.strip_prefix("mcp__") {
-        rest.replace("__", ".")
-    } else {
-        candidate.to_string()
+    // Keep the transport prefix until classification, including on streamed calls.
+    Some(truncate_chars(candidate, 128))
+}
+
+/// Classify the reported operation, never arbitrary words in a prompt or tool result.
+pub(super) fn activity_kind(tool: &str, detail: &str) -> SparkKind {
+    let name = tool.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let is_skill_file = |path: &str| {
+        let path = path.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | ')') || c == char::from(39));
+        path.rsplit(['/', char::from(92)]).next() == Some("SKILL.md")
     };
-    Some(truncate_chars(&cleaned, 16))
+    match name.as_str() {
+        "call_mcp_tool" | "mcp" => SparkKind::Mcp,
+        n if n.starts_with("mcp:") || n.starts_with("mcp__") => SparkKind::Mcp,
+        "skill" | "load_skill" | "use_skill" | "read_skill" => SparkKind::Skill,
+        "read" | "read_file" | "view_file" | "open_file" | "readfile" => {
+            if is_skill_file(detail) { SparkKind::Skill } else { SparkKind::Read }
+        }
+        "bash" | "shell" | "run_command" | "exec_command"
+            if detail.strip_prefix("cat ").is_some_and(|s| !s.contains([';', '|', '&', '>']) && is_skill_file(s)) =>
+            SparkKind::Skill,
+        "edit" | "write" | "write_file" | "edit_file" | "write_to_file" | "apply_patch"
+        | "multiedit" | "replace_file_content" | "multi_replace_file_content" => SparkKind::Write,
+        "precompact" | "context_compaction" | "compact_context" => SparkKind::Compact,
+        "permission_request" | "request_permission" => SparkKind::Permission,
+        _ => SparkKind::Tool,
+    }
 }
 
 pub(super) fn format_tool_spark_label(fn_name: &str) -> String {

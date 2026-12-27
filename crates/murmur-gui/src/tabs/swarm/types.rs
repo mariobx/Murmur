@@ -189,6 +189,12 @@ pub(super) enum SparkAnchor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SparkKind {
     Tool,
+    Mcp,
+    Skill,
+    Read,
+    Write,
+    Compact,
+    Permission,
     VerifyPass,
     VerifyFail,
 }
@@ -196,7 +202,13 @@ pub(super) enum SparkKind {
 impl SparkKind {
     pub(super) fn status_label(self) -> &'static str {
         match self {
-            Self::Tool => "RUNNING",
+            Self::Tool => "TOOL",
+            Self::Mcp => "MCP CALL",
+            Self::Skill => "SKILL",
+            Self::Read => "READ",
+            Self::Write => "WRITE",
+            Self::Compact => "COMPACT",
+            Self::Permission => "REQUEST",
             Self::VerifyPass => "PASS",
             Self::VerifyFail => "FAIL",
         }
@@ -204,7 +216,13 @@ impl SparkKind {
 
     pub(super) fn accent_color(self) -> Color {
         match self {
-            Self::Tool => SWARM_TOOL_INK,
+            Self::Tool => Color::hex(0xFDE047),
+            Self::Mcp => Color::hex(0x2CD9FA),
+            Self::Skill => Color::hex(0xAF86FF),
+            Self::Read => Color::hex(0x63DECB),
+            Self::Write => Color::hex(0xF8A461),
+            Self::Compact => SEMANTIC_PURPLE,
+            Self::Permission => SEMANTIC_AMBER,
             Self::VerifyPass => DOT_OK,
             Self::VerifyFail => DOT_BAD,
         }
@@ -231,6 +249,7 @@ pub(super) enum TaskOrbAnchor {
 
 #[derive(Debug, Clone)]
 pub(super) struct TaskOrbNode {
+    pub(super) pending_strike: Option<SparkKind>,
     pub(super) task: ScheduledTaskRecord,
     pub(super) anchor: TaskOrbAnchor,
     pub(super) pos: Vec2,
@@ -427,6 +446,7 @@ pub(super) struct WireAnimState {
     pub(super) prompt_packet: Option<PromptPacket>,
     pub(super) flash_t: f32,
     pub(super) flash_is_error: bool,
+    pub(super) retry: bool,
     pub(super) shimmer_phase: f32,
 }
 
@@ -441,6 +461,7 @@ impl Default for WireAnimState {
             prompt_packet: None,
             flash_t: 0.0,
             flash_is_error: false,
+            retry: false,
             shimmer_phase: 0.0,
         }
     }

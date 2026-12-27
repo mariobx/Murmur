@@ -1,4 +1,4 @@
-use murmur_core::{TelemetryCollector, TelemetryStore};
+use murmur_core::{StreamEvent, SwarmEvent, TelemetryCollector, TelemetryStore};
 
 use super::*;
 
@@ -8,12 +8,14 @@ use super::*;
 const ECHO: &str = r#"
 sleep 300 & echo $! > child
 send() { echo "{\"jsonrpc\":\"2.0\",$1}"; }
+update() { send "\"method\":\"session/update\",\"params\":{\"sessionId\":\"$1\",\"update\":{$2}}"; }
 while read -r l; do
   id=$(echo "$l" | sed 's/.*"id":\("*[^",}]*"*\).*/\1/')
   case "$l" in
     *'"initialize"'*) send "\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{}}}}" ;;
     *'"session/list"'*) send "\"id\":$id,\"result\":{\"sessions\":[{\"sessionId\":\"old-1\",\"cwd\":\"/\",\"title\":\"Blue\"}]}" ;;
     *'"session/load"'*)
+      update old-1 '"sessionUpdate":"available_commands_update","availableCommands":[{"name":"resume","description":"Resume"}]'
       send "\"method\":\"session/update\",\"params\":{\"sessionId\":\"old-1\",\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"earlier\"}}}"
       send "\"id\":$id,\"result\":{}" ;;
     *'"session/new"'*) send "\"id\":$id,\"result\":{\"sessionId\":\"s1\"}" ;;
@@ -24,6 +26,25 @@ while read -r l; do
     *'"session/prompt"'*)
       turn=$id
       text=$(echo "$l" | sed 's/.*"text":"\([^"]*\)".*/\1/')
+      if [ "$text" = advertise ]; then
+        update s1 '"sessionUpdate":"available_commands_update","availableCommands":[{"name":"/project:lint","description":"Lint"},{"name":"project:lint","description":"Repeated"},{"name":"bad name","description":"Invalid"}]'
+        update other '"sessionUpdate":"available_commands_update","availableCommands":[{"name":"other","description":"Foreign"}]'
+      fi
+      if [ "$text" = withdraw ]; then
+        update s1 '"sessionUpdate":"available_commands_update","availableCommands":[]'
+      fi
+      if [ "$text" = private-prompt ]; then
+        update s1 '"sessionUpdate":"tool_call","toolCallId":"r","kind":"read","title":"private-title"'
+        update s1 '"sessionUpdate":"tool_call_update","toolCallId":"r","rawInput":{"file_path":"/private-dir/SKILL.md"}'
+        update s1 '"sessionUpdate":"tool_call_update","toolCallId":"r","status":"completed"'
+        update s1 '"sessionUpdate":"tool_call_update","toolCallId":"r","status":"completed"'
+        update s1 '"sessionUpdate":"tool_call","toolCallId":"m","title":"mcp__private-server__tool","rawInput":{"token":"private-token"}'
+        update s1 '"sessionUpdate":"tool_call","toolCallId":"w","kind":"edit","title":"private-title","status":"in_progress"'
+        update s1 '"sessionUpdate":"tool_call","toolCallId":"f","kind":"read","title":"private-title","status":"completed"'
+        update s1 '"sessionUpdate":"tool_call","toolCallId":"c","kind":"execute","title":"private-title","rawInput":{"command":"private-command"}'
+        update s1 '"sessionUpdate":"compaction_update","compactionId":"c1","status":"in_progress"'
+        update s1 '"sessionUpdate":"compaction_update","compactionId":"c1","status":"completed","summary":[{"type":"text","text":"private-summary"}]'
+      fi
       if [ "$text" = tool ]; then
         for update in '"sessionUpdate":"tool_call","rawInput":{},"status":"pending"' \
           '"sessionUpdate":"tool_call_update","rawInput":{"command":"make"}' \
@@ -259,8 +280,9 @@ async fn an_agent_has_one_node_that_shows_when_it_needs_you() {
     daemon.say(&first, "run").await;
     let (events, _) = daemon.read(&first, 0, "permission").await;
     let node = daemon.node("waiting").await;
-    assert_eq!(node.goal.as_deref(), Some("run"));
-    assert_eq!(node.detail.as_deref(), Some("make"));
+    assert_eq!(node.goal, None);
+    assert_eq!(node.active_task.as_deref(), Some("permission_request"));
+    assert_eq!(node.detail.as_deref(), Some("Permission required"));
 
     // Neither the hooks nor another agent in the folder hide it for long.
     daemon.say(&second, "one").await;
@@ -374,9 +396,67 @@ async fn a_saved_chat_is_listed_and_opened_once() {
     assert_eq!(answers, [StatusCode::OK, StatusCode::CONFLICT]);
     assert_eq!(open("old-1").await.0, StatusCode::CONFLICT);
 
+    assert_eq!(agent["commands"], json!([{ "name": "resume", "description": "Resume" }]));
     let (events, _) = daemon.read(agent["id"].as_str().unwrap(), 0, "continued").await;
     assert_eq!(events[0], json!({ "type": "earlier", "data": { "from_user": true, "text": "earlier" } }));
     assert!(daemon.spans().await.is_empty(), "earlier messages are not new work");
+    daemon.state.agents.stop_all().await;
+}
+
+#[tokio::test]
+async fn commands_are_replaced_per_session_and_unsupported_commands_never_reach_the_agent() {
+    let daemon = daemon(true, true).await;
+    let id = daemon.start().await;
+    let other = daemon.start().await;
+    let commands = async |id: &str| {
+        let (_, list) = daemon.call(Method::GET, "", Value::Null).await;
+        let agent = list["agents"].as_array().unwrap().iter().find(|a| a["id"] == id).unwrap();
+        agent["commands"].clone()
+    };
+    assert_eq!(commands(&id).await, json!([]));
+    assert_eq!(daemon.say(&id, "/help secret").await, StatusCode::CONFLICT);
+    assert_eq!(daemon.say(&id, "advertise").await, StatusCode::OK);
+    let (events, mut next) = daemon.read(&id, 0, "turn_ended").await;
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["data"], "advertise");
+    assert_eq!(commands(&id).await, json!([{ "name": "project:lint", "description": "Lint" }]));
+    assert_eq!(commands(&other).await, json!([]));
+    assert_eq!(daemon.say(&other, "/project:lint").await, StatusCode::CONFLICT);
+    for text in [" /other", "/project:lint-extra", "/project"] {
+        assert_eq!(daemon.say(&id, text).await, StatusCode::CONFLICT);
+    }
+    for text in ["/project:lint src", "/tmp/project/file", "see /help", "/", "withdraw"] {
+        assert_eq!(daemon.say(&id, text).await, StatusCode::OK);
+        let (events, after) = daemon.read(&id, next, "turn_ended").await;
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["data"], text);
+        assert_eq!(events[1]["data"], format!("you said {text}"));
+        next = after;
+    }
+    assert_eq!(commands(&id).await, json!([]));
+    assert_eq!(daemon.say(&id, "/project:lint").await, StatusCode::CONFLICT);
+    daemon.state.agents.stop_all().await;
+}
+
+#[tokio::test]
+async fn acp_sends_one_safe_pulse_per_operation_even_when_updates_arrive_in_parts() {
+    let daemon = daemon(true, true).await;
+    let id = daemon.start().await;
+    let mut events = daemon.state.events_tx.subscribe();
+    assert_eq!(daemon.say(&id, "private-prompt").await, StatusCode::OK);
+    let (chat, _) = daemon.read(&id, 0, "turn_ended").await;
+    assert!(chat.iter().any(|event| event["data"]["rawInput"]["token"] == "private-token"));
+    let mut labels = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let StreamEvent::Swarm { event } = event {
+            assert!(!to_json(&event).to_string().contains("private-"), "{event:?}");
+            if let SwarmEvent::OrchestratorPulse { active_task: Some(label), .. } = event {
+                labels.push(label);
+            }
+        }
+    }
+    assert_eq!(labels, ["Skill", "mcp", "Write", "Read", "run_command", "context_compaction"]);
+    daemon.node("idle").await;
     daemon.state.agents.stop_all().await;
 }
 
@@ -391,8 +471,20 @@ async fn each_tool_call_is_traced_once() {
             daemon.hook("PreToolUse", tool.clone()).await;
             daemon.hook("PostToolUse", tool).await;
         }
+        // Another vendor using the same opaque ID cannot claim this session.
+        daemon.state.agents.note_hook("Codex", "s1");
+        let mut events = daemon.state.events_tx.subscribe();
         daemon.say(&id, "tool").await;
         daemon.read(&id, 0, "turn_ended").await;
+        let mut pulses = 0;
+        while let Ok(event) = events.try_recv() {
+            if let StreamEvent::Swarm {
+                event: SwarmEvent::OrchestratorPulse { active_task: Some(label), .. },
+            } = event && label == "Bash" {
+                pulses += 1;
+            }
+        }
+        assert_eq!(pulses, if hooked { 0 } else { 1 });
         let spans = daemon.spans().await;
         assert_eq!(spans.len(), 2, "hooked {hooked}: {spans:?}");
         assert_eq!(spans.iter().filter(|name| name.contains("Bash")).count(), 1, "{spans:?}");
@@ -601,4 +693,43 @@ fn a_long_conversation_drops_its_oldest_events() {
     let page = log.after(9);
     assert!(!page.missed && page.events.len() == 1);
     assert!(log.after(10).events.is_empty() && log.after(99).events.is_empty());
+}
+
+#[tokio::test]
+async fn test_live_view_only_and_forbidden() {
+    let d = daemon(true, false).await;
+    let url = format!("{}/live", d.url);
+    assert_eq!(d.client.post(url).json(&json!({})).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    let (status, body) = d
+        .call(
+            Method::POST,
+            "/live",
+            json!({
+                "folder": d.folder.path(),
+                "harness": "hermes",
+                "text": "never queued",
+                "id": "x",
+                "instance": "z"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.to_string().to_lowercase().contains("view only"));
+
+    let d2 = daemon(false, false).await;
+    let (status2, _) = d2
+        .call(
+            Method::POST,
+            "/live",
+            json!({
+                "folder": d2.folder.path(),
+                "harness": "hermes",
+                "text": "never queued",
+                "id": "x",
+                "instance": "z"
+            }),
+        )
+        .await;
+    assert_eq!(status2, StatusCode::FORBIDDEN);
 }

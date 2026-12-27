@@ -11,6 +11,7 @@ pub struct SwarmCanvasState {
 
     pub(super) last_seen_seq: u64,
     pub(super) last_hydration_gen: u64,
+    pub(super) last_task_snapshot_gen: u64,
     /// Tracks latest ingested `updated_at_ms` per Core key so naturally faded idle Cores
     /// are never resurrected until a newer pulse/dispatch genuinely arrives.
     pub(super) last_ingested_orch_ts: HashMap<String, i64>,
@@ -44,6 +45,7 @@ impl Default for SwarmCanvasState {
             replay: ReplayState::default(),
             last_seen_seq: 0,
             last_hydration_gen: 0,
+            last_task_snapshot_gen: 0,
             last_ingested_orch_ts: HashMap::new(),
             camera: SwarmCamera::default(),
             selection: None,
@@ -701,7 +703,6 @@ impl SwarmCanvasState {
                 }
                 self.live_graph
                     .hydrate_from_summaries(&live.swarm_hydrated_runs, snap);
-                self.live_graph.sync_tasks(&live.scheduled_tasks);
             }
         } else {
             for orch in &live.swarm_orchestrators {
@@ -712,6 +713,18 @@ impl SwarmCanvasState {
             }
         }
 
+        // /tasks is authoritative even with no runs or orchestrator pulses.
+        // Apply only newer task events after a snapshot (e.g. when reopening the tab).
+        if live.task_snapshot.is_some() && live.task_snapshot_gen != self.last_task_snapshot_gen {
+            self.last_task_snapshot_gen = live.task_snapshot_gen;
+            if !live.scheduled_tasks.is_empty() && self.demo_sim.active {
+                self.demo_sim.active = false;
+                self.live_graph.clear();
+            }
+            if !self.demo_sim.active {
+                self.live_graph.sync_tasks(&live.scheduled_tasks);
+            }
+        }
         if live.swarm_last_seq < self.last_seen_seq {
             self.last_seen_seq = 0;
         }
@@ -720,6 +733,11 @@ impl SwarmCanvasState {
         for seq_ev in &live.swarm_events {
             if seq_ev.seq > self.last_seen_seq {
                 self.last_seen_seq = seq_ev.seq;
+                if matches!(seq_ev.event, SwarmEvent::TaskOrb { .. })
+                    && live.task_snapshot.is_some_and(|seq| seq_ev.seq <= seq)
+                {
+                    continue;
+                }
                 if !ingested_any && self.demo_sim.active {
                     self.live_graph.clear();
                     self.demo_sim.active = false;

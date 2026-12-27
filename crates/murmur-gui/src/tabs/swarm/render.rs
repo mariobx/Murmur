@@ -228,6 +228,18 @@ pub(super) fn draw_all_conduits(
             );
         }
 
+        // Return a pulse along the actual wire on completion or a retry dispatch.
+        let retry = is_deploying && anim.is_some_and(|a| a.retry);
+        if retry || (w.phase.is_terminal() && flash > 0.01) {
+            let t = if retry { 1.0 - travel_t } else { flash };
+            let at = cubic_bezier(w.p0_screen, w.p1_screen, w.p2_screen, w.p3_screen, t);
+            let tint = if retry { SEMANTIC_AMBER } else if flash_err { DOT_BAD } else { DOT_OK };
+            let color = w.node_color.lerp(tint, 0.65);
+            let dot = Rect::from_center_size(at, Vec2::splat(7.0 * thickness_scale));
+            p.shadow(dot, Corner::Capsule, 12.0 * thickness_scale, color.alpha(0.85 * w.alpha));
+            p.fill(dot, Corner::Capsule, color.lerp(Color::WHITE, 0.25).alpha(w.alpha));
+        }
+
         let port_r = (6.8 * thickness_scale * if strands >= 2 { 1.15 } else { 1.0 }).clamp(3.2, 13.0);
         let port_glow = wire_col.alpha((0.60 + flash * 0.34).min(0.96) * w.alpha);
         let draw_port = |p: &mut Painter<'_>, endpoint: Vec2| {
@@ -355,24 +367,60 @@ pub(super) fn draw_spark_tethers(
         let p2 = p3 + n1 * ctrl_len;
 
         let hot = (1.0 - sp.cooldown_elapsed / 1.4).clamp(0.0, 1.0);
-        let col = sp
-            .kind
-            .accent_color()
-            .lerp(Color::hex(0xFDE047), hot * 0.55)
-            .alpha((0.46 + hot * 0.36) * alpha);
+        let ink = graph.spark_color(&sp.anchor, sp.kind);
+        let col = ink.alpha((0.46 + hot * 0.36) * alpha);
         let mut prev = p0;
-        for i in 1..=10 {
-            let t = i as f32 / 10.0;
-            let next = cubic_bezier(p0, p1, p2, p3, t);
+        for i in 1..=12 {
+            let t = i as f32 / 12.0;
+            let mut next = cubic_bezier(p0, p1, p2, p3, t);
+            if sp.kind == SparkKind::Mcp && i < 12 {
+                // A short electrical discharge, tapered to both contact points.
+                let zig = (t * 28.0 + hot * 19.0).sin() * (PI * t).sin();
+                next += vec2(-ray.y, ray.x) * (zig * hot * 5.5 * z);
+            }
             p.line(prev, next, ((1.25 + hot * 0.65) * z).clamp(0.8, 2.2), col);
             prev = next;
+        }
+        if hot > 0.0 {
+            let age = 1.0 - hot;
+            match sp.kind {
+                SparkKind::Read | SparkKind::Write | SparkKind::Mcp => {
+                    for i in 0..3 {
+                        let t = (age * 1.45 - i as f32 * 0.15).clamp(0.0, 1.0);
+                        let t = if sp.kind == SparkKind::Read { 1.0 - t } else { t };
+                        let at = cubic_bezier(p0, p1, p2, p3, t);
+                        let size = (4.8 - i as f32) * z;
+                        p.fill(Rect::from_center_size(at, Vec2::splat(size)), Corner::Capsule,
+                            ink.lerp(Color::WHITE, 0.48).alpha(alpha * (PI * t).sin().max(0.0)));
+                    }
+                }
+                SparkKind::Skill | SparkKind::Compact | SparkKind::Permission
+                | SparkKind::VerifyPass | SparkKind::VerifyFail => {
+                    let count = match sp.kind {
+                        SparkKind::VerifyFail => 7,
+                        SparkKind::VerifyPass | SparkKind::Permission => 1,
+                        _ => 3,
+                    };
+                    for i in 0..count {
+                        let (radius, start, arc) = match sp.kind {
+                            SparkKind::VerifyFail => ((8.0 + age * 26.0) * z, i as f32 * TAU / 7.0, 0.54),
+                            SparkKind::Permission => ((12.0 + 4.0 * (age * TAU).sin()) * z, 0.0, TAU),
+                            SparkKind::Compact => ((5.0 + hot * (14.0 + i as f32 * 7.0)) * z, 0.0, TAU),
+                            _ => ((5.0 + age * (28.0 - i as f32 * 8.0)) * z, 0.0, TAU),
+                        };
+                        p.arc(p0, radius, (1.6 * z).max(0.8), start, start + arc,
+                            ink.alpha(alpha * hot), ink.lerp(Color::WHITE, 0.38).alpha(alpha * hot));
+                    }
+                }
+                SparkKind::Tool => {}
+            }
         }
         // Crisp hot anchor pin right on the owning Core/Pod rim so attachment is unmistakable
         let pin_r = (3.4 * z).clamp(2.0, 4.8);
         p.fill(
             Rect::from_center_size(p0, Vec2::splat(pin_r * 2.0)),
             Corner::Capsule,
-            sp.kind.accent_color().lerp(Color::WHITE, 0.45 + hot * 0.4).alpha(0.90 * alpha),
+            ink.lerp(Color::WHITE, 0.25 + hot * 0.3).alpha(0.90 * alpha),
         );
     }
 }
@@ -415,7 +463,8 @@ pub(super) fn draw_task_orb_conduits(
         let anchor_s = graph.task_orb_anchor_size(&orb.anchor);
         let anchor_r = match &orb.anchor {
             TaskOrbAnchor::Core(_) => CORE_SIZE.x * 0.5,
-            _ => 14.0,
+            TaskOrbAnchor::Petal(_) => 11.0,
+            TaskOrbAnchor::Pod(_) => 14.0,
         };
         let orb_size = TASK_ORB_SIZE * sc;
         let (raw_a, n0) = rounded_rect_rim_port(anchor_c, anchor_s, anchor_r, orb.pos);
@@ -613,7 +662,7 @@ pub(super) fn draw_flint_particles(
             0.0,
             TAU,
             fl.color.lerp(Color::WHITE, 0.45).alpha(0.75 * fade),
-            Color::hex(0xFB923C).alpha(0.55 * fade),
+            fl.color.alpha(0.55 * fade),
         );
         // Incandescent 4-point flint strike glint
         let arm = (11.0 * (1.0 - t * 0.55)) * z;
@@ -624,7 +673,7 @@ pub(super) fn draw_flint_particles(
             Rect::from_center_size(sc, Vec2::splat(10.0 * z)),
             Corner::Capsule,
             14.0 * z,
-            Color::hex(0xFDE047).alpha(0.72 * fade),
+            fl.color.alpha(0.72 * fade),
         );
         p.fill(
             Rect::from_center_size(sc, Vec2::splat((6.5 * fade * z).max(2.0))),
@@ -653,7 +702,7 @@ pub(super) fn draw_flint_particles(
             let k = heat / 0.34;
             Color::hex(0xDC2626).lerp(Color::hex(0xF97316), k)
         };
-        let col = ember_col.lerp(fp.accent, 0.16);
+        let col = ember_col.lerp(fp.accent, 0.79);
         let w = (fp.size * z * (0.45 + 0.55 * heat)).clamp(0.9, 4.2);
 
         // Soft warm outer bloom streak
@@ -2324,7 +2373,7 @@ pub(super) fn draw_tool_sparks(
 
         let is_selected = matches!(&state.selection, Some(SwarmSelection::Spark(id)) if id == &sp.id);
         let is_hovered = matches!(&state.hovered, HitTarget::Spark(id) if id == &sp.id);
-        let col = sp.kind.accent_color();
+        let col = graph.spark_color(&sp.anchor, sp.kind);
         let lay = ui.layout_text(&sp.label, &st);
 
         let mut mat = pill_mat;
@@ -2690,7 +2739,18 @@ pub(super) fn draw_task_orbs(
             p.opacity = presence;
             p.glass(&g);
 
-            if is_pulsing {
+            if orb.task.state == TaskOrbState::Killed {
+                let t = 1.0 - orb.fade_t;
+                let ink = core_tint.lerp(DOT_IDLE, 0.45);
+                for i in 0..22 {
+                    let angle = TAU * i as f32 / 22.0;
+                    let offset = vec2(angle.cos() * TASK_ORB_SIZE.x, angle.sin() * TASK_ORB_SIZE.y);
+                    let drift = (0.52 + t * (0.18 + (i % 4) as f32 * 0.07)) * z;
+                    let at = orb_rect.center() + offset * drift;
+                    let radius = (4.0 - t * 3.0) * z;
+                    p.fill(Rect::from_center_size(at, Vec2::splat(radius)), Corner::Capsule, ink);
+                }
+            } else if is_pulsing {
                 let expand = (1.0 - orb.heartbeat_t) * 14.0 * z.clamp(0.6, 1.4);
                 let ring_rect = orb_rect.expand(2.5 + expand);
                 let ring_alpha = (0.26 + 0.44 * orb.heartbeat_t) * fade;
@@ -4185,10 +4245,12 @@ pub(super) fn build_swarm_hover_tooltip(
                 return None;
             }
             let sp = graph.sparks.get(sid)?;
-            let (col, tag) = match sp.kind {
-                SparkKind::VerifyPass => (DOT_OK, "VERIFY PASS"),
-                SparkKind::VerifyFail => (DOT_BAD, "VERIFY FAIL"),
-                SparkKind::Tool => (SEMANTIC_TEAL, "TOOL EVENT"),
+            let col = graph.spark_color(&sp.anchor, sp.kind);
+            let tag = match sp.kind {
+                SparkKind::VerifyPass => "VERIFY PASS",
+                SparkKind::VerifyFail => "VERIFY FAIL",
+                SparkKind::Tool => "TOOL EVENT",
+                other => other.status_label(),
             };
             let detail = (!sp.detail.trim().is_empty())
                 .then(|| truncate_chars(sp.detail.trim(), 160));

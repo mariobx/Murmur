@@ -679,15 +679,9 @@ pub fn show_providers_tab(
     ui.space(8.0);
     draw_subscriptions_card(ui, &live.subscriptions);
     ui.space(8.0);
-    draw_sdk_connect_section(
-        ui,
-        state,
-        &prov.gateway_base_url,
-        &prov.sdk_snippets,
-        &live.harnesses,
-        live.harness_connect_msg.as_deref(),
-        pending_cmds,
-    );
+    draw_agent_activity(ui, live, &prov.gateway_base_url, pending_cmds);
+    ui.space(8.0);
+    draw_sdk_connect_section(ui, state, &prov.gateway_base_url, &prov.sdk_snippets);
 }
 
 fn draw_setting_control_row(
@@ -2006,7 +2000,7 @@ fn draw_agent_control_card(
                 },
             );
             match agents.agents.iter().filter(|agent| !agent.ended).count() {
-                0 => caption(ui, "Start agents from a main agent's Chat view in the Swarm tab.", TEXT_MUTED),
+                0 => caption(ui, "In Swarm, open Chat and select an installed ACP adapter and project folder.", TEXT_MUTED),
                 1 => caption(ui, "Turning this off ends the agent that is running.", DOT_WARN),
                 n => caption(ui, &format!("Turning this off ends the {n} agents that are running."), DOT_WARN),
             }
@@ -2026,6 +2020,7 @@ fn draw_agent_control_card(
                 }
             });
         }
+        caption(ui, "For activity from an external terminal or editor, see Providers → Agent activity.", TEXT_MUTED);
         if agents.lost {
             caption(ui, "murmurd does not answer. Trying again…", DOT_BAD);
         } else if let Some(error) = &agents.error {
@@ -2152,14 +2147,128 @@ fn draw_subscriptions_card(ui: &mut Ui, subscriptions: &[SubscriptionBridgeStatu
     });
 }
 
+/// URL suffixes differ from the harness API identifiers for Claude and Kimi.
+fn hook_setup(kind: HarnessKind) -> (&'static str, &'static str) {
+    match kind {
+        HarnessKind::Antigravity => ("antigravity", "Check murmur-telemetry in ~/.gemini/config/hooks.json and reopen the agent."),
+        HarnessKind::ClaudeCode => ("claude-code", "Open /hooks in Claude Code to review ~/.claude/settings.json. Restart if needed."),
+        HarnessKind::KimiCli => ("kimi", "Review the Murmur hooks in ~/.kimi-code/config.toml (legacy ~/.kimi/config.toml) and reopen Kimi."),
+        HarnessKind::Codex => ("codex", "Review ~/.codex/hooks.json in Codex with /hooks. Trust only the entries you reviewed."),
+        HarnessKind::Cursor => ("cursor", "Reload the window and review ~/.cursor/hooks.json in Cursor Settings."),
+        HarnessKind::Hermes => ("hermes", "Setup needs system Python 3 with PyYAML. Review ~/.hermes/config.yaml and the prompts when Hermes restarts."),
+    }
+}
+
+fn hook_request(harness: HarnessKind) -> HarnessConnectRequest {
+    HarnessConnectRequest { harness, enable_hooks: true, retire_legacy_local_orch: false }
+}
+
+fn hook_config_label(h: &HarnessStatus) -> &'static str {
+    match (h.hooks_configured, h.mcp_configured) {
+        (true, true) => "MCP + hooks found",
+        (true, false) => "MCP missing",
+        (false, true) => "Hooks missing",
+        (false, false) => "MCP + hooks missing",
+    }
+}
+
+const GENERIC_HOOK_BODY: &str = r#"{"orchestrator":"MyAgent","session_id":"SESSION_ID","workspace":"PROJECT","event":"tool_start","task":"Read"}"#;
+
+fn copy_hook(ui: &mut Ui, label: &str, text: &str) {
+    if rfc_action_button(ui, label, None, 90.0, true, false) {
+        ui.ctx.copy_text(text.to_string());
+        ui.ctx.toast(Some(Icon::Copy), "Copied to clipboard".to_string());
+    }
+}
+
+fn draw_agent_activity(
+    ui: &mut Ui,
+    live: &LiveDataState,
+    gateway_base_url: &str,
+    pending_cmds: &mut Vec<ClientCommand>,
+) {
+    let base = gateway_base_url.trim_end_matches('/');
+    let caption = |ui: &mut Ui, text: &str, color| {
+        ui.styled_text(text, TextStyle::new(11.0), color);
+    };
+    rfc_section(ui, "Agent activity", |ui| {
+        caption(ui, "Choose Configure to write MCP and hook settings on the daemon’s machine. Hooks can forward prompts and tool data.", TEXT_SECONDARY);
+        caption(ui, "Status reflects configuration files only. Review hooks in the agent, then ask it to read a file and watch Swarm.", TEXT_MUTED);
+        if live.harnesses.is_empty() {
+            caption(ui, "Native hook status unavailable. Check your connection to murmurd.", DOT_WARN);
+        }
+        for h in &live.harnesses {
+            ui.space(6.0);
+            draw_rfc_divider(ui);
+            let (route, next) = hook_setup(h.kind);
+            let configured = h.hooks_configured && h.mcp_configured;
+            let color = if !h.installed { DOT_IDLE } else if configured { SEMANTIC_TEAL } else { DOT_WARN };
+            let label = hook_config_label(h);
+            let wide = ui.available_width() >= 540.0;
+            let actions = |ui: &mut Ui| {
+                ui.spacing = 8.0;
+                if wide {
+                    draw_rfc_pill(ui, label, Some(color), false);
+                }
+                copy_hook(ui, "Copy URL", &format!("{base}/api/v1/hooks/{route}"));
+                let button = if configured { "Reconfigure" } else { "Configure" };
+                if rfc_action_button(ui, button, None, 102.0, true, h.installed && !configured) {
+                    pending_cmds.push(ClientCommand::ConnectHarness(hook_request(h.kind)));
+                }
+            };
+            if ui.available_width() < 365.0 {
+                caption(ui, &h.display_name, TEXT_PRIMARY);
+                ui.horizontal(actions);
+            } else {
+                draw_setting_control_row(
+                    ui, &format!("hooks_{}", h.kind.as_str()), Icon::Link, color,
+                    &h.display_name, if wide { 370.0 } else { 200.0 }, actions,
+                );
+            }
+            if !wide {
+                caption(ui, label, color);
+            }
+            if !h.installed {
+                caption(ui, "App not detected. Check the installation on the daemon’s machine.", TEXT_MUTED);
+            }
+            let hint = if h.detail.trim().is_empty() { next } else { h.detail.as_str() };
+            caption(ui, hint, TEXT_SECONDARY);
+        }
+        if let Some(msg) = live.harness_connect_msg.as_deref().filter(|msg| !msg.trim().is_empty()) {
+            ui.space(4.0);
+            caption(ui, msg, TEXT_SECONDARY);
+        }
+        ui.space(6.0);
+        draw_rfc_divider(ui);
+        ui.space(6.0);
+        ui.styled_text("ACP agents", TextStyle::new(12.0).weight(Weight::Semibold), TEXT_PRIMARY);
+        caption(ui, "Enable Agent Control in Models. In Swarm → Chat, select an installed adapter and the project folder. Use All for installation hints.", TEXT_SECONDARY);
+        let adapters = live.agents.harnesses.iter().filter(|h| h.installed)
+            .map(|h| h.name.as_str()).collect::<Vec<_>>();
+        if !adapters.is_empty() {
+            caption(ui, &format!("Detected or configured · {}", adapters.join(", ")), SEMANTIC_TEAL);
+        }
+        caption(ui, "For another local ACP agent, set custom_acp_command in Murmur’s config.toml, restart murmurd and choose Custom ACP.", TEXT_MUTED);
+        ui.space(6.0);
+        draw_rfc_divider(ui);
+        ui.space(6.0);
+        ui.styled_text("Other apps and scripts", TextStyle::new(12.0).weight(Weight::Semibold), TEXT_PRIMARY);
+        caption(ui, "POST JSON from a real event handler. Replace the sample agent, session, workspace and tool. Use stop when the turn ends. Omit private data.", TEXT_SECONDARY);
+        let url = format!("{base}/api/v1/hooks/generic");
+        ui.styled_text(&url, TextStyle::new(11.0).mono(), TEXT_MUTED);
+        ui.horizontal(|ui| {
+            ui.spacing = 8.0;
+            copy_hook(ui, "Copy URL", &url);
+            copy_hook(ui, "Copy JSON", GENERIC_HOOK_BODY);
+        });
+    });
+}
+
 fn draw_sdk_connect_section(
     ui: &mut Ui,
     state: &mut ModelsSettingsState,
     gateway_base_url: &str,
     snippets: &[SdkConnectSnippet],
-    harnesses: &[HarnessStatus],
-    connect_msg: Option<&str>,
-    pending_cmds: &mut Vec<ClientCommand>,
 ) {
     rfc_card(ui, |ui| {
         let avail_w = ui.available_width();
@@ -2198,78 +2307,6 @@ fn draw_sdk_connect_section(
             TextStyle::new(11.0),
             TEXT_MUTED,
         );
-        if !harnesses.is_empty() {
-            ui.space(6.0);
-            ui.styled_text(
-                "DETECTED HARNESSES",
-                TextStyle::new(9.5).weight(Weight::Semibold).mono(),
-                TEXT_MUTED,
-            );
-            ui.space(4.0);
-            for (hidx, h) in harnesses.iter().enumerate() {
-                if hidx > 0 {
-                    draw_rfc_divider(ui);
-                }
-                let configured = h.mcp_configured && h.hooks_configured;
-                let (h_txt, h_dot, h_strong, btn_lbl, btn_primary) = if h.installed && configured {
-                    ("Connected", DOT_OK, true, "Reconnect", false)
-                } else if h.installed {
-                    ("Installed", SEMANTIC_AMBER, false, "Connect", true)
-                } else if h.mcp_configured || h.hooks_configured {
-                    ("Config only · CLI missing", DOT_IDLE, false, "Re-apply", false)
-                } else {
-                    ("Not installed", DOT_IDLE, false, "Pre-config", false)
-                };
-                let pill_w = ui
-                    .layout_text(h_txt, &TextStyle::new(10.0).weight(Weight::Medium).mono())
-                    .size
-                    .x
-                    + 26.0;
-                let btn_w = 96.0;
-                let ctrl_w = pill_w + 8.0 + btn_w;
-                draw_setting_control_row(
-                    ui,
-                    &format!("harness_row_{hidx}"),
-                    Icon::Link,
-                    h_dot,
-                    &h.display_name,
-                    ctrl_w,
-                    |ui| {
-                        ui.spacing = 0.0;
-                        draw_rfc_pill(ui, h_txt, Some(h_dot), h_strong);
-                        ui.space(8.0);
-                        if rfc_action_button(
-                            ui,
-                            btn_lbl,
-                            Some(if h.installed && configured {
-                                DOT_OK
-                            } else if h.installed {
-                                SEMANTIC_TEAL
-                            } else {
-                                DOT_IDLE
-                            }),
-                            btn_w,
-                            true,
-                            btn_primary,
-                        ) {
-                            pending_cmds.push(ClientCommand::ConnectHarness(
-                                HarnessConnectRequest {
-                                    harness: h.kind,
-                                    enable_hooks: true,
-                                    retire_legacy_local_orch: h.kind == HarnessKind::Antigravity,
-                                },
-                            ));
-                        }
-                    },
-                );
-            }
-            if let Some(msg) = connect_msg
-                && !msg.trim().is_empty()
-            {
-                ui.space(4.0);
-                ui.styled_text(msg, TextStyle::new(10.5), DOT_OK);
-            }
-        }
         ui.space(4.0);
         draw_rfc_divider(ui);
 
@@ -2609,6 +2646,24 @@ mod tests {
     use rust_glass::input::Event;
 
     use super::*;
+
+    #[test]
+    fn activity_setup_targets_native_routes_and_preserves_other_integrations() {
+        let routes = HarnessKind::ALL.map(|kind| {
+            let req = hook_request(kind);
+            assert_eq!(req.harness, kind);
+            assert!(req.enable_hooks && !req.retire_legacy_local_orch);
+            let (route, hint) = hook_setup(kind);
+            assert!(!hint.is_empty());
+            route
+        });
+        assert_eq!(routes, ["antigravity", "claude-code", "kimi", "codex", "cursor", "hermes"]);
+        let body: serde_json::Value = serde_json::from_str(GENERIC_HOOK_BODY).unwrap();
+        assert_eq!(body["event"], "tool_start");
+        for field in ["orchestrator", "session_id", "workspace", "task"] {
+            assert!(body[field].is_string());
+        }
+    }
 
     #[test]
     fn default_state_and_protocol_index_roundtrip() {

@@ -2063,7 +2063,7 @@ pub(super) fn draw_spark_inspector_body(
         return;
     };
 
-    let col = sp.kind.accent_color();
+    let col = graph.spark_color(&sp.anchor, sp.kind);
     ui.styled_text(
         &sp.label,
         TextStyle::new(17.0).weight(Weight::Bold),

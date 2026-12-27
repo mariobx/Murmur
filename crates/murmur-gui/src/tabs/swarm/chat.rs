@@ -8,6 +8,10 @@ use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
 use super::*;
 use crate::agents::{Access, AgentCommand, AgentView, ChatLine};
 
+mod picker;
+mod live;
+use self::live::{unique_path, slash_name, draw_external};
+
 const SCROLL: &str = "swarm_chat_scroll";
 
 /// What the user typed and chose in the Chat view.
@@ -26,6 +30,10 @@ pub(super) struct ChatState {
     /// Approve everything the next agent asks. Off again after each start.
     approve_all: bool,
     draft: String,
+    drafts: std::collections::HashMap<String, String>,
+    picker: picker::Picker,
+    queueing: Option<(String, u64, String)>,
+    poll: Option<web_time::Instant>,
     /// The node the view was last drawn for.
     core: String,
     /// The agent on view, or `None` to start another.
@@ -59,10 +67,13 @@ impl std::fmt::Debug for ChatState {
 
 impl ChatState {
     fn show_agent(&mut self, agent: Option<String>) {
+        if let Some(key) = self.agent.take() {
+            self.drafts.insert(key, std::mem::take(&mut self.draft));
+        }
+        self.draft = agent.as_ref().and_then(|id| self.drafts.remove(id)).unwrap_or_default();
         self.agent = agent;
         self.ending = None;
         self.scrolled_up = false;
-        self.draft.clear();
         self.answers = AnswerState::default();
         self.seen_request = None;
         self.allowed_open = false;
@@ -76,23 +87,22 @@ impl ChatState {
             self.started.clone_from(&live.agents.started);
             if let Some(id) = self.started.clone().filter(has) {
                 self.core = core_key.to_string();
-                self.show_agent(Some(id));
+                let agent = agents.iter().find(|a| a.id == id).unwrap();
+                self.folder.clone_from(&agent.folder);
+                self.harness = resolve_core_harness(&agent.node, &live.agents.harnesses);
+                self.choose(Some(id));
                 return;
             }
         }
         let switched_core = self.core != core_key;
-        if switched_core || self.agent.as_ref().is_some_and(|id| !has(id)) {
+        if switched_core || self.agent.as_ref().is_some_and(|id| !id.starts_with("live:") && !has(id)) {
             self.core = core_key.to_string();
-            let here = agents.iter().find(|a| SwarmGraph::normalize_orch_key(&a.node) == core_key);
-            self.show_agent(here.map(|agent| agent.id.clone()));
-            if switched_core {
-                if let Some(folder) = resolve_core_folder(core_key, live) {
-                    self.folder = folder;
-                }
-                if let Some(h) = resolve_core_harness(core_key, &live.agents.harnesses) {
-                    self.harness = Some(h);
-                }
-            }
+            self.folder = resolve_core_folder(core_key, live).unwrap_or_default();
+            self.harness = resolve_core_harness(core_key, &live.agents.harnesses);
+            self.poll = None;
+            let mut here = agents.iter().filter(|a| SwarmGraph::normalize_orch_key(&a.node) == core_key && a.folder == self.folder);
+            let only = here.next().filter(|_| here.next().is_none() && self.harness.is_none());
+            self.show_agent(only.map(|a| a.id.clone()));
         }
         if self.folder.trim().is_empty()
             && !self.typing
@@ -109,107 +119,20 @@ impl ChatState {
 }
 
 fn resolve_core_folder(core_key: &str, live: &LiveDataState) -> Option<String> {
-    // 1. Direct full path captured on the matching orchestrator core.
-    let mut ws_basename: Option<&str> = None;
-    for orch in live
-        .swarm_orchestrators
-        .iter()
-        .chain(std::iter::once(&live.swarm_orchestrator))
-    {
-        if SwarmGraph::normalize_orch_key(&orch.name) == core_key {
-            if let Some(p) = orch.workspace_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            {
-                return Some(p.to_string());
-            }
-            if ws_basename.is_none() {
-                ws_basename = orch.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty());
-            }
-        }
-    }
-    // 2. Full path from a scheduled/external task belonging to this orchestrator.
-    for task in &live.scheduled_tasks {
-        if SwarmGraph::normalize_orch_key(&task.orchestrator) == core_key
-            && let Some(ws) = task.workspace.as_deref().map(str::trim)
-            && (ws.starts_with('/') || ws.get(1..3) == Some(":\\") || ws.get(1..3) == Some(":/"))
-        {
-            return Some(ws.to_string());
-        }
-    }
-    // 3. Running ACP agent on this core.
-    if let Some(agent) = live
-        .agents
-        .agents
-        .iter()
-        .find(|a| SwarmGraph::normalize_orch_key(&a.node) == core_key)
-        && !agent.folder.trim().is_empty()
-    {
-        return Some(agent.folder.clone());
-    }
-    // 4. Desktop fallback from workspace basename (e.g. "Murmur" -> ~/Work/Murmur or cwd).
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let parsed = core_key.split_once('·').map(|(_, ws)| ws.trim());
-        let name = ws_basename.or(parsed).filter(|s| !s.is_empty())?;
-        if let Ok(cwd) = std::env::current_dir()
-            && cwd
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-        {
-            return Some(cwd.display().to_string());
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let home = std::path::PathBuf::from(home);
-            for base in [home.join("Work"), home.join("Projects"), home.join("code"), home] {
-                if let Ok(entries) = std::fs::read_dir(&base) {
-                    for entry in entries.flatten() {
-                        if entry.path().is_dir()
-                            && entry
-                                .file_name()
-                                .to_str()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                        {
-                            return Some(entry.path().display().to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = ws_basename;
-    }
-    None
+    let same = |name: &str| SwarmGraph::normalize_orch_key(name) == core_key;
+    let cores = live.swarm_orchestrators.iter().chain(std::iter::once(&live.swarm_orchestrator))
+        .filter(|o| same(&o.name)).filter_map(|o| o.workspace_path.as_deref());
+    let tasks = live.scheduled_tasks.iter().filter(|t| same(&t.orchestrator)).filter_map(|t| t.workspace.as_deref());
+    let agents = live.agents.agents.iter().filter(|a| same(&a.node)).map(|a| a.folder.as_str());
+    unique_path(cores.chain(tasks).chain(agents))
 }
 
-fn resolve_core_harness(
-    core_key: &str,
-    harnesses: &[crate::agents::HarnessOption],
-) -> Option<String> {
-    if harnesses.is_empty() {
-        return None;
-    }
-    let prefix = core_key
-        .split_once('·')
-        .map_or(core_key, |(h, _)| h)
-        .trim()
-        .to_ascii_lowercase();
-    // Prefer an installed harness matching the clicked orchestrator's vendor/name.
-    if let Some(matched) = harnesses.iter().find(|h| {
-        h.installed
-            && (h.id.eq_ignore_ascii_case(&prefix)
-                || h.name.to_ascii_lowercase().contains(&prefix)
-                || (!prefix.is_empty() && prefix.contains(&h.id.to_ascii_lowercase())))
-    }) {
-        return Some(matched.id.clone());
-    }
-    // Otherwise pick the first installed harness in neutral registry order (claude-code is last).
-    harnesses
-        .iter()
-        .find(|h| h.installed)
-        .or_else(|| harnesses.first())
-        .map(|h| h.id.clone())
+fn resolve_core_harness(core_key: &str, harnesses: &[crate::agents::HarnessOption]) -> Option<String> {
+    let vendor = murmur_core::normalize_harness_name(core_key.split('·').next()?.trim());
+    harnesses.iter().find(|h| {
+        [h.name.as_str(), h.id.as_str()].into_iter().any(|name|
+            murmur_core::normalize_harness_name(name).eq_ignore_ascii_case(&vendor))
+    }).map(|h| h.id.clone())
 }
 
 /// The switch between the node's details and its chat.
@@ -253,7 +176,17 @@ pub(super) fn draw_chat(
     }
     chat.follow(core_key, live);
 
+    let poll = chat.poll_live(live);
+    let picking = chat.harness.as_deref().is_some_and(|h|
+        !live.agents.harnesses.is_empty() && !chat.folder.is_empty()
+            && !chat.picker.starting_new(&chat.folder, h));
+    if picking {
+        ui.styled_text(&truncate_chars(&chat.folder, 56), small(10.5), TEXT_MUTED);
+    }
     draw_agent_picker(ui, chat, live);
+    if chat.same_scope(live) && let Some(msg) = &live.agents.live.notice {
+        ui.styled_text(msg, small(10.5), TEXT_MUTED);
+    }
     if live.agents.lost {
         draw_error(ui, "murmurd does not answer. Trying again…");
     }
@@ -279,12 +212,21 @@ pub(super) fn draw_chat(
                 command = command.or(Some(AgentCommand::Show(agent.id.clone())));
             }
         }
+        None if chat.agent.as_deref().is_some_and(|id| id.starts_with("live:")) => {
+            draw_external(ui, chat, live, &mut command);
+        }
+        None if picking && (!chat.same_scope(live) || !live.agents.live.complete) => {
+            ui.styled_text("Checking for open chats…", small(11.0), TEXT_MUTED);
+        }
+        None if picking && !chat.candidates(live).is_empty() => {
+            ui.styled_text("Select a chat above, or choose New / Saved.", small(11.0), TEXT_SECONDARY);
+        }
         None => {
             draw_start(ui, chat, live, &mut command);
             draw_saved_chats(ui, chat, live, &mut command);
         }
     }
-    command
+    command.or(poll)
 }
 
 pub(super) fn small(size: f32) -> TextStyle {
@@ -333,11 +275,8 @@ fn draw_sign_in(
 /// One pill per agent. Nodes of idle agents fade from the swarm, so this lists them all.
 fn draw_agent_picker(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataState) {
     const GAP: f32 = 6.0;
-    let mut pills = vec![(None, "New agent".to_string(), None)];
-    pills.extend(live.agents.agents.iter().map(|agent| {
-        let folder = agent.folder.rsplit(['/', '\\']).next().unwrap_or_default();
-        (Some(agent.id.clone()), truncate_chars(folder, 18), Some(agent_status(agent).1))
-    }));
+    let mut pills = vec![(None, "New / Saved".to_string(), None)];
+    pills.extend(chat.candidates(live).into_iter().map(|(id, label, color)| (Some(id), label, Some(color))));
     let style = small(10.5).weight(Weight::Semibold).mono();
     let width = |ui: &mut Ui, label: &str| ui.layout_text(label, &style).size.x + 32.0;
     let mut rows: Vec<Vec<_>> = vec![Vec::new()];
@@ -357,8 +296,11 @@ fn draw_agent_picker(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataState) {
         ui.horizontal(|ui| {
             ui.spacing = GAP;
             for (id, label, dot, w) in row {
-                if swarm_compact_pill_btn(ui, &label, w, chat.agent == id, dot) && chat.agent != id {
-                    chat.show_agent(id);
+                let active = if id.is_some() { chat.agent == id } else {
+                    chat.agent.is_none() && (chat.harness.is_none() || chat.picker.starting_new(&chat.folder, chat.harness.as_deref().unwrap_or_default()))
+                };
+                if swarm_compact_pill_btn(ui, &label, w, active, dot) && (chat.agent != id || id.is_none()) {
+                    chat.choose(id);
                 }
             }
         });
@@ -420,7 +362,7 @@ fn draw_start(
     command: &mut Option<AgentCommand>,
 ) {
     draw_recessed_card(ui, |ui| {
-        eyebrow(ui, "START AGENT", TEXT_MUTED);
+        eyebrow(ui, "START A SEPARATE CHAT", TEXT_MUTED);
         // Murmur can only make Claude Code ask.
         let (about, color) = if chat.approve_all {
             ("It runs commands and changes files without asking you.", SEMANTIC_AMBER)
@@ -462,6 +404,7 @@ fn draw_start(
                         let pill_w = ((ui.available_width() - 8.0) / row.len() as f32).clamp(68.0, 118.0);
                         if swarm_compact_pill_btn(ui, &h.name, pill_w, active, dot) {
                             chat.harness = Some(h.id.clone());
+                            chat.choose(None);
                         }
                     }
                 });
@@ -718,7 +661,6 @@ fn draw_composer(
         }
     }
     ui.space(8.0);
-    let ready = !agent.ended && !agent.working && !agent.sending && !chat.draft.trim().is_empty();
     let shift = ui.ctx.input.modifiers.shift;
     // Enter sends and Shift+Enter starts a new line. The field would take both as a new line.
     let enter = chat.typing_message && !shift && ui.ctx.input.take_key(Key::Enter);
@@ -730,6 +672,19 @@ fn draw_composer(
     let field = TextEdit::new(&mut chat.draft).hint(hint).rows(3).width(width);
     chat.typing_message = ui.add(field).focused;
     chat.typing |= chat.typing_message;
+    let name = slash_name(&chat.draft);
+    let supported = name.is_none_or(|name| agent.commands.iter().any(|cmd| cmd.name == name));
+    if !supported {
+        ui.styled_text("Run this command in the agent’s terminal or IDE. Draft kept.", small(10.5), SEMANTIC_AMBER);
+    }
+    if chat.draft.trim_start().starts_with('/') {
+        let prefix = name.unwrap_or_default();
+        for cmd in agent.commands.iter().filter(|c| c.name.starts_with(prefix)).take(3) {
+            let label = format!("/{}  {}", cmd.name, truncate_chars(&cmd.description, 34));
+            ui.styled_text(&label, small(10.5), TEXT_SECONDARY);
+        }
+    }
+    let ready = supported && !agent.ended && !agent.working && !agent.sending && !chat.draft.trim().is_empty();
     ui.space(8.0);
 
     ui.horizontal(|ui| {
@@ -1106,5 +1061,38 @@ mod tests {
     fn a_half_typed_token_is_not_printed() {
         let chat = ChatState { token: "secret".into(), ..Default::default() };
         assert!(!format!("{chat:?}").contains("secret"));
+    }
+}
+
+#[cfg(test)]
+mod live_chat_tests {
+    use super::*;
+    use crate::agents::{HarnessOption, LiveChats};
+
+    #[test]
+    fn discovery_pins_only_the_project_chat_and_keeps_a_draft_across_server_replacement() {
+        let mut state = LiveDataState::default();
+        let mut chat = ChatState::default();
+        state.agents.harnesses.push(HarnessOption {
+            id: "codex".into(), name: "Codex CLI".into(), installed: true, vendor: "OpenAI".into(), install_hint: String::new()
+        });
+        state.swarm_orchestrator = SwarmOrchestratorState { name:"Codex · site".into(), workspace_path:Some("/one/site".into()), ..Default::default() };
+        chat.follow("codex · site", &state);
+        assert_eq!(chat.folder, "/one/site");
+        let mut view = LiveChats { harness:"codex".into(), folder:"/one/site".into(), instance:Some("server1".into()), complete:true, ..Default::default() };
+        view.threads = serde_json::from_value(serde_json::json!([{"id":"one","title":"Project","status":"active","folder":"/one/site"}])).unwrap();
+        state.agents.live = view;
+        assert!(matches!(chat.poll_live(&state), Some(AgentCommand::Live { id:Some(id), text:None, .. }) if id=="one"));
+        chat.draft = "keep this draft".into();
+        state.agents.live.instance = Some("server2".into());
+        assert!(chat.live_id(&state).is_none());
+        assert_eq!(chat.draft, "keep this draft");
+        chat.choose(Some("live:server2:one".into()));
+        assert!(chat.draft.is_empty());
+        chat.choose(Some("live:server1:one".into()));
+        assert_eq!(chat.draft, "keep this draft");
+        state.agents.agents.push(AgentView { id:"other".into(), node:"Codex · site".into(), folder:"/two/site".into(), ..Default::default() });
+        assert_eq!(resolve_core_folder("codex · site", &state), None);
+        assert_eq!(chat.candidates(&state).len(), 1);
     }
 }

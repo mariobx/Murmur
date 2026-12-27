@@ -28,9 +28,8 @@ const FALLBACK_RESCHEDULE_MS: i64 = 300_000;
 
 /// Spawn the background native task runner loop.
 ///
-/// Wakes every 2 seconds, checks global pause, marks due native tasks as
-/// `Running` before spawning to prevent duplicate concurrent executions, and
-/// dispatches each via [`execute_task_now`].
+/// Wakes every 2 seconds, checks global pause and dispatches each job.
+/// The worker revalidates the schedule under the same lock as deletion.
 pub fn spawn_task_runner_task(
     state: Arc<DaemonState>,
     mut shutdown: watch::Receiver<bool>,
@@ -62,15 +61,10 @@ pub fn spawn_task_runner_task(
                         })
                         .collect();
 
-                    for mut task in due {
-                        task.state = TaskOrbState::Running;
-                        task.updated_at_ms = now_ms;
-                        state.upsert_scheduled_task(&task, true);
-
-                        let task_state = Arc::clone(&state);
-                        let task_id = task.id.clone();
+                    for task in due {
+                        let state = Arc::clone(&state);
                         tokio::spawn(async move {
-                            let _ = execute_task_now(task_state, &task_id).await;
+                            let _ = execute_task(state, &task.id, true).await;
                         });
                     }
                 }
@@ -84,49 +78,60 @@ pub async fn execute_task_now(
     state: Arc<DaemonState>,
     task_id: &str,
 ) -> Result<ScheduledTaskRecord, String> {
-    let mut task = state
-        .get_task(task_id)
-        .ok_or_else(|| "task not found".to_string())?;
-    if task.is_external {
-        return Err("cannot execute external hook-observed task".to_string());
-    }
+    execute_task(state, task_id, false).await
+}
 
-    let now_ms = now_epoch_ms();
-    task.state = TaskOrbState::Running;
-    task.run_count = task.run_count.saturating_add(1);
-    task.last_run_at_ms = Some(now_ms);
-    task.updated_at_ms = now_ms;
-    state.upsert_scheduled_task(&task, true);
-
-    let cwd = resolve_task_cwd(task.workspace.as_deref())?;
-    let run_timeout = Duration::from_secs(task.timeout_secs.clamp(5, 1800));
-
-    let (ok, output) = if task.trigger_kind == TaskTriggerKind::ConditionCheck {
-        let check_cmd = task.check_cmd.as_deref().unwrap_or_default().trim();
-        let (check_ok, check_out) = run_shell_command(check_cmd, &cwd, run_timeout).await;
-        if is_clean_condition_check(check_ok, &check_out, task.check_match_pattern.as_deref()) {
-            let msg = if check_out.trim().is_empty() {
-                "clean check (no action needed)".to_string()
-            } else {
-                check_out
-            };
-            (true, msg)
-        } else {
-            run_task_action(&state, &task, &cwd, run_timeout, Some(&check_out)).await
+async fn execute_task(
+    state: Arc<DaemonState>,
+    task_id: &str,
+    due_only: bool,
+) -> Result<ScheduledTaskRecord, String> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (mut task, cwd) = {
+        let mut runs = state.task_runs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut task = state.get_task(task_id).ok_or("task not found")?;
+        if task.is_external {
+            return Err("cannot execute external hook-observed task".to_string());
         }
-    } else {
-        run_task_action(&state, &task, &cwd, run_timeout, None).await
+        let now = now_epoch_ms();
+        if task.state == TaskOrbState::Killed || runs.contains_key(task_id) {
+            return Err("task stopped or already running".into());
+        }
+        if due_only && (state.tasks_global_paused() || task.state != TaskOrbState::Armed
+            || task.next_run_at_ms.is_none_or(|due| due > now))
+        {
+            return Err("task is no longer due".into());
+        }
+        let cwd = resolve_task_cwd(task.workspace.as_deref())?;
+        runs.insert(task_id.to_owned(), cancel.clone());
+        task.state = TaskOrbState::Running;
+        task.run_count = task.run_count.saturating_add(1);
+        task.last_run_at_ms = Some(now);
+        task.updated_at_ms = now;
+        state.upsert_scheduled_task(&task, true);
+        (task, cwd)
     };
 
+    // Dropping the command future also drops its process-group guard on Unix.
+    let (ok, output) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("task cancelled".into()),
+        result = execute_action(&state, &task, &cwd) => result,
+    };
+
+    let mut runs = state.task_runs.lock().unwrap_or_else(|e| e.into_inner());
+    if cancel.is_cancelled() {
+        return Err("task cancelled".into());
+    }
+    runs.remove(task_id);
+    let latest = state.get_task(task_id).ok_or("task deleted")?;
     let finish_ms = now_epoch_ms();
     task.last_ok = Some(ok);
     task.last_output = truncate_utf8(&output, OUTPUT_TRUNCATE_BYTES);
     task.updated_at_ms = finish_ms;
 
     // Reload current state so an external Pause/Kill during execution is respected.
-    if let Some(latest) = state.get_task(&task.id)
-        && matches!(latest.state, TaskOrbState::Killed | TaskOrbState::Paused)
-    {
+    if matches!(latest.state, TaskOrbState::Killed | TaskOrbState::Paused) {
         task.state = latest.state;
         task.next_run_at_ms = latest.next_run_at_ms;
     } else if !task.ephemeral_oneshot {
@@ -150,6 +155,31 @@ pub async fn execute_task_now(
 
     state.upsert_scheduled_task(&task, false);
     Ok(task)
+}
+
+async fn execute_action(
+    state: &Arc<DaemonState>,
+    task: &ScheduledTaskRecord,
+    cwd: &Path,
+) -> (bool, String) {
+    let run_timeout = Duration::from_secs(task.timeout_secs.clamp(5, 1800));
+
+    if task.trigger_kind == TaskTriggerKind::ConditionCheck {
+        let check_cmd = task.check_cmd.as_deref().unwrap_or_default().trim();
+        let (check_ok, check_out) = run_shell_command(check_cmd, cwd, run_timeout).await;
+        if is_clean_condition_check(check_ok, &check_out, task.check_match_pattern.as_deref()) {
+            let msg = if check_out.trim().is_empty() {
+                "clean check (no action needed)".to_string()
+            } else {
+                check_out
+            };
+            (true, msg)
+        } else {
+            run_task_action(state, task, cwd, run_timeout, Some(&check_out)).await
+        }
+    } else {
+        run_task_action(state, task, cwd, run_timeout, None).await
+    }
 }
 
 fn resolve_task_cwd(workspace: Option<&str>) -> Result<PathBuf, String> {
@@ -312,6 +342,74 @@ async fn run_model_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    async fn cancel_running_cron(delete: bool) {
+        use murmur_core::{AppConfig, TelemetryCollector, TelemetryStore};
+        use tokio::time::{sleep, timeout};
+
+        let dir = tempfile::tempdir().unwrap();
+        // The workspace resolver walks up to the enclosing Git root, even under a
+        // sandbox that exposes /tmp/.git. Keep shell marker files inside this test.
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let state = Arc::new(DaemonState::new(
+            AppConfig::default(),
+            TelemetryStore::open_in_memory().unwrap(),
+            TelemetryCollector::new(),
+        ));
+        let task = ScheduledTaskRecord {
+            id: "cancel-cron".into(),
+            name: "test cancellation".into(),
+            workspace: Some(dir.path().display().to_string()),
+            command: Some("(touch started; sleep 0.5; touch escaped) & wait".into()),
+            cron_expr: Some("*/5 * * * *".into()),
+            next_run_at_ms: Some(now_epoch_ms() - 1),
+            ..Default::default()
+        };
+        state.upsert_scheduled_task(&task, false);
+        let worker = tokio::spawn(execute_task(state.clone(), "cancel-cron", true));
+        // Wait for a real descendant to start, so this exercises cancellation during the action.
+        timeout(Duration::from_secs(5), async {
+            while !dir.path().join("started").exists() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("shell child started");
+        assert_eq!(state.get_task(&task.id).unwrap().state, TaskOrbState::Running);
+        assert!(execute_task_now(state.clone(), &task.id).await.is_err());
+
+        if delete {
+            assert!(state.delete_task(&task.id));
+        } else {
+            state.set_task_state(&task.id, TaskOrbState::Killed).unwrap();
+        }
+        let result = timeout(Duration::from_secs(2), worker)
+            .await.expect("worker stopped").expect("worker joined");
+        assert_eq!(result.unwrap_err(), "task cancelled");
+        assert!(state.task_runs.lock().unwrap().is_empty());
+        sleep(Duration::from_millis(600)).await;
+        assert!(!dir.path().join("escaped").exists(), "shell child outlived cancellation");
+        assert!(execute_task(state.clone(), &task.id, true).await.is_err());
+        if delete {
+            assert!(state.get_task(&task.id).is_none(), "cancelled run recreated a deleted task");
+        } else {
+            let stopped = state.get_task(&task.id).unwrap();
+            assert_eq!(stopped.state, TaskOrbState::Killed);
+            assert_eq!(stopped.run_count, 1);
+            assert!(stopped.next_run_at_ms.is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleting_running_cron_stops_its_children_and_never_recreates_the_task() {
+        cancel_running_cron(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn killing_running_cron_stops_its_children_and_never_rearms_the_task() {
+        cancel_running_cron(false).await;
+    }
 
     #[tokio::test]
     async fn test_run_shell_command_pass_fail_and_empty() {

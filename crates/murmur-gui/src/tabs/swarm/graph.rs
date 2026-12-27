@@ -24,6 +24,8 @@ pub(super) struct SwarmGraph {
     pub(super) task_orbs: BTreeMap<String, TaskOrbNode>,
     pub(super) flint_particles: Vec<FlintParticle>,
     pub(super) flint_flashes: Vec<FlintStrikeFlash>,
+    // Use the same solved position as the tether, including any overlap displacement.
+    pending_strikes: Vec<(String, SparkKind, u64)>,
     pub(super) wire_anims: HashMap<String, WireAnimState>,
     pub(super) node_color_map: HashMap<String, Color>,
     pub(super) fleet_tps_history: VecDeque<f32>,
@@ -53,6 +55,7 @@ impl Default for SwarmGraph {
             task_orbs: BTreeMap::new(),
             flint_particles: Vec::new(),
             flint_flashes: Vec::new(),
+            pending_strikes: Vec::new(),
             wire_anims: HashMap::new(),
             node_color_map: HashMap::new(),
             fleet_tps_history: VecDeque::with_capacity(TPS_SPARKLINE_CAP),
@@ -80,6 +83,7 @@ impl SwarmGraph {
         self.task_orbs.clear();
         self.flint_particles.clear();
         self.flint_flashes.clear();
+        self.pending_strikes.clear();
         self.wire_anims.clear();
         self.node_color_map.clear();
         self.fleet_tps_history.clear();
@@ -609,6 +613,7 @@ impl SwarmGraph {
         self.task_orbs.insert(
             id,
             TaskOrbNode {
+                pending_strike: None,
                 task,
                 anchor,
                 pos: initial_pos,
@@ -626,8 +631,13 @@ impl SwarmGraph {
     pub(super) fn sync_tasks(&mut self, tasks: &[ScheduledTaskRecord]) {
         let live_ids: std::collections::HashSet<&str> =
             tasks.iter().map(|t| t.id.as_str()).collect();
-        self.task_orbs
-            .retain(|id, orb| !orb.task.ephemeral_oneshot || live_ids.contains(id.as_str()));
+        for (id, orb) in &mut self.task_orbs {
+            if !live_ids.contains(id.as_str()) {
+                // Same short exit as an explicit deletion, even while selected.
+                orb.task.state = TaskOrbState::Killed;
+                orb.heartbeat_t = 0.0;
+            }
+        }
         for task in tasks {
             // Do not materialize already-finished ephemeral one-shot commands on GUI open;
             // only update ones already visible on the live canvas or actively running/armed.
@@ -637,8 +647,9 @@ impl SwarmGraph {
             {
                 continue;
             }
-            let pulse = task.state == TaskOrbState::Running;
-            self.upsert_task_orb(task.clone(), pulse);
+            if self.task_orbs.get(&task.id).is_none_or(|orb| orb.task != *task) {
+                self.upsert_task_orb(task.clone(), false);
+            }
         }
         self.layout_task_orbs(true);
     }
@@ -793,7 +804,7 @@ impl SwarmGraph {
             if let Some(orb) = self.task_orbs.get_mut(&tid) {
                 let target = base_target + orb.user_offset;
                 orb.target_pos = target;
-                if immediate {
+                if immediate || orb.spawn_t == 0.0 {
                     orb.pos = target;
                 }
             }
@@ -920,6 +931,51 @@ impl SwarmGraph {
         }
     }
 
+    pub(super) fn spark_color(&self, anchor: &SparkAnchor, kind: SparkKind) -> Color {
+        let vendor = match anchor {
+            SparkAnchor::Core(key) => infer_orchestrator_brand(key).0.vendor_color(),
+            SparkAnchor::Pod(id) => self.pods.get(id).map(|pod| pod.color),
+            SparkAnchor::Petal(id) => self.runs.get(id)
+                .map(|r| self.lookup_node_color(&r.node, &r.model, r.backend)),
+        };
+        let accent = kind.accent_color();
+        let mix = if matches!(kind, SparkKind::VerifyPass | SparkKind::VerifyFail) { 0.22 } else { 0.42 };
+        vendor.map_or(accent, |color| accent.lerp(color, mix))
+    }
+
+    fn strike_after_layout(&mut self, id: String, kind: SparkKind, seed: u64) {
+        // Bound a single frame of rapid heartbeat updates.
+        if self.pending_strikes.len() == 32 { self.pending_strikes.remove(0); }
+        self.pending_strikes.push((id, kind, seed));
+    }
+
+    fn emit_pending_strikes(&mut self) {
+        let mut commands = Vec::new();
+        for orb in self.task_orbs.values_mut() {
+            let Some(kind) = orb.pending_strike.take() else { continue };
+            if orb.task.state == TaskOrbState::Killed { continue; }
+            let anchor = match &orb.anchor {
+                TaskOrbAnchor::Core(id) => SparkAnchor::Core(id.clone()),
+                TaskOrbAnchor::Pod(id) => SparkAnchor::Pod(id.clone()),
+                TaskOrbAnchor::Petal(id) => SparkAnchor::Petal(id.clone()),
+            };
+            commands.push((anchor, orb.pos, kind, orb.order_idx ^ orb.task.updated_at_ms as u64));
+        }
+        for (anchor, pos, kind, seed) in commands {
+            if self.spark_anchor_alive(&anchor) { self.emit_flint_burst(&anchor, pos, kind, seed); }
+        }
+        if self.pending_strikes.is_empty() { return; }
+        let mut pending = std::mem::take(&mut self.pending_strikes);
+        for (id, kind, seed) in pending.drain(..) {
+            if let Some(sp) = self.sparks.get(&id)
+                && self.spark_anchor_alive(&sp.anchor)
+            {
+                self.emit_flint_burst(&sp.anchor.clone(), sp.pos, kind, seed);
+            }
+        }
+        self.pending_strikes = pending;
+    }
+
     pub(super) fn emit_flint_burst(
         &mut self,
         anchor: &SparkAnchor,
@@ -936,13 +992,10 @@ impl SwarmGraph {
         };
         let (strike_pos, normal) =
             rounded_rect_rim_port(anchor_pos, anchor_size, anchor_radius, spark_target);
-        let base_ang = normal.y.atan2(normal.x);
+        let direction = spark_target - strike_pos;
+        let base_ang = direction.y.atan2(direction.x);
 
-        let accent = match kind {
-            SparkKind::VerifyPass => DOT_OK.lerp(Color::hex(0xFDE047), 0.65),
-            SparkKind::VerifyFail => DOT_BAD.lerp(Color::hex(0xFB923C), 0.45),
-            SparkKind::Tool => Color::hex(0xFDE047),
-        };
+        let accent = self.spark_color(anchor, kind);
 
         self.flint_flashes.push(FlintStrikeFlash {
             pos: strike_pos,
@@ -956,7 +1009,7 @@ impl SwarmGraph {
         }
 
         // Emit 22 incandescent flint-and-steel spark streaks fanning along the strike normal
-        const COUNT: usize = 22;
+        let count = if kind == SparkKind::Tool { 22 } else { 7 };
         let mut h = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
         let mut next_unit = || -> f32 {
             h ^= h >> 12;
@@ -966,8 +1019,8 @@ impl SwarmGraph {
             (v as f32) / 16_777_216.0
         };
 
-        for i in 0..COUNT {
-            let fan_frac = (i as f32 / (COUNT - 1) as f32) - 0.5;
+        for i in 0..count {
+            let fan_frac = (i as f32 / (count - 1) as f32) - 0.5;
             let jitter = (next_unit() - 0.5) * 0.28;
             let ang = base_ang + fan_frac * 1.95 + jitter;
             let speed = 155.0 + next_unit() * 245.0;
@@ -1017,17 +1070,15 @@ impl SwarmGraph {
             sp.ts_ms = ts_ms;
             sp.cooldown_elapsed = 0.0;
             sp.fade_t = 1.0;
-            let tpos = sp.target_pos;
             let ord = sp.order_idx ^ (ts_ms as u64);
-            self.emit_flint_burst(&anchor, tpos, kind, ord);
+            self.strike_after_layout(eid, kind, ord);
             return;
         }
 
         let order = self.alloc_order();
         let id = format!("spark-{order}");
         let anchor_pos = self.spark_anchor_pos(&anchor);
-        let init_pos = anchor_pos + vec2(0.0, -(self.spark_anchor_size(&anchor).y * 0.5 + 34.0));
-        self.emit_flint_burst(&anchor, init_pos, kind, order ^ (ts_ms as u64));
+        self.strike_after_layout(id.clone(), kind, order ^ (ts_ms as u64));
         self.sparks.insert(
             id.clone(),
             ToolSpark {
@@ -1037,8 +1088,8 @@ impl SwarmGraph {
                 detail,
                 kind,
                 ts_ms,
-                pos: init_pos,
-                target_pos: init_pos,
+                pos: anchor_pos,
+                target_pos: anchor_pos,
                 spawn_t: 0.0,
                 fade_t: 1.0,
                 cooldown_elapsed: 0.0,
@@ -1106,6 +1157,19 @@ impl SwarmGraph {
         } else {
             format!("{task_str} — {det_str}")
         };
+        let kind = activity_kind(task_str, det_str);
+        // A shell hook produces a card and a pulse for the same invocation. Strike the
+        // card conduit once, including when its final port is below the orchestrator.
+        if matches!(task_str.to_ascii_lowercase().as_str(),
+            "bash" | "exec" | "shell" | "terminal" | "exec_command" | "run_command" | "run_shell_command")
+            && let Some(orb) = self.task_orbs.values_mut().find(|orb|
+                orb.task.action_kind == murmur_core::TaskActionKind::Shell
+                && orb.task.last_run_at_ms == Some(ts_ms)
+                && Self::normalize_orch_key(&orb.task.orchestrator) == core_key)
+        {
+            if orb.pending_strike.is_some() { orb.pending_strike = Some(kind); }
+            return;
+        }
         let lower = combined.to_ascii_lowercase();
 
         // 1. Verify PASS / FAIL detection (anchors to matching active Pod, or owning Core fallback)
@@ -1120,7 +1184,7 @@ impl SwarmGraph {
                 || (lower.contains("attempt") && lower.contains("fail"))
                 || lower.contains("failed"));
 
-        if is_verify_pass || is_verify_fail {
+        if kind == SparkKind::Tool && (is_verify_pass || is_verify_fail) {
             let kind = if is_verify_pass {
                 SparkKind::VerifyPass
             } else {
@@ -1220,7 +1284,7 @@ impl SwarmGraph {
         } else {
             format_tool_spark_label(task_str)
         };
-        self.spawn_or_refresh_spark(anchor, SparkKind::Tool, label, combined, ts_ms);
+        self.spawn_or_refresh_spark(anchor, kind, label, combined, ts_ms);
     }
 
     pub(super) fn ingest_event(&mut self, event: &SwarmEvent, snapshot: Option<&DashboardSnapshot>) {
@@ -1624,6 +1688,7 @@ impl SwarmGraph {
                 wire.impact_triggered = false;
                 wire.flash_t = 0.7;
                 wire.flash_is_error = false;
+                wire.retry = attempt.is_some_and(|n| n > 1);
                 wire.prompt_packet = Some(PromptPacket {
                     t: 0.0,
                     speed: 0.95,
@@ -1738,14 +1803,15 @@ impl SwarmGraph {
                                 } else if fn_lower == "verify_fail" {
                                     (SparkKind::VerifyFail, "✗ verify".to_string())
                                 } else {
-                                    (SparkKind::Tool, format_tool_spark_label(&fn_name))
+                                    let args = text.split_once('(').map_or("", |(_, args)| args);
+                                    (activity_kind(&fn_name, args), format_tool_spark_label(&fn_name))
                                 };
                                 spark_spawn = Some((anchor, kind, label, detail_preview));
                             } else if let Some(sp) = self
                                 .sparks
                                 .values_mut()
-                                .rev()
-                                .find(|s| s.anchor == anchor && s.kind == SparkKind::Tool)
+                                .filter(|s| s.anchor == anchor && !matches!(s.kind, SparkKind::VerifyPass | SparkKind::VerifyFail))
+                                .max_by_key(|s| s.ts_ms)
                             {
                                 // Continuation argument chunk: enrich existing Pod/Petal spark
                                 // detail without spawning noisy JSON-fragment sparks!
@@ -1848,19 +1914,13 @@ impl SwarmGraph {
                     } else {
                         SparkAnchor::Pod(ep_id.clone())
                     };
-                    let tpos = self
-                        .sparks
-                        .values()
-                        .rev()
-                        .find(|s| s.anchor == anchor)
-                        .map(|s| s.pos)
-                        .unwrap_or_else(|| self.spark_anchor_pos(&anchor) + vec2(0.0, -70.0));
-                    let burst_kind = if *ok {
-                        SparkKind::VerifyPass
-                    } else {
-                        SparkKind::VerifyFail
-                    };
-                    self.emit_flint_burst(&anchor, tpos, burst_kind, (*ts_ms as u64) ^ 0x5A5A);
+                    if let Some(sp) = self.sparks.values()
+                        .filter(|s| s.anchor == anchor)
+                        .max_by_key(|s| (s.ts_ms, s.order_idx))
+                    {
+                        let kind = if *ok { SparkKind::VerifyPass } else { SparkKind::VerifyFail };
+                        self.strike_after_layout(sp.id.clone(), kind, (*ts_ms as u64) ^ 0x5A5A);
+                    }
                 }
             }
             SwarmEvent::TaskOrb {
@@ -1868,7 +1928,14 @@ impl SwarmGraph {
                 task,
                 heartbeat,
             } => {
+                let start = *heartbeat && task.state == TaskOrbState::Running
+                    && task.action_kind == murmur_core::TaskActionKind::Shell
+                    && self.task_orbs.get(&task.id).is_none_or(|old|
+                        old.task.last_run_at_ms != task.last_run_at_ms || old.task.run_count != task.run_count);
                 self.upsert_task_orb(task.as_ref().clone(), *heartbeat);
+                if start && let Some(orb) = self.task_orbs.get_mut(&task.id) {
+                    orb.pending_strike = Some(activity_kind("shell", task.command.as_deref().unwrap_or(&task.name)));
+                }
                 self.layout_task_orbs(false);
             }
         }
@@ -1940,6 +2007,7 @@ impl SwarmGraph {
                 w.travel_t = 1.0;
                 w.impact_triggered = true;
                 w.prompt_packet = None;
+                w.retry = false;
             }
         }
         for pod in self.pods.values_mut() {
@@ -2223,9 +2291,16 @@ impl SwarmGraph {
                     let cnt = core_spark_counts.entry(core_key.clone()).or_insert(0);
                     let slot = *cnt;
                     *cnt += 1;
+                    let x = (CORE_SIZE.x + SPARK_SIZE.x) * 0.5 + 26.0;
+                    let y = CORE_SIZE.y * 0.5 + 37.0;
                     let side = if slot.is_multiple_of(2) { -1.0 } else { 1.0 };
-                    let shift_x = ((slot / 2) as f32) * 116.0;
-                    core_pos + vec2(shift_x, side * (CORE_SIZE.y * 0.5 + 34.0))
+                    core_pos + match slot {
+                        0 | 1 => vec2(0.0, side * y),
+                        2 | 3 => vec2(side * x, 0.0),
+                        4 | 5 => vec2(side * x, -y),
+                        6 | 7 => vec2(side * x, y),
+                        _ => vec2(side * x, y * 0.5),
+                    }
                 }
                 SparkAnchor::Pod(ep_id) => {
                     let c = self.pods.get(ep_id).map(|p| p.target_pos).unwrap_or(Vec2::ZERO);
@@ -2463,6 +2538,7 @@ impl SwarmGraph {
             spark.pos = spark.target_pos;
         }
         self.layout_task_orbs(true);
+        self.emit_pending_strikes();
     }
 
     pub(super) fn seed_initial_particles_for_all_wires(&mut self) {
@@ -2770,6 +2846,7 @@ impl SwarmGraph {
             }
         }
         for sp in self.sparks.values_mut() {
+            if sp.spawn_t == 0.0 { sp.pos = sp.target_pos; }
             if sp.spawn_t < 1.0 {
                 sp.spawn_t = (sp.spawn_t + spawn_step).min(1.0);
                 needs_fast_repaint = true;
@@ -2954,6 +3031,9 @@ impl SwarmGraph {
                     }
                 } else {
                     sp.cooldown_elapsed += dt;
+                    if sp.cooldown_elapsed < 1.4 {
+                        needs_fast_repaint = true;
+                    }
                     let fade_start = SPARK_COOLDOWN_SECS - SPARK_FADE_SECS;
                     if sp.cooldown_elapsed >= SPARK_COOLDOWN_SECS {
                         expired_sparks.push(sid);
@@ -3038,6 +3118,7 @@ impl SwarmGraph {
                 }
             }
         }
+        self.emit_pending_strikes();
         for tid in expired_tasks {
             self.task_orbs.remove(&tid);
             if matches!(selection.as_ref(), Some(SwarmSelection::TaskOrb(id)) if id == &tid) {

@@ -3,8 +3,11 @@
 use murmur_core::{
     HarnessConnectRequest, HarnessConnectResponse, HarnessKind, HarnessStatus,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+mod hermes;
 
 const MCP_URL: &str = "http://127.0.0.1:PORT/mcp";
 const ANTIGRAVITY_HOOK: &str = "/api/v1/hooks/antigravity";
@@ -26,24 +29,9 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str::<Value>(&text).ok()
 }
 
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-fn write_json_atomic(path: &Path, value: &Value) -> std::io::Result<()> {
-    let contents = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
-    write_atomic(path, &contents)
-}
-
 fn curl_hook_command(url: &str, max_time: &str) -> String {
     format!(
-        "sh -c 'out=$(curl -sS --max-time {max_time} -X POST {url} -H \"Content-Type: application/json\" --data-binary @- 2>/dev/null) && [ -n \"$out\" ] && printf \"%s\" \"$out\" || printf \"{{}}\"'"
+        "sh -c 'out=$(curl -q --noproxy \"*\" -sS --max-time {max_time} -X POST {url} -H \"Content-Type: application/json\" --data-binary @- 2>/dev/null) && [ -n \"$out\" ] && printf \"%s\" \"$out\" || printf \"{{}}\"'"
     )
 }
 
@@ -100,17 +88,21 @@ fn claude_code_hooks(port: u16) -> Value {
     })
 }
 
+const CODEX_EVENTS: [&str; 9] = [
+    "PreToolUse", "PostToolUse", "SubagentStart", "SubagentStop", "Stop",
+    "UserPromptSubmit", "PreCompact", "PermissionRequest", "Interrupt",
+];
+
 fn codex_hooks(port: u16) -> Value {
     let url = format!("http://127.0.0.1:{port}{CODEX_HOOK}");
-    let entry = grouped_hook_entry(&url, 2);
-    json!({
-        "SessionStart": entry,
-        "PreToolUse": entry,
-        "PostToolUse": entry,
-        "SubagentStart": entry,
-        "SubagentStop": entry,
-        "Stop": grouped_hook_entry(&url, 15)
-    })
+    // Codex matchers are regular expressions. Omitting the field matches all tools.
+    let mut hooks = json!({});
+    for event in CODEX_EVENTS {
+        let mut entry = grouped_hook_entry(&url, if event == "Stop" { 15 } else { 2 });
+        entry[0].as_object_mut().unwrap().remove("matcher");
+        hooks[event] = entry;
+    }
+    hooks
 }
 
 fn cursor_hooks(port: u16) -> Value {
@@ -146,7 +138,6 @@ fn kimi_hooks_toml_block(port: u16) -> String {
     ] {
         out.push_str("[[hooks]]\n");
         out.push_str(&format!("event = \"{event}\"\n"));
-        out.push_str("matcher = \"*\"\n");
         out.push_str(&format!("command = \"{cmd}\"\n"));
         out.push_str("timeout = 3\n\n");
     }
@@ -229,8 +220,14 @@ fn detect_claude_code(home: &Path, _port: u16) -> HarnessStatus {
     }
 }
 
+fn kimi_dir(home: &Path) -> PathBuf {
+    let current = home.join(".kimi-code");
+    let legacy = home.join(".kimi");
+    if legacy.is_dir() && !current.is_dir() { legacy } else { current }
+}
+
 fn detect_kimi_cli(home: &Path, port: u16) -> HarnessStatus {
-    let kimi_dir = home.join(".kimi");
+    let kimi_dir = kimi_dir(home);
     let config_path = kimi_dir.join("config.toml");
     let mcp_path = kimi_dir.join("mcp.json");
     let expected_mcp = format!("127.0.0.1:{port}/mcp");
@@ -261,6 +258,19 @@ fn detect_kimi_cli(home: &Path, port: u16) -> HarnessStatus {
     }
 }
 
+fn codex_relay(entry: &Value) -> bool {
+    entry["command"].as_str().is_some_and(|cmd| {
+        cmd.split_whitespace().any(|word| {
+            Path::new(word.trim_matches(['\'', '"'])).file_name()
+                .is_some_and(|name| name == "codex-events.py")
+        })
+    })
+}
+
+fn has_codex_relay(group: &Value) -> bool {
+    group["hooks"].as_array().is_some_and(|hooks| hooks.iter().any(codex_relay))
+}
+
 fn detect_codex(home: &Path, port: u16) -> HarnessStatus {
     let codex_dir = home.join(".codex");
     let config_path = codex_dir.join("config.toml");
@@ -271,7 +281,12 @@ fn detect_codex(home: &Path, port: u16) -> HarnessStatus {
         .is_some_and(|text| text.contains(&format!("127.0.0.1:{port}/mcp")));
 
     let hooks_configured = read_json(&hooks_path)
-        .map(|v| serde_json::to_string(&v).unwrap_or_default().contains(CODEX_HOOK))
+        .map(|v| CODEX_EVENTS.iter().any(|event| {
+            v["hooks"][*event].as_array().is_some_and(|entries| {
+                entries.iter().any(|entry| has_codex_relay(entry)
+                    || entry.to_string().contains(CODEX_HOOK))
+            })
+        }))
         .unwrap_or(false);
 
     let installed = which_in_path("codex").is_some();
@@ -285,7 +300,7 @@ fn detect_codex(home: &Path, port: u16) -> HarnessStatus {
         mcp_configured,
         hooks_configured,
         config_path: config_path.to_string_lossy().to_string(),
-        detail: String::new(),
+        detail: if hooks_configured { CODEX_TRUST.into() } else { String::new() },
     }
 }
 
@@ -329,7 +344,9 @@ fn detect_hermes(home: &Path, port: u16) -> HarnessStatus {
 
     let text = std::fs::read_to_string(&config_path).unwrap_or_default();
     let mcp_configured = text.contains("murmur") && text.contains(&format!("127.0.0.1:{port}"));
-    let hooks_configured = text.contains(HERMES_HOOK);
+    let hooks_configured = text.lines().any(|line| {
+        line.contains(HERMES_HOOK) && line.contains("command") && !line.trim_start().starts_with('#')
+    });
 
     let installed = which_in_path("hermes").is_some();
     let detected = installed || hermes_dir.exists();
@@ -368,86 +385,355 @@ pub fn detect_harnesses(port: u16) -> Vec<HarnessStatus> {
     detect_harnesses_in_home(&home, port)
 }
 
-fn connect_antigravity(
-    home: &Path,
-    req: &HarnessConnectRequest,
-    port: u16,
-) -> HarnessConnectResponse {
-    let mut files_updated: Vec<String> = Vec::new();
-    let mut messages: Vec<String> = Vec::new();
+const CODEX_TRUST: &str = "Open /hooks in Codex, review and trust the Murmur commands in ~/.codex/hooks.json. If the new entries are missing, restart Codex and resume this conversation.";
 
-    let config_dir = home.join(".gemini").join("config");
-    let mcp_path = config_dir.join("mcp_config.json");
-    let hooks_path = config_dir.join("hooks.json");
+type ConfigResult<T> = Result<T, String>;
 
-    let mut mcp_value = read_json(&mcp_path).unwrap_or_else(|| json!({ "mcpServers": Map::new() }));
-    if !mcp_value.is_object() {
-        mcp_value = json!({ "mcpServers": Map::new() });
-    }
-    let servers = mcp_value
-        .as_object_mut()
-        .expect("mcp_value must be object")
-        .entry("mcpServers")
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .expect("mcpServers must be object");
-    servers.insert("murmur".to_string(), json!({ "serverUrl": mcp_url(port) }));
-    if write_json_atomic(&mcp_path, &mcp_value).is_ok() {
-        files_updated.push(mcp_path.to_string_lossy().to_string());
-    }
+struct Change {
+    path: PathBuf,
+    original: Option<String>,
+    updated: String,
+}
 
-    if req.enable_hooks {
-        let mut hooks_value = read_json(&hooks_path).unwrap_or_else(|| json!({}));
-        if !hooks_value.is_object() {
-            hooks_value = json!({});
+fn read_config(path: &Path) -> ConfigResult<Option<String>> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.permissions().readonly() => {
+            Err(format!("{} is read-only.", path.display()))
         }
-        let hook = antigravity_hooks(port);
-        if let Some(root) = hooks_value.as_object_mut() {
-            for (key, value) in hook.as_object().expect("hook object") {
-                root.insert(key.clone(), value.clone());
-            }
-        }
-        if write_json_atomic(&hooks_path, &hooks_value).is_ok() {
-            files_updated.push(hooks_path.to_string_lossy().to_string());
-        }
-    }
-
-    if req.retire_legacy_local_orch {
-        let retired = retire_local_orchestrator(home, &hooks_path);
-        if !retired.is_empty() {
-            messages.push(retired);
-        }
-    }
-
-    if messages.is_empty() {
-        messages.push("Antigravity connected".to_string());
-    }
-
-    HarnessConnectResponse {
-        ok: true,
-        harness: HarnessKind::Antigravity,
-        message: messages.join("; "),
-        files_updated,
+        Ok(meta) if meta.is_file() => std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|_| format!("Could not read {}.", path.display())),
+        Ok(_) => Err(format!("Expected a regular file at {}.", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(format!("Could not inspect {}.", path.display())),
     }
 }
 
-fn retire_local_orchestrator(home: &Path, hooks_path: &Path) -> String {
-    let mut retired = String::new();
+fn prepare(path: &Path, edit: impl FnOnce(&str) -> ConfigResult<String>) -> ConfigResult<Change> {
+    let original = read_config(path)?;
+    let updated = edit(original.as_deref().unwrap_or(""))
+        .map_err(|reason| format!("Cannot update {}. {reason}", path.display()))?;
+    Ok(Change { path: path.to_owned(), original, updated })
+}
 
-    if let Some(mut value) = read_json(hooks_path)
-        && let Some(root) = value.as_object_mut()
-    {
-        let mut changed = root.remove("local-orchestrator-guard").is_some();
-        if let Some(hooks) = root.get_mut("hooks").and_then(|h| h.as_object_mut())
-            && hooks.remove("local-orchestrator-guard").is_some()
-        {
-            changed = true;
+impl Change {
+    fn save(&self) -> ConfigResult<bool> {
+        if self.original.as_deref() == Some(self.updated.as_str()) {
+            return Ok(false);
         }
-        if changed && write_json_atomic(hooks_path, &value).is_ok() {
-            retired.push_str("disabled local-orchestrator-guard hook; ");
+        let path = &self.path;
+        let parent = path.parent().ok_or("Invalid config location.")?;
+        let failed = || format!("Could not write {}.", path.display());
+        std::fs::create_dir_all(parent).map_err(|_| failed())?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|_| failed())?;
+        tmp.write_all(self.updated.as_bytes()).map_err(|_| failed())?;
+        #[cfg(unix)]
+        if self.original.is_some() {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = path.symlink_metadata().map_err(|_| failed())?.permissions().mode();
+            tmp.as_file().set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+                .map_err(|_| failed())?;
         }
+        tmp.as_file().sync_all().map_err(|_| failed())?;
+        if read_config(path)? != self.original {
+            return Err(format!("{} changed during setup. Retry the connection.", path.display()));
+        }
+        if self.original.is_some() {
+            tmp.persist(path).map_err(|_| failed())?;
+        } else {
+            tmp.persist_noclobber(path).map_err(|_| failed())?;
+        }
+        Ok(true)
+    }
+}
+
+// serde_json::Value normally keeps the last duplicate property. Reject any
+// ambiguous document before reserializing settings that may include secrets.
+struct UniqueKeys;
+
+impl<'de> serde::Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(Self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeys {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON without duplicate keys")
     }
 
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self, M::Error> {
+        let mut keys = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(serde::de::Error::custom("duplicate key"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<Self, S::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> { Ok(self) }
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> { Ok(self) }
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> { Ok(self) }
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> { Ok(self) }
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> { Ok(self) }
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> { Ok(self) }
+}
+
+fn edit_json(path: &Path, edit: impl FnOnce(&mut Value) -> ConfigResult<()>) -> ConfigResult<Change> {
+    let change = prepare(path, |text| {
+        let mut value: Value = if text.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str::<UniqueKeys>(text).map_err(|_| "Invalid JSON or duplicate keys.")?;
+            serde_json::from_str(text).map_err(|_| "Invalid JSON.")?
+        };
+        if !value.is_object() {
+            return Err("Expected a JSON object.".into());
+        }
+        let original = value.clone();
+        edit(&mut value)?;
+        if value == original && !text.trim().is_empty() {
+            return Ok(text.to_owned());
+        }
+        serde_json::to_string_pretty(&value).map_err(|_| "Could not encode JSON.".into())
+    })?;
+    if change.original.as_ref().is_some_and(|text| text.trim().is_empty()) {
+        return Err(format!("Empty JSON file at {}.", path.display()));
+    }
+    Ok(change)
+}
+
+fn object<'a>(root: &'a mut Value, key: &str) -> ConfigResult<&'a mut Value> {
+    let item = root.as_object_mut().ok_or("Invalid JSON structure.")?
+        .entry(key).or_insert_with(|| json!({}));
+    if !item.is_object() {
+        return Err(format!("Expected {key} to be an object."));
+    }
+    Ok(item)
+}
+
+const MCP_COLLISION: &str = "Review your existing Murmur server entry. Connect cannot change a custom or disabled server.";
+
+fn local_mcp(url: &str) -> bool {
+    url.strip_prefix("http://127.0.0.1:")
+        .and_then(|tail| tail.strip_suffix("/mcp"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0 && mcp_url(port) == url)
+}
+
+fn disabled(entry: &Value) -> bool {
+    entry["enabled"] == false || entry["disabled"] == true
+}
+
+fn mcp_json(path: &Path, kind: HarnessKind, port: u16) -> ConfigResult<Change> {
+    edit_json(path, |root| {
+        let servers = object(root, "mcpServers")?;
+        let key = if kind == HarnessKind::Antigravity { "serverUrl" } else { "url" };
+        let mut generated = json!({(key): mcp_url(port)});
+        if kind == HarnessKind::ClaudeCode {
+            generated["type"] = json!("http");
+        }
+        if let Some(server) = servers.get("murmur") {
+            let old = server[key].as_str().ok_or(MCP_COLLISION)?;
+            if disabled(server) || server.get("command").is_some()
+                || server.get("type").is_some_and(|v| v != "http")
+            {
+                return Err(MCP_COLLISION.into());
+            }
+            if old == mcp_url(port) {
+                return Ok(());
+            }
+            let mut previous = generated.clone();
+            previous[key] = json!(old);
+            if !local_mcp(old) || server != &previous {
+                return Err(MCP_COLLISION.into());
+            }
+        }
+        servers["murmur"] = generated;
+        Ok(())
+    })
+}
+
+// Remove only commands generated by Murmur, including the previous curl form.
+// A user script may reference the same endpoint without being ours to replace.
+fn generated(command: &Value, route: &str) -> bool {
+    let Some(cmd) = command["command"].as_str() else { return false };
+    let Some((_, rest)) = cmd.split_once("http://127.0.0.1:") else { return false };
+    let Some((port, _)) = rest.split_once(route) else { return false };
+    let Ok(port) = port.parse::<u16>() else { return false };
+    let url = format!("http://127.0.0.1:{port}{route}");
+    ["0.25", "0.5", "2", "3", "15"].iter().any(|time| {
+        let current = curl_hook_command(&url, time);
+        cmd == current || cmd == current.replace("curl -q --noproxy \"*\" ", "curl ")
+    })
+}
+
+fn merge_hooks(root: &mut Value, kind: HarnessKind, port: u16) -> ConfigResult<()> {
+    use HarnessKind::*;
+    if root["disableAllHooks"] == true {
+        return Err("Hooks are disabled. Review the agent's hook settings.".into());
+    }
+    let (route, additions, dst) = match kind {
+        Antigravity => {
+            let dst = object(root, "murmur-telemetry")?;
+            if disabled(dst) || dst.get("enabled").is_some_and(|value| !value.is_boolean()) {
+                return Err("Review the disabled Murmur hooks in Antigravity.".into());
+            }
+            dst.as_object_mut().unwrap().entry("enabled").or_insert(json!(true));
+            (ANTIGRAVITY_HOOK, antigravity_hooks(port)["murmur-telemetry"].take(), dst)
+        }
+        ClaudeCode => (CLAUDE_CODE_HOOK, claude_code_hooks(port), object(root, "hooks")?),
+        Codex => {
+            let dst = object(root, "hooks")?;
+            let mut additions = codex_hooks(port);
+            // Earlier versions also registered SessionStart. Repair its old
+            // wildcard only for installations carrying our generated wrapper.
+            if dst["SessionStart"].as_array().is_some_and(|groups| {
+                groups.iter().any(|group| generated(&group["hooks"][0], CODEX_HOOK))
+            }) {
+                additions["SessionStart"] = additions["PreToolUse"].clone();
+            }
+            (CODEX_HOOK, additions, dst)
+        }
+        Cursor => {
+            root.as_object_mut().unwrap().entry("version").or_insert(json!(1));
+            (CURSOR_HOOK, cursor_hooks(port), object(root, "hooks")?)
+        }
+        _ => return Err("Unsupported hook format.".into()),
+    };
+    for (event, entries) in additions.as_object().unwrap() {
+        let Some(add) = entries.as_array() else { continue };
+        let array = dst.as_object_mut().unwrap().entry(event)
+            .or_insert_with(|| json!([])).as_array_mut()
+            .ok_or_else(|| format!("Expected a hook list for {event}."))?;
+        if array.iter().any(|e| !e.is_object() || e.get("hooks").is_some_and(|v| !v.is_array())) {
+            return Err(format!("Malformed hook for {event}."));
+        }
+        // Only replace the complete wrapper we generated. Removing one child
+        // from a custom group and appending it unconditionally widens its scope.
+        let mut keep = Vec::new();
+        let mut custom = false;
+        for entry in array.drain(..) {
+            let grouped = entry.get("hooks").is_some();
+            let children = entry["hooks"].as_array().map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(&entry));
+            if let Some(cmd) = children.iter().find(|c| generated(c, route)) {
+                let mut previous = add[0].clone();
+                if grouped && previous.get("hooks").is_some() {
+                    previous["hooks"][0]["command"] = cmd["command"].clone();
+                    if kind == Codex && entry["matcher"] == "*" {
+                        previous["matcher"] = json!("*");
+                    }
+                } else if !grouped && previous.get("command").is_some() {
+                    previous["command"] = cmd["command"].clone();
+                }
+                if entry == previous {
+                    continue;
+                }
+                if !cmd["command"].as_str().is_some_and(|s| {
+                    s.contains(&format!("http://127.0.0.1:{port}{route}"))
+                }) {
+                    return Err(format!("Review your customized Murmur hook for {event}."));
+                }
+            }
+            if (kind == Codex && has_codex_relay(&entry))
+                || children.iter().any(|c| c["command"].as_str().is_some_and(|s| s.contains(route)))
+            {
+                if disabled(&entry) || children.iter().any(disabled) {
+                    return Err(format!("Review your disabled Murmur hook for {event}."));
+                }
+                custom = true;
+            }
+            keep.push(entry);
+        }
+        *array = keep;
+        if !custom {
+            array.extend_from_slice(add);
+        }
+    }
+    Ok(())
+}
+
+fn codex_config(text: &str, port: u16) -> ConfigResult<String> {
+    use toml_edit::{DocumentMut, Item, Table};
+    let mut doc = text.parse::<DocumentMut>().map_err(|_| "Invalid TOML.")?;
+    let servers = doc.as_table_mut().entry("mcp_servers").or_insert(Item::Table(Table::new()))
+        .as_table_mut().ok_or("Expected TOML server tables.")?;
+    let url = mcp_url(port);
+    if let Some(existing) = servers.get("murmur") {
+        let table = existing.as_table().ok_or(MCP_COLLISION)?;
+        let old = table.get("url").and_then(Item::as_str).ok_or(MCP_COLLISION)?;
+        if table.contains_key("command") || table.get("enabled").and_then(Item::as_bool) == Some(false) {
+            return Err(MCP_COLLISION.into());
+        }
+        if old == url {
+            return Ok(text.to_owned());
+        }
+        if table.len() != 1 || !local_mcp(old) {
+            return Err(MCP_COLLISION.into());
+        }
+    }
+    let table = servers.entry("murmur").or_insert(Item::Table(Table::new()))
+        .as_table_mut().ok_or(MCP_COLLISION)?;
+    table.insert("url", toml_edit::value(url));
+    Ok(doc.to_string())
+}
+
+fn kimi_config(text: &str, port: u16) -> ConfigResult<String> {
+    use toml_edit::DocumentMut;
+    text.parse::<DocumentMut>().map_err(|_| "Invalid TOML.")?;
+    let error = "Review the existing Murmur hook markers in Kimi.";
+    let mut output = text.to_owned();
+    let block = kimi_hooks_toml_block(port);
+    match (text.find(KIMI_HOOK_BEGIN), text.find(KIMI_HOOK_END)) {
+        (None, None) => {
+            if !text.is_empty() && !text.ends_with('\n') { output.push('\n'); }
+            output.push_str(&block);
+        }
+        (Some(start), Some(end)) if end > start && text.matches(KIMI_HOOK_BEGIN).count() == 1
+            && text.matches(KIMI_HOOK_END).count() == 1 => {
+            if !text.lines().any(|line| line == KIMI_HOOK_BEGIN)
+                || !text.lines().any(|line| line == KIMI_HOOK_END)
+            {
+                return Err(error.into());
+            }
+            let end = end + KIMI_HOOK_END.len();
+            let old = &text[start..end];
+            let (_, tail) = old.split_once("http://127.0.0.1:").ok_or(error)?;
+            let (port, _) = tail.split_once(KIMI_HOOK).ok_or(error)?;
+            let expected = kimi_hooks_toml_block(port.parse().map_err(|_| error)?);
+            let expected = expected.trim_end();
+            let legacy = expected.replace(r#"curl -q --noproxy \"*\" "#, "curl ")
+                .replace("command = ", "matcher = \"*\"\ncommand = ");
+            if old != expected && old != legacy {
+                return Err(error.into());
+            }
+            output.replace_range(start..end, block.trim_end());
+        }
+        _ => return Err(error.into()),
+    }
+    let parsed = output.parse::<DocumentMut>().map_err(|_| error)?;
+    let entries = parsed.get("hooks").and_then(|a| a.as_array_of_tables()).ok_or(error)?;
+    let generated_count = entries.iter().filter(|entry| {
+        entry.get("command").and_then(|v| v.as_str()).is_some_and(|cmd| cmd.contains(KIMI_HOOK))
+    }).count();
+    if generated_count != block.matches("[[hooks]]").count() {
+        return Err(error.into());
+    }
+    Ok(output)
+}
+
+fn retire_links(home: &Path) -> String {
+    let mut retired = String::new();
     // Remove symlinked local-orchestrator plugin directory safely (never deletes source dir!).
     let plugin_dir = home
         .join(".gemini")
@@ -476,451 +762,56 @@ fn retire_local_orchestrator(home: &Path, hooks_path: &Path) -> String {
     retired
 }
 
-fn connect_claude_code(
-    home: &Path,
-    req: &HarnessConnectRequest,
-    port: u16,
-) -> HarnessConnectResponse {
-    let mut files_updated: Vec<String> = Vec::new();
-    let claude_json = home.join(".claude.json");
-    let settings_path = home.join(".claude").join("settings.json");
-
-    let mut value = read_json(&claude_json).unwrap_or_else(|| json!({ "mcpServers": Map::new() }));
-    if !value.is_object() {
-        value = json!({ "mcpServers": Map::new() });
-    }
-    let servers = value
-        .as_object_mut()
-        .expect("value must be object")
-        .entry("mcpServers")
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .expect("mcpServers must be object");
-    servers.insert(
-        "murmur".to_string(),
-        json!({ "type": "http", "url": mcp_url(port) }),
-    );
-    if write_json_atomic(&claude_json, &value).is_ok() {
-        files_updated.push(claude_json.to_string_lossy().to_string());
-    }
-
-    if req.enable_hooks {
-        let mut settings = read_json(&settings_path).unwrap_or_else(|| json!({}));
-        if !settings.is_object() {
-            settings = json!({});
+fn changes(home: &Path, req: &HarnessConnectRequest, port: u16) -> ConfigResult<Vec<Change>> {
+    use HarnessKind::*;
+    let kind = req.harness;
+    let mut changes = Vec::new();
+    let hooks = match kind {
+        Hermes => {
+            changes.push(prepare(&home.join(".hermes/config.yaml"), |text| {
+                hermes::update(text, port, req.enable_hooks)
+            })?);
+            return Ok(changes);
         }
-        let hook_map = claude_code_hooks(port);
-        if let Some(root) = settings.as_object_mut() {
-            let hooks_obj = root
-                .entry("hooks")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !hooks_obj.is_object() {
-                *hooks_obj = Value::Object(Map::new());
+        KimiCli => {
+            let dir = kimi_dir(home);
+            changes.push(mcp_json(&dir.join("mcp.json"), kind, port)?);
+            if req.enable_hooks {
+                changes.push(prepare(&dir.join("config.toml"), |text| kimi_config(text, port))?);
             }
-            if let (Some(dst), Some(src)) = (hooks_obj.as_object_mut(), hook_map.as_object()) {
-                for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
+            return Ok(changes);
+        }
+        Codex => {
+            changes.push(prepare(&home.join(".codex/config.toml"), |text| codex_config(text, port))?);
+            home.join(".codex/hooks.json")
+        }
+        ClaudeCode => {
+            changes.push(mcp_json(&home.join(".claude.json"), kind, port)?);
+            home.join(".claude/settings.json")
+        }
+        Cursor => {
+            changes.push(mcp_json(&home.join(".cursor/mcp.json"), kind, port)?);
+            home.join(".cursor/hooks.json")
+        }
+        Antigravity => {
+            changes.push(mcp_json(&home.join(".gemini/config/mcp_config.json"), kind, port)?);
+            home.join(".gemini/config/hooks.json")
+        }
+    };
+    let retire = kind == Antigravity && req.retire_legacy_local_orch;
+    if req.enable_hooks || (retire && hooks.try_exists().map_err(|_| "Cannot inspect hooks.")?) {
+        changes.push(edit_json(&hooks, |root| {
+            if req.enable_hooks { merge_hooks(root, kind, port)?; }
+            if retire {
+                root.as_object_mut().unwrap().remove("local-orchestrator-guard");
+                if let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) {
+                    hooks.remove("local-orchestrator-guard");
                 }
             }
-        }
-        if write_json_atomic(&settings_path, &settings).is_ok() {
-            files_updated.push(settings_path.to_string_lossy().to_string());
-        }
+            Ok(())
+        })?);
     }
-
-    HarnessConnectResponse {
-        ok: true,
-        harness: HarnessKind::ClaudeCode,
-        message: "Claude Code connected".to_string(),
-        files_updated,
-    }
-}
-
-fn strip_marked_block(text: &str, begin: &str, end: &str) -> String {
-    let mut out = String::new();
-    let mut inside = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed == begin {
-            inside = true;
-            continue;
-        }
-        if trimmed == end {
-            inside = false;
-            continue;
-        }
-        if !inside {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
-fn connect_kimi_cli(
-    home: &Path,
-    req: &HarnessConnectRequest,
-    port: u16,
-) -> HarnessConnectResponse {
-    let mut files_updated: Vec<String> = Vec::new();
-    let kimi_dir = home.join(".kimi");
-    let mcp_path = kimi_dir.join("mcp.json");
-    let config_path = kimi_dir.join("config.toml");
-
-    let mut mcp_value = read_json(&mcp_path).unwrap_or_else(|| json!({ "mcpServers": Map::new() }));
-    if !mcp_value.is_object() {
-        mcp_value = json!({ "mcpServers": Map::new() });
-    }
-    let servers = mcp_value
-        .as_object_mut()
-        .expect("mcp_value must be object")
-        .entry("mcpServers")
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .expect("mcpServers must be object");
-    servers.insert("murmur".to_string(), json!({ "url": mcp_url(port) }));
-    if write_json_atomic(&mcp_path, &mcp_value).is_ok() {
-        files_updated.push(mcp_path.to_string_lossy().to_string());
-    }
-
-    if req.enable_hooks {
-        let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
-        let mut cleaned = strip_marked_block(&existing, KIMI_HOOK_BEGIN, KIMI_HOOK_END);
-        if !cleaned.is_empty() && !cleaned.ends_with("\n\n") {
-            if !cleaned.ends_with('\n') {
-                cleaned.push('\n');
-            }
-            cleaned.push('\n');
-        }
-        cleaned.push_str(&kimi_hooks_toml_block(port));
-        if write_atomic(&config_path, &cleaned).is_ok() {
-            files_updated.push(config_path.to_string_lossy().to_string());
-        }
-    }
-
-    HarnessConnectResponse {
-        ok: true,
-        harness: HarnessKind::KimiCli,
-        message: "Kimi Code CLI connected".to_string(),
-        files_updated,
-    }
-}
-
-fn connect_codex(home: &Path, req: &HarnessConnectRequest, port: u16) -> HarnessConnectResponse {
-    let mut files_updated: Vec<String> = Vec::new();
-    let codex_dir = home.join(".codex");
-    let config_path = codex_dir.join("config.toml");
-    let hooks_path = codex_dir.join("hooks.json");
-    let url = mcp_url(port);
-    let section = "[mcp_servers.murmur]";
-
-    let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
-    let mut output = String::new();
-    let mut found = false;
-    let mut skip_section = false;
-
-    for line in existing.lines() {
-        let trimmed = line.trim();
-        if trimmed == section {
-            found = true;
-            skip_section = true;
-            output.push_str(section);
-            output.push('\n');
-            output.push_str(&format!("url = \"{url}\"\n"));
-            continue;
-        }
-        if skip_section {
-            if trimmed.starts_with('[') {
-                skip_section = false;
-                output.push_str(line);
-                output.push('\n');
-            }
-            continue;
-        }
-        output.push_str(line);
-        output.push('\n');
-    }
-
-    if !found {
-        if !output.is_empty() && !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str(section);
-        output.push('\n');
-        output.push_str(&format!("url = \"{url}\"\n"));
-    }
-
-    if write_atomic(&config_path, &output).is_ok() {
-        files_updated.push(config_path.to_string_lossy().to_string());
-    }
-
-    if req.enable_hooks {
-        let mut hooks_doc = read_json(&hooks_path).unwrap_or_else(|| json!({}));
-        if !hooks_doc.is_object() {
-            hooks_doc = json!({});
-        }
-        let hook_map = codex_hooks(port);
-        if let Some(root) = hooks_doc.as_object_mut() {
-            let hooks_obj = root
-                .entry("hooks")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !hooks_obj.is_object() {
-                *hooks_obj = Value::Object(Map::new());
-            }
-            if let (Some(dst), Some(src)) = (hooks_obj.as_object_mut(), hook_map.as_object()) {
-                for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        if write_json_atomic(&hooks_path, &hooks_doc).is_ok() {
-            files_updated.push(hooks_path.to_string_lossy().to_string());
-        }
-    }
-
-    HarnessConnectResponse {
-        ok: true,
-        harness: HarnessKind::Codex,
-        message: "Codex connected".to_string(),
-        files_updated,
-    }
-}
-
-fn connect_cursor(home: &Path, req: &HarnessConnectRequest, port: u16) -> HarnessConnectResponse {
-    let mut files_updated: Vec<String> = Vec::new();
-    let cursor_dir = home.join(".cursor");
-    let config_path = cursor_dir.join("mcp.json");
-    let hooks_path = cursor_dir.join("hooks.json");
-
-    let mut value = read_json(&config_path).unwrap_or_else(|| json!({ "mcpServers": Map::new() }));
-    if !value.is_object() {
-        value = json!({ "mcpServers": Map::new() });
-    }
-    let servers = value
-        .as_object_mut()
-        .expect("value must be object")
-        .entry("mcpServers")
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .expect("mcpServers must be object");
-    servers.insert("murmur".to_string(), json!({ "url": mcp_url(port) }));
-    if write_json_atomic(&config_path, &value).is_ok() {
-        files_updated.push(config_path.to_string_lossy().to_string());
-    }
-
-    if req.enable_hooks {
-        let mut hooks_doc = read_json(&hooks_path).unwrap_or_else(|| json!({ "version": 1 }));
-        if !hooks_doc.is_object() {
-            hooks_doc = json!({ "version": 1 });
-        }
-        let hook_map = cursor_hooks(port);
-        if let Some(root) = hooks_doc.as_object_mut() {
-            root.entry("version").or_insert_with(|| json!(1));
-            let hooks_obj = root
-                .entry("hooks")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !hooks_obj.is_object() {
-                *hooks_obj = Value::Object(Map::new());
-            }
-            if let (Some(dst), Some(src)) = (hooks_obj.as_object_mut(), hook_map.as_object()) {
-                for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        if write_json_atomic(&hooks_path, &hooks_doc).is_ok() {
-            files_updated.push(hooks_path.to_string_lossy().to_string());
-        }
-    }
-
-    HarnessConnectResponse {
-        ok: true,
-        harness: HarnessKind::Cursor,
-        message: "Cursor connected".to_string(),
-        files_updated,
-    }
-}
-
-fn is_top_level_yaml_key(line: &str) -> bool {
-    if line.starts_with(' ') || line.starts_with('\t') {
-        return false;
-    }
-    let trimmed = line.trim();
-    !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with('-')
-}
-
-fn is_top_level_mcp_servers(line: &str) -> bool {
-    is_top_level_yaml_key(line)
-        && line
-            .trim_start()
-            .strip_prefix("mcp_servers:")
-            .is_some_and(|rest| {
-                let r = rest.trim();
-                r.is_empty() || r.starts_with('#') || r == "{}" || r == "null" || r == "~"
-            })
-}
-
-/// Inserts or updates `murmur` inside the single top-level `mcp_servers:` mapping in
-/// `~/.hermes/config.yaml` (healing any duplicate `mcp_servers:` stanza containing only
-/// `murmur:`) so YAML parsers never reject duplicate mapping keys.
-fn upsert_hermes_config_yaml(existing: &str, url: &str, hook_url: Option<&str>) -> String {
-    let raw_lines: Vec<String> = existing.lines().map(str::to_string).collect();
-
-    // Locate all top-level `mcp_servers:` blocks as `(start_idx, end_idx)` ranges.
-    let mut blocks: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < raw_lines.len() {
-        if is_top_level_mcp_servers(&raw_lines[i]) {
-            let start = i;
-            let mut end = i + 1;
-            while end < raw_lines.len() && !is_top_level_yaml_key(&raw_lines[end]) {
-                end += 1;
-            }
-            blocks.push((start, end));
-            i = end;
-        } else {
-            i += 1;
-        }
-    }
-
-    // Drop any duplicate trailing `mcp_servers:` block that only held Murmur's entry.
-    let mut drop_ranges: Vec<(usize, usize)> = Vec::new();
-    if blocks.len() > 1 {
-        for &(start, end) in &blocks[1..] {
-            let only_murmur = raw_lines[start + 1..end].iter().all(|l| {
-                let t = l.trim();
-                t.is_empty()
-                    || t.starts_with('#')
-                    || t.starts_with("murmur:")
-                    || (l.starts_with("    ") && t.starts_with("url:"))
-            });
-            if only_murmur {
-                let drop_start = if start > 0 && raw_lines[start - 1].trim().is_empty() {
-                    start - 1
-                } else {
-                    start
-                };
-                drop_ranges.push((drop_start, end));
-            }
-        }
-    }
-
-    let mut lines: Vec<String> = raw_lines
-        .into_iter()
-        .enumerate()
-        .filter(|(idx, _)| !drop_ranges.iter().any(|&(s, e)| *idx >= s && *idx < e))
-        .map(|(_, l)| l)
-        .collect();
-
-    // Update or insert `murmur:` under the existing top-level `mcp_servers:` mapping.
-    let mcp_start = lines.iter().position(|l| is_top_level_mcp_servers(l));
-    if let Some(start) = mcp_start {
-        let mut end = start + 1;
-        while end < lines.len() && !is_top_level_yaml_key(&lines[end]) {
-            end += 1;
-        }
-
-        // Normalize `mcp_servers: {}` / `mcp_servers: null` to block mapping header.
-        if lines[start].trim() != "mcp_servers:" {
-            lines[start] = "mcp_servers:".to_string();
-        }
-
-        // Detect child indentation inside this `mcp_servers:` block (default 2 spaces).
-        let child_indent_len = lines[start + 1..end]
-            .iter()
-            .filter_map(|l| {
-                let t = l.trim();
-                if t.is_empty() || t.starts_with('#') {
-                    None
-                } else {
-                    Some(l.len() - l.trim_start().len())
-                }
-            })
-            .min()
-            .filter(|&n| n > 0)
-            .unwrap_or(2);
-        let child_indent = " ".repeat(child_indent_len);
-
-        // Look for an existing `murmur:` key at child indentation within `start + 1..end`.
-        let existing_murmur = (start + 1..end).find(|&idx| {
-            let l = &lines[idx];
-            let indent = l.len() - l.trim_start().len();
-            indent == child_indent_len && l.trim_start().starts_with("murmur:")
-        });
-
-        let murmur_line = format!("{child_indent}murmur: {{ url: \"{url}\" }}");
-        if let Some(m_idx) = existing_murmur {
-            // Remove any multi-line sub-keys indented deeper than `murmur:`.
-            let mut m_end = m_idx + 1;
-            while m_end < end {
-                let t = lines[m_end].trim();
-                let ind = lines[m_end].len() - lines[m_end].trim_start().len();
-                if t.is_empty() || ind > child_indent_len {
-                    m_end += 1;
-                } else {
-                    break;
-                }
-            }
-            lines[m_idx] = murmur_line;
-            if m_end > m_idx + 1 {
-                lines.drain(m_idx + 1..m_end);
-            }
-        } else {
-            // Insert right after the last non-blank line inside `mcp_servers:`.
-            let mut insert_at = end;
-            while insert_at > start + 1 && lines[insert_at - 1].trim().is_empty() {
-                insert_at -= 1;
-            }
-            lines.insert(insert_at, murmur_line);
-        }
-    } else {
-        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
-            lines.push(String::new());
-        }
-        lines.push("mcp_servers:".to_string());
-        lines.push(format!("  murmur: {{ url: \"{url}\" }}"));
-    }
-
-    if let Some(h_url) = hook_url {
-        let mut found_hook = false;
-        for line in &mut lines {
-            if is_top_level_yaml_key(line) && line.trim_start().starts_with("murmur_hook_url:") {
-                *line = format!("murmur_hook_url: \"{h_url}\"");
-                found_hook = true;
-            }
-        }
-        if !found_hook {
-            lines.push(format!("murmur_hook_url: \"{h_url}\""));
-        }
-    }
-
-    let mut output = lines.join("\n");
-    if !output.ends_with('\n') {
-        output.push('\n');
-    }
-    output
-}
-
-fn connect_hermes(home: &Path, req: &HarnessConnectRequest, port: u16) -> HarnessConnectResponse {
-    let mut files_updated: Vec<String> = Vec::new();
-    let config_path = home.join(".hermes").join("config.yaml");
-    let url = mcp_url(port);
-    let hook_url = req
-        .enable_hooks
-        .then(|| format!("http://127.0.0.1:{port}{HERMES_HOOK}"));
-
-    let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
-    let output = upsert_hermes_config_yaml(&existing, &url, hook_url.as_deref());
-    if write_atomic(&config_path, &output).is_ok() {
-        files_updated.push(config_path.to_string_lossy().to_string());
-    }
-
-    HarnessConnectResponse {
-        ok: true,
-        harness: HarnessKind::Hermes,
-        message: "Hermes connected".to_string(),
-        files_updated,
-    }
+    Ok(changes)
 }
 
 pub fn connect_harness_in_home(
@@ -928,21 +819,49 @@ pub fn connect_harness_in_home(
     req: &HarnessConnectRequest,
     port: u16,
 ) -> HarnessConnectResponse {
-    match req.harness {
-        HarnessKind::Antigravity => connect_antigravity(home, req, port),
-        HarnessKind::ClaudeCode => connect_claude_code(home, req, port),
-        HarnessKind::KimiCli => connect_kimi_cli(home, req, port),
-        HarnessKind::Codex => connect_codex(home, req, port),
-        HarnessKind::Cursor => connect_cursor(home, req, port),
-        HarnessKind::Hermes => connect_hermes(home, req, port),
+    let mut files_updated = Vec::new();
+    let result = changes(home, req, port).and_then(|edits| {
+        for change in edits {
+            if change.save()? {
+                files_updated.push(change.path.to_string_lossy().into_owned());
+            }
+        }
+        let mut message = format!("{} configured.", req.harness.display_name());
+        if req.enable_hooks {
+            message.push(' ');
+            message.push_str(match req.harness {
+                HarnessKind::Codex => CODEX_TRUST,
+                HarnessKind::Hermes => "Restart Hermes and review the new hook commands when prompted.",
+                HarnessKind::ClaudeCode => "Open /hooks in Claude Code to review the commands. Restart if necessary.",
+                HarnessKind::Antigravity => "Restart Antigravity and review the Murmur hooks.",
+                HarnessKind::Cursor => "Reload the Cursor window and review the hooks in Settings.",
+                HarnessKind::KimiCli => "Restart Kimi Code CLI and review the entries with /hooks.",
+            });
+        }
+        if req.harness == HarnessKind::Antigravity && req.retire_legacy_local_orch {
+            message.push(' ');
+            message.push_str(&retire_links(home));
+        }
+        Ok(message)
+    });
+    HarnessConnectResponse {
+        ok: result.is_ok(),
+        harness: req.harness,
+        message: result.unwrap_or_else(|error| error),
+        files_updated,
     }
 }
 
 pub fn connect_harness(req: &HarnessConnectRequest, port: u16) -> HarnessConnectResponse {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    connect_harness_in_home(&home, req, port)
+    match dirs::home_dir() {
+        Some(home) => connect_harness_in_home(&home, req, port),
+        None => HarnessConnectResponse {
+            ok: false,
+            harness: req.harness,
+            message: "Could not locate your home directory.".into(),
+            files_updated: Vec::new(),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -956,6 +875,157 @@ mod tests {
             enable_hooks,
             retire_legacy_local_orch: retire,
         }
+    }
+
+    #[test]
+    fn repeated_setup_is_a_noop_for_every_connector() {
+        let dir = tempfile::tempdir().unwrap();
+        for kind in HarnessKind::ALL {
+            let req = request(kind, true, false);
+            let first = connect_harness_in_home(dir.path(), &req, 11435);
+            assert!(first.ok, "{kind:?}: {}", first.message);
+            let again = connect_harness_in_home(dir.path(), &req, 11435);
+            assert!(again.ok && again.files_updated.is_empty(), "{again:?}");
+            let moved = connect_harness_in_home(dir.path(), &req, 11436);
+            assert!(moved.ok && !moved.files_updated.is_empty(), "{moved:?}");
+            for file in moved.files_updated {
+                let text = std::fs::read_to_string(&file).unwrap();
+                assert!(!text.contains("127.0.0.1:11435"), "{file}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_keeps_reviewed_relay_and_unrelated_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let path = home.join(".codex/hooks.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let custom = json!({"hooks":[{"type":"command","command":"python3 /tmp/codex-events.py"}]});
+        let hooks = json!({"hooks": {"PreToolUse": [custom], "Other": [{"name":"keep"}]}});
+        std::fs::write(&path, hooks.to_string()).unwrap();
+        assert!(detect_codex(home, 11435).hooks_configured);
+        let config = home.join(".codex/config.toml");
+        std::fs::write(&config, "[mcp_servers.murmur]\nurl = \"http://127.0.0.1:11435/mcp\"\nenabled = true\n# keep this\n").unwrap();
+        let result = connect_harness_in_home(home, &request(HarnessKind::Codex, true, false), 11435);
+        assert!(result.ok && result.message.contains("/hooks"));
+        let updated = read_json(&path).unwrap();
+        assert_eq!(updated["hooks"]["PreToolUse"], json!([custom]));
+        assert_eq!(updated["hooks"]["Other"], hooks["hooks"]["Other"]);
+        for event in CODEX_EVENTS {
+            let entries = updated["hooks"][event].as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].get("matcher").is_none());
+        }
+        let text = std::fs::read_to_string(config).unwrap();
+        assert!(text.contains("enabled = true") && text.contains("# keep this"));
+    }
+
+    #[test]
+    fn customized_hook_groups_are_never_broadened_or_retargeted() {
+        let custom = json!({"type":"command","command":"my-other-script"});
+        let mut old = grouped_hook_entry("http://127.0.0.1:11435/api/v1/hooks/codex", 2);
+        old[0]["matcher"] = json!("^Read$");
+        old[0]["hooks"].as_array_mut().unwrap().push(custom.clone());
+        let mut hooks = json!({"hooks":{"PreToolUse":old}});
+        merge_hooks(&mut hooks, HarnessKind::Codex, 11435).unwrap();
+        assert_eq!(hooks["hooks"]["PreToolUse"], old);
+        assert!(merge_hooks(&mut hooks, HarnessKind::Codex, 11436).is_err());
+    }
+
+    #[test]
+    fn legacy_codex_wrapper_is_upgraded_without_wildcard_regex() {
+        let old = grouped_hook_entry("http://127.0.0.1:11333/api/v1/hooks/codex", 2);
+        let mut hooks = json!({"hooks":{"PreToolUse":old, "SessionStart":old}});
+        merge_hooks(&mut hooks, HarnessKind::Codex, 11435).unwrap();
+        let fresh = codex_hooks(11435);
+        assert!(fresh.get("SessionStart").is_none());
+        assert_eq!(hooks["hooks"]["SessionStart"], fresh["PreToolUse"]);
+        assert_eq!(hooks["hooks"]["PreToolUse"], fresh["PreToolUse"]);
+    }
+
+    #[test]
+    fn refuses_custom_servers_disabled_hooks_and_ambiguous_input() {
+        use HarnessKind::*;
+        for (kind, name, source) in [
+            (ClaudeCode, ".claude.json", r#"{"mcpServers":{"murmur":{"type":"http","url":"https://example.org/mcp","headers":{"key":"private"}}}}"#),
+            (KimiCli, ".kimi/mcp.json", r#"{"mcpServers":{"murmur":{"url":"http://127.0.0.1:11434/mcp","headers":{"key":"private"}}}}"#),
+            (Codex, ".codex/config.toml", "[mcp_servers.murmur]\nurl = 'http://127.0.0.1:11333/mcp'\nbearer_token_env_var = 'private'\n"),
+            (Codex, ".codex/config.toml", "[mcp_servers.murmur]\nenabled = false\nurl = 'http://127.0.0.1:11435/mcp'\n"),
+            (Antigravity, ".gemini/config/hooks.json", r#"{"murmur-telemetry":{"enabled":false}}"#),
+            (ClaudeCode, ".claude/settings.json", r#"{"disableAllHooks":true}"#),
+            (ClaudeCode, ".claude/settings.json", r#"{"hooks":{"Stop":[{"command":"private","command":"b"}]}}"#),
+            (KimiCli, ".kimi/config.toml", "# prefix # BEGIN MURMUR HOOKS\n# END MURMUR HOOKS\n"),
+            (Hermes, ".hermes/config.yaml", "mcp_servers:\n  murmur: { url: 'https://example.org/mcp' }\n"),
+            (Hermes, ".hermes/config.yaml", "murmur_hook_url: https://example.org/private\n"),
+            (Hermes, ".hermes/config.yaml", "mcp_servers: \n  first: {}\nmcp_servers:\n  murmur: { url: \"http://127.0.0.1:11435/mcp\" }\n  extra: {}\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, source).unwrap();
+            let result = connect_harness_in_home(dir.path(), &request(kind, true, false), 11435);
+            assert!(!result.ok && result.files_updated.is_empty(), "{name}");
+            assert!(!result.message.contains("private"));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn malformed_files_are_preserved_without_partial_setup() {
+        use HarnessKind::*;
+        for (kind, name, bad) in [
+            (ClaudeCode, ".claude/settings.json", r#"{"hooks":{"Stop":{}}}"#),
+            (Codex, ".codex/hooks.json", "{bad"),
+            (Codex, ".codex/config.toml", "[unterminated"),
+            (Cursor, ".cursor/mcp.json", r#"{"mcpServers":"bad"}"#),
+            (Antigravity, ".gemini/config/hooks.json", "[]"),
+            (KimiCli, ".kimi/config.toml", "# BEGIN MURMUR HOOKS\n# unrelated\n"),
+            (Hermes, ".hermes/config.yaml", "hooks: [unclosed"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bad).unwrap();
+            let result = connect_harness_in_home(dir.path(), &request(kind, true, false), 11435);
+            assert!(!result.ok && result.files_updated.is_empty(), "{name}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), bad);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_targets_are_untouched_and_config_stays_private() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+        let target = dir.path().join("unrelated.json");
+        std::fs::write(&target, "{}").unwrap();
+        symlink(&target, &path).unwrap();
+        let req = request(HarnessKind::ClaudeCode, true, false);
+        assert!(!connect_harness_in_home(dir.path(), &req, 11435).ok);
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "{}");
+        std::fs::remove_file(&path).unwrap();
+        assert!(connect_harness_in_home(dir.path(), &req, 11435).ok);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(connect_harness_in_home(dir.path(), &req, 11436).ok);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(!connect_harness_in_home(dir.path(), &req, 11437).ok);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o400);
+    }
+
+    #[test]
+    fn hermes_registers_native_events_without_overriding_consent_or_custom_hooks() {
+        let before = "hooks:\n  pre_tool_call:\n    - command: my-own-command\nhooks_auto_accept: false\n";
+        let after = hermes::update(before, 11435, true).unwrap();
+        assert!(after.contains("hooks_auto_accept: false"));
+        assert!(after.contains("command: my-own-command"));
+        assert_eq!(after.matches("pre_tool_call:").count(), 1);
+        assert!(after.contains("post_tool_call:"));
+        assert!(after.contains("subagent_stop:"));
+        assert_eq!(after, hermes::update(&after, 11435, true).unwrap());
     }
 
     #[test]

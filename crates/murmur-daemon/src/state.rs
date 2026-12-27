@@ -804,20 +804,11 @@ impl SwarmTracker {
             } => {
                 let effective_ts = if *ts_ms > 0 { *ts_ms } else { now_ms };
 
-                // Suppress bare idle "MCP client connected" phantom handshake pulses whenever
-                // the client name is a generic transport ("mcp", "MCP Client", etc.) OR a
-                // workspace-qualified Core for the same harness is already tracked — so MCP
-                // reconnects never spawn a phantom Core OR overwrite an active Core's status!
-                let (raw_harness, raw_ws) = split_orchestrator_id(orchestrator);
-                if raw_ws.is_none()
+                // A transport handshake does not establish an active agent. At startup
+                // the task list may be the only source of workspace ownership.
+                if status.eq_ignore_ascii_case("idle")
                     && detail.as_deref() == Some("MCP client connected")
-                    && (is_generic_transport_client(&raw_harness)
-                        || self.orchestrators.values().any(|o| {
-                            o.workspace.is_some()
-                                && split_orchestrator_id(&o.name)
-                                    .0
-                                    .eq_ignore_ascii_case(&raw_harness)
-                        }))
+                    && split_orchestrator_id(orchestrator).1.is_none()
                 {
                     return None;
                 }
@@ -1695,6 +1686,8 @@ pub struct DaemonState {
     external_subagents: Mutex<HashMap<String, ExternalSubagentEntry>>,
     vendor_traces: Mutex<VendorTraceTracker>,
     tasks_global_paused: AtomicBool,
+    /// Serializes scheduler claims, cancellations and completion writes. Never held over await.
+    pub(crate) task_runs: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
     external_tasks: Mutex<HashMap<String, ScheduledTaskRecord>>,
     pub orchestrate_jobs: Arc<crate::orchestrator::jobs::OrchestrateJobRegistry>,
     pub agents: crate::agents::control::Agents,
@@ -1825,6 +1818,7 @@ impl DaemonState {
             external_subagents: Mutex::new(HashMap::new()),
             vendor_traces: Mutex::new(VendorTraceTracker::default()),
             tasks_global_paused: AtomicBool::new(false),
+            task_runs: Mutex::new(HashMap::new()),
             external_tasks: Mutex::new(initial_external_tasks),
             orchestrate_jobs: Arc::new(crate::orchestrator::jobs::OrchestrateJobRegistry::new()),
             agents,
@@ -2108,6 +2102,10 @@ impl DaemonState {
 
         let mut updated = 0usize;
         for mut task in due_external {
+            let _guard = self.task_runs.lock().unwrap_or_else(|e| e.into_inner());
+            if self.get_task(&task.id).as_ref() != Some(&task) {
+                continue;
+            }
             if task.trigger_kind == TaskTriggerKind::OneShot || task.ephemeral_oneshot {
                 task.state = TaskOrbState::Done;
                 task.last_run_at_ms = task.next_run_at_ms;
@@ -2145,8 +2143,25 @@ impl DaemonState {
         updated
     }
 
+    /// Apply a UI or MCP transition to the current record, never a pre-delete copy.
+    pub fn set_task_state(&self, id: &str, next: TaskOrbState) -> Option<ScheduledTaskRecord> {
+        let mut runs = self.task_runs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut task = self.get_task(id)?;
+        if next == TaskOrbState::Killed {
+            if let Some(cancel) = runs.remove(id) {
+                cancel.cancel();
+            }
+            task.next_run_at_ms = None;
+        }
+        task.state = next;
+        task.updated_at_ms = now_epoch_ms();
+        self.upsert_scheduled_task(&task, next == TaskOrbState::Armed);
+        Some(task)
+    }
+
     /// Removes a task from SQLite / `external_tasks` and emits a `Killed` `TaskOrb` event.
     pub fn delete_task(&self, id: &str) -> bool {
+        let mut runs = self.task_runs.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed = self.get_task(id);
         let mut existed = false;
         if let Ok(mut ext) = self.external_tasks.lock()
@@ -2160,6 +2175,12 @@ impl DaemonState {
             && deleted
         {
             existed = true;
+        }
+        if !existed {
+            return false;
+        }
+        if let Some(cancel) = runs.remove(id) {
+            cancel.cancel();
         }
         if let Some(mut task) = removed {
             task.state = TaskOrbState::Killed;
@@ -4701,7 +4722,7 @@ mod tests {
     fn bare_generic_mcp_client_connected_pulse_is_suppressed() {
         let mut tracker = SwarmTracker::default();
         let t0 = 5_000_000_000_i64;
-        for raw in ["mcp", "MCP Client", "mcp-client", "fastmcp"] {
+        for raw in ["mcp", "MCP Client", "mcp-client", "fastmcp", "codex-mcp-client", "Codex"] {
             let ev = tracker.apply(
                 &SwarmEvent::OrchestratorPulse {
                     ts_ms: t0,

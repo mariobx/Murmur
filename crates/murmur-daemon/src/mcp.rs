@@ -89,7 +89,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "delegate",
-            "description": "Delegate a prompt to a model. On loopback only, codex-cli/<model> and claude-cli/<model> start local coding agents. Use default for the CLI’s configured model.",
+            "description": "Delegate a prompt to a model. On loopback only, codex-cli/<model>, antigravity-cli/<model> and claude-cli/<model> start local coding agents. Use default for the CLI’s configured model.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -764,6 +764,13 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
     }
 
     let local_engines = build_local_engine_fleet_entries(&snapshot, online_only, compact);
+    // CLI workers are opt-in, never part of automatic model routing.
+    let local_cli_workers: Vec<_> = [
+        ("codex", SubscriptionBridgeKind::CodexCli),
+        ("claude", SubscriptionBridgeKind::ClaudeCli),
+        ("agy", SubscriptionBridgeKind::AntigravityCli),
+    ].into_iter().filter(|(binary, _)| crate::cli_bridge::find_in_path(binary).is_some())
+        .map(|(_, kind)| format!("{}/default", kind.node_name())).collect();
 
     let (recent_node_tps, recent_model_tps) = if compact {
         let since_ms = now_epoch_ms().saturating_sub(600_000);
@@ -845,6 +852,7 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
             "compact": true,
             "model_id_format": "<engine_or_node>/<model>",
             "local_engines": local_engines,
+            "local_cli_workers": local_cli_workers,
             "remote_nodes": remote_nodes,
             "coding_evals": {
                 "total_records": coding_evals.total_records,
@@ -882,6 +890,7 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
         json!({
             "compact": false,
             "local_engines": local_engines,
+            "local_cli_workers": local_cli_workers,
             "remote_nodes": remote_nodes,
             "available_models": available_models,
             "coding_evals": {
@@ -1941,7 +1950,7 @@ fn handle_schedule_task(state: &Arc<DaemonState>, args: &Value) -> Value {
         return json!({ "ok": false, "error": "name is required" });
     }
     let now_ms = now_epoch_ms();
-    let seq = format!("task-{}", state.next_request_id());
+    let seq = format!("task-{}-{}", now_ms, state.next_request_id());
     let trigger_kind = parse_trigger_kind(args.get("trigger_kind").and_then(Value::as_str));
     let action_kind = parse_action_kind(args.get("action_kind").and_then(Value::as_str));
     let orchestrator = args
@@ -2086,16 +2095,14 @@ async fn handle_manage_scheduled_task(state: &Arc<DaemonState>, args: &Value) ->
             let Some(id) = task_id else {
                 return json!({ "ok": false, "error": format!("task_id is required for {action}") });
             };
-            let Some(mut task) = state.get_task(id) else {
-                return json!({ "ok": false, "error": format!("task not found: {id}") });
-            };
-            task.state = match action.as_str() {
+            let next = match action.as_str() {
                 "pause" => TaskOrbState::Paused,
                 "resume" => TaskOrbState::Armed,
                 _ => TaskOrbState::Killed,
             };
-            task.updated_at_ms = now_epoch_ms();
-            state.upsert_scheduled_task(&task, action == "resume");
+            let Some(task) = state.set_task_state(id, next) else {
+                return json!({ "ok": false, "error": format!("task not found: {id}") });
+            };
             serde_json::to_value(TaskActionResponse {
                 ok: true,
                 task: Some(task),

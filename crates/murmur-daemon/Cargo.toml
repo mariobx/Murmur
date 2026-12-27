@@ -20,6 +20,7 @@ path = "src/main.rs"
 web-ui = []
 
 [dependencies]
+toml_edit.workspace = true
 agent-client-protocol = "5.10"
 murmur-core.workspace = true
 axum.workspace = true
@@ -42,6 +43,7 @@ tempfile.workspace = true
 tokio-util = { version = "0.7", features = ["compat"] }
 
 [target.'cfg(unix)'.dependencies]
+tokio-tungstenite.workspace = true
 rustix = { version = "1.1", features = ["process"] }
 
 [dev-dependencies]

@@ -110,7 +110,7 @@ Use the in-app **Connect** wizard (Step 3) for 1-click copy snippets or explicit
 
 ### Delegate to a local coding agent
 
-From a loopback MCP client, use `codex-cli/default` or `claude-cli/default` in
+From a loopback MCP client, use `antigravity-cli/default`, `codex-cli/default` or `claude-cli/default` in
 `delegate` or `delegate_parallel` to start the installed, signed-in CLI. Replace
 `default` with a model name to override the CLI's choice. For example, the
 following arguments ask Codex to check a calculation.
@@ -125,7 +125,7 @@ and may use your subscription. The temporary directory only sets the working
 directory. Each attempt has one deadline, including streaming and process exit.
 `verify_cmd` and `retries` work as for other models.
 
-A remote client cannot start either CLI. A single CLI target causes rejection of
+A remote client cannot start these CLIs. A single CLI target causes rejection of
 the entire remote batch before any task runs. These targets are not available
 through the HTTP chat gateway.
 
@@ -133,7 +133,15 @@ through the HTTP chat gateway.
 
 ## Control Agents from Murmur
 
-Start Claude Code from the Swarm view, chat with it, and approve or deny what it wants to do. This is off by default and only works on the machine `murmurd` runs on.
+For activity from a terminal or IDE, open **Providers → Agent activity** and follow the [hook setup guide](docs/hooks.md). Viewing activity and controlling a chat are separate permissions.
+
+Turn on **Models → Agent Control**, select a project node in **Swarm**, then open **Chat**. A single open conversation is selected automatically. For multiple conversations, use the title and ID suffix to choose one. **New / Saved** starts a separate session or continues a closed chat using an installed ACP adapter. The adapter determines whether it can list and load chats. Murmur only sends slash commands advertised for that session. Run other commands in the vendor client.
+
+- **Codex** uses its local shared Unix socket. **Queue** sends to the selected loaded thread after rechecking its server, ID and project directory. Approvals stay in the original client. If the connection drops during a send, check Codex before retrying.
+- **Claude Code** lists open chats with `claude agents --json`. **OpenCode** lists running sessions when `MURMUR_OPENCODE_ADDR` points to an existing loopback server. Discovery is read-only.
+- Other clients can report activity through native hooks or ACP. Where live access is unavailable, use the original client for that conversation.
+
+**Example setup for Claude Code**
 
 1. Install [Claude Code](https://code.claude.com/docs) and sign in to it. Murmur uses that installation and never sees the sign-in. Then install the adapter, which needs Node.js:
    ```bash
@@ -154,7 +162,7 @@ An agent waits, marked **NEEDS YOU**, until you answer its request. **Stop** end
 - An allowed command can do something else later, because the agent may change the files it uses. Be careful when you allow both edits and a command such as `npm test`.
 - Claude Code asks before it runs commands, changes files, uses the web, or calls MCP tools. It can read files in the folder without asking. Murmur doesn't make other agents ask: their own settings decide that.
 - Close a saved chat in the terminal or editor before you continue it in Murmur. Two open copies don't see each other's messages. What you allowed in it before is asked again.
-- Murmur keeps the chat itself only in memory, but your messages and the start of each tool call are saved in Murmur's traces, like those of other agents.
+- The live reader keeps recent chat text in memory. Native hooks can separately send content to local traces. Review hook settings before enabling them.
 
 ---
 

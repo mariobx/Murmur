@@ -41,13 +41,18 @@ pub fn normalize_harness_name(raw: &str) -> String {
     if lower == "claude-desktop" || lower == "claude_desktop" || lower == "claude desktop" {
         return "Claude Desktop".to_string();
     }
-    if lower == "cursor" || lower.starts_with("cursor-") || lower.starts_with("cursor_") {
+    if lower == "cursor" || lower == "cursor agent" || lower.starts_with("cursor-") || lower.starts_with("cursor_") {
         return "Cursor".to_string();
     }
     if lower == "gemini-cli" || lower == "gemini_cli" || lower == "gemini cli" {
         return "Gemini CLI".to_string();
     }
-    if lower == "codex" || lower == "codex-cli" || lower == "openai-codex" {
+    if matches!(lower.as_str(), "hermes" | "hermes agent" | "hermes-agent") {
+        return "Hermes".to_string();
+    }
+    if lower == "codex" || lower == "codex cli" || lower == "codex-cli" || lower == "openai-codex"
+        || lower == "codex-mcp-client"
+    {
         return "Codex".to_string();
     }
     trimmed.to_string()
@@ -88,8 +93,9 @@ fn is_known_harness(raw: &str) -> bool {
         || lower == "gemini_cli"
         || lower == "gemini cli"
         || lower == "codex"
-        || lower == "codex-cli"
+        || lower == "codex cli" || lower == "codex-cli"
         || lower == "openai-codex"
+        || lower == "codex-mcp-client"
         || lower == "kimi"
 }
 

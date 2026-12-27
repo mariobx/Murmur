@@ -5,7 +5,7 @@
 //! Nothing is approved here. Every permission request goes to the caller and waits until
 //! [`Agent::answer_permission`] is called with its id, or until the turn or the agent ends.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,7 +15,8 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest,
+    CancelNotification, ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities,
+    CompactionId, ContentBlock, CreateElicitationRequest,
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities,
     ElicitationContentValue, ElicitationFormCapabilities, ElicitationMode, InitializeRequest,
     ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
@@ -38,6 +39,9 @@ mod allow;
 pub mod control;
 pub mod harnesses;
 mod report;
+mod vendor_live;
+mod live;
+mod claude_live;
 #[cfg(test)]
 mod tests;
 
@@ -112,6 +116,8 @@ pub enum AgentEvent {
     Continued,
     /// A tool call that started or changed, as the agent sent it.
     Tool(Value),
+    /// First live update for a context compaction. Its retained summary stays private.
+    Compaction,
     /// The agent waits for [`Agent::answer_permission`]. `call` is the whole request, including
     /// the full command or edit. An agent may also ask a question this way, with one option per
     /// answer, so the user must see the options. `allowance` is what the user can allow for the
@@ -129,6 +135,17 @@ pub enum AgentEvent {
     TurnEnded { reason: String },
     /// The agent stopped. Always the last event.
     Ended { error: Option<String> },
+}
+
+/// A slash command advertised by the connected agent, without the leading slash.
+#[derive(Debug, Clone, serde::Serialize)]
+struct SlashCommand {
+    name: String,
+    description: String,
+}
+
+fn is_command_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
 }
 
 /// A chat the agent has saved.
@@ -189,6 +206,9 @@ struct Shared {
     earlier: Mutex<Option<VecDeque<(bool, String)>>>,
     /// The tool of each call. Requests do not name it. `None` if a subagent made the call.
     tools: Mutex<HashMap<String, Option<String>>>,
+    /// Commands can arrive before session/new replies or during session/load.
+    commands: Mutex<HashMap<String, Vec<SlashCommand>>>,
+    compactions: Mutex<HashSet<CompactionId>>,
     allowed: Mutex<Vec<Allowed>>,
     pending: Mutex<HashMap<u64, Pending>>,
     next_id: AtomicU64,
@@ -282,7 +302,20 @@ impl Shared {
         true
     }
 
-    fn update(&self, update: SessionUpdate) {
+    fn update(&self, notification: SessionNotification) {
+        let update = notification.update;
+        if let SessionUpdate::AvailableCommandsUpdate(list) = update {
+            let mut seen = HashSet::new();
+            let commands = list.available_commands.into_iter().filter_map(|command| {
+                let name = command.name.strip_prefix('/').unwrap_or(&command.name);
+                if !is_command_name(name) || !seen.insert(name.to_string()) {
+                    return None;
+                }
+                Some(SlashCommand { name: name.to_string(), description: command.description })
+            }).collect();
+            lock(&self.commands).insert(notification.session_id.to_string(), commands);
+            return;
+        }
         if self.collect_earlier(&update) {
             return;
         }
@@ -303,6 +336,11 @@ impl Shared {
                 self.emit(AgentEvent::Tool(call));
             }
             SessionUpdate::ToolCallUpdate(call) => self.emit(AgentEvent::Tool(to_json(call))),
+            SessionUpdate::CompactionUpdate(update) => {
+                if lock(&self.compactions).insert(update.compaction_id) {
+                    self.emit(AgentEvent::Compaction);
+                }
+            }
             SessionUpdate::CurrentModeUpdate(update) => {
                 let mode = update.current_mode_id.to_string();
                 // Planning changes nothing, and leaving it needs permission.
@@ -358,6 +396,8 @@ impl Agent {
             folder: folder.clone(),
             earlier: Mutex::default(),
             tools: Mutex::default(),
+            commands: Mutex::default(),
+            compactions: Mutex::default(),
             allowed: Mutex::default(),
             pending: Mutex::default(),
             next_id: AtomicU64::new(1),
@@ -390,13 +430,24 @@ impl Agent {
         }
     }
 
+    fn commands(&self) -> Vec<SlashCommand> {
+        lock(&self.shared.commands).get(&self.session_id).cloned().unwrap_or_default()
+    }
+
     /// Sends a message. The answer arrives as events, up to [`AgentEvent::TurnEnded`].
     pub fn prompt(&self, text: impl Into<String>) -> Result<(), String> {
+        let text = text.into();
+        // Leave a lone slash, a slash in prose and slash-separated paths alone.
+        if let Some(name) = text.split_whitespace().next().and_then(|token| token.strip_prefix('/'))
+            && is_command_name(name)
+            && !self.commands().iter().any(|cmd| cmd.name == name)
+        {
+            return Err("This agent hasn't advertised that command. Run it in its terminal or IDE.".into());
+        }
         if self.shared.in_turn.swap(true, Ordering::SeqCst) {
             return Err("the agent is still working".into());
         }
         self.shared.stopped.store(false, Ordering::SeqCst);
-        let text = text.into();
         // Before the order, so that the answer comes after it.
         self.shared.emit(AgentEvent::User(text.clone()));
         self.orders.send(Order::Prompt(text)).map_err(|_| "the agent has stopped".into())
@@ -508,7 +559,7 @@ async fn converse(
         .name("murmur")
         .on_receive_notification(
             async move |notification: SessionNotification, _connection| {
-                on_update.update(notification.update);
+                on_update.update(notification);
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -661,6 +712,7 @@ async fn open_session(
     session: Opening,
 ) -> Result<SessionId, Error> {
     let capabilities = ClientCapabilities::new()
+        .session(ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()))
         .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
     let hello = InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities);
     let able = agent.send_request(hello).block_task().await?.agent_capabilities;

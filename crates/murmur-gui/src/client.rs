@@ -129,6 +129,11 @@ pub struct LiveDataState {
     pub harness_connect_msg: Option<String>,
     /// Live scheduled / continuous tasks from `GET /api/v1/tasks`.
     pub scheduled_tasks: Vec<ScheduledTaskRecord>,
+    /// A successful primary task snapshot supersedes events up to this sequence.
+    pub task_snapshot: Option<u64>,
+    /// Discard in-flight HTTP lists superseded by a task event or newer request.
+    pub task_revision: u64,
+    pub task_snapshot_gen: u64,
     /// Global kill-switch state from `GET /api/v1/tasks`.
     pub tasks_global_paused: bool,
     /// Latest message returned by a task mutation action.
@@ -189,6 +194,9 @@ impl Default for LiveDataState {
             orch_policies: Vec::new(),
             harness_connect_msg: None,
             scheduled_tasks: Vec::new(),
+            task_snapshot: None,
+            task_revision: 0,
+            task_snapshot_gen: 0,
             tasks_global_paused: false,
             task_action_msg: None,
             agents: AgentsState::default(),
@@ -897,14 +905,24 @@ async fn fetch_tasks_inner(
     base_url: &str,
     state: &Arc<Mutex<LiveDataState>>,
 ) -> bool {
+    let revision = {
+        let Ok(mut g) = state.lock() else { return false };
+        if g.active_node_url != base_url {
+            return false;
+        }
+        g.task_revision += 1;
+        g.task_revision
+    };
     if let Ok(resp) = http.get(format!("{base_url}/api/v1/tasks")).send().await
         && resp.status().is_success()
         && let Ok(list) = resp.json::<TasksListResponse>().await
         && let Ok(mut g) = state.lock()
-        && (g.scheduled_tasks != list.tasks || g.tasks_global_paused != list.global_paused)
+        && g.task_revision == revision
     {
         g.scheduled_tasks = list.tasks;
         g.tasks_global_paused = list.global_paused;
+        g.task_snapshot = Some(g.swarm_last_seq);
+        g.task_snapshot_gen += 1;
         return true;
     }
     false
@@ -1792,6 +1810,9 @@ fn push_swarm_event(
     let now = Instant::now();
     let final_event = match from_peer {
         None => {
+            if matches!(event, SwarmEvent::TaskOrb { .. }) {
+                guard.task_revision += 1;
+            }
             if let Some(corr) = event
                 .correlation_id()
                 .map(str::trim)
@@ -1826,7 +1847,7 @@ fn push_swarm_event(
         Some(peer_name) => {
             // Only accept peer Dispatch/Token/Complete so peer heartbeats never overwrite
             // the primary orchestrator's name, goal, or active status.
-            if matches!(event, SwarmEvent::OrchestratorPulse { .. }) {
+            if matches!(event, SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. }) {
                 return false;
             }
             // Drop cross-host proxied duplicates already observed from the primary daemon.
@@ -2456,6 +2477,9 @@ async fn worker_loop(
     let mut trace_filter = TraceFilter::default();
     let mut trace_window = "24h".to_string();
     let mut backoff_secs = 1u64;
+    // Reconcile missed deletes even when nothing else refreshes the dashboard.
+    let mut tasks_tick = platform::time::interval(Duration::from_secs(5));
+    tasks_tick.set_missed_tick_behavior(platform::time::MissedTickBehavior::Skip);
     let mut history_tick = platform::time::interval(Duration::from_secs(60));
     history_tick.set_missed_tick_behavior(platform::time::MissedTickBehavior::Skip);
     let mut evals_tick = platform::time::interval(Duration::from_secs(15));
@@ -2505,6 +2529,15 @@ async fn worker_loop(
                                 }
                                 _ => {}
                             }
+                        }
+                        _ = tasks_tick.tick() => {
+                            let ctx = swarm_ctx.clone();
+                            let url = base_url.clone();
+                            platform::spawn(async move {
+                                if fetch_tasks_inner(&ctx.http, &url, &ctx.state).await {
+                                    wake_ui(&ctx.waker);
+                                }
+                            });
                         }
                         _ = history_tick.tick() => {
                             fetch_history_only(&http, &base_url, &window, &state, &waker).await;
@@ -3081,6 +3114,11 @@ fn reset_for_node(
         }
         g.active_node_name = name;
         g.active_node_url = base_url;
+        g.scheduled_tasks.clear();
+        g.tasks_global_paused = false;
+        g.task_revision += 1;
+        g.task_snapshot = Some(g.swarm_last_seq);
+        g.task_snapshot_gen += 1;
         g.snapshot = None;
         g.history.clear();
         g.benchmarks.clear();

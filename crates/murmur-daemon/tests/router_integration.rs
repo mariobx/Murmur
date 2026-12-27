@@ -4802,32 +4802,39 @@ async fn multi_project_hooks_and_murmur_run_preserve_single_core_and_bounded_tas
     let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
     let client = reqwest::Client::new();
 
-    // 1. POST PreToolUse(schedule) for Local-AI-Dash creating 2 standing crons
-    for (id, name, cron, prompt) in [
-        ("cron-log", "Log Scanner (5m)", "*/5 * * * *", "Log Scanner (5m): scan logs"),
-        ("cron-fix", "Issue Fixer (20m)", "*/20 * * * *", "Issue Fixer (20m): fix issues"),
+    // 1. POST confirmed schedule results for Local-AI-Dash creating 2 standing crons
+    for (id, remote, name, cron, prompt) in [
+        ("cron-log", "conv-dash/task-1", "Log Scanner (5m)", "*/5 * * * *", "Log Scanner (5m): scan logs"),
+        ("cron-fix", "conv-dash/task-2", "Issue Fixer (20m)", "*/20 * * * *", "Issue Fixer (20m): fix issues"),
     ] {
-        let resp = client
-            .post(format!("{daemon_url}/api/v1/hooks/antigravity"))
-            .json(&json!({
-                "hookEventName": "PreToolUse",
-                "conversationId": "conv-dash",
-                "workspace": "/home/mario/Work/Local-AI-Dash",
-                "toolCall": {
-                    "id": id,
-                    "name": "schedule",
-                    "args": {
-                        "CronExpression": cron,
-                        "IsDaemon": true,
-                        "Prompt": prompt,
-                        "Name": name
-                    }
+        let mut payload = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-dash",
+            "workspace": "/home/mario/Work/Local-AI-Dash",
+            "toolCall": {
+                "id": id,
+                "name": "schedule",
+                "args": {
+                    "CronExpression": cron,
+                    "IsDaemon": true,
+                    "Prompt": prompt,
+                    "Name": name
                 }
-            }))
-            .send()
-            .await
-            .expect("schedule hook");
-        assert_eq!(resp.status(), StatusCode::OK);
+            }
+        });
+        for event in ["PreToolUse", "PostToolUse"] {
+            if event == "PostToolUse" {
+                payload["hookEventName"] = json!(event);
+                payload["result"] = json!(format!("Created schedule {remote}"));
+            }
+            let resp = client
+                .post(format!("{daemon_url}/api/v1/hooks/antigravity"))
+                .json(&payload)
+                .send()
+                .await
+                .expect("schedule hook");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
     }
 
     // 2. POST PreInvocation for FuzzerLLM waking Antigravity · FuzzerLLM
@@ -6150,11 +6157,13 @@ case "$name" in
     codex)
         printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$word"
         echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}' ;;
+    agy)
+        echo 'from antigravity' ;;
     claude)
         echo '{"type":"result","result":"from claude","usage":{"input_tokens":3,"output_tokens":1}}' ;;
 esac
 "#;
-        for bin in ["codex", "claude"] {
+        for bin in ["codex", "claude", "agy"] {
             let path = home.join(bin);
             fs::write(&path, fake).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -6190,7 +6199,7 @@ esac
     let (remote, _remote_handle) = spawn_axum(app).await;
     let (unknown, _unknown_handle) = spawn_axum(build_router(Arc::clone(&state))).await;
     let localhost = std::net::SocketAddr::from(([127, 0, 0, 1], 40_001));
-    let app = build_router(state)
+    let app = build_router(Arc::clone(&state))
         .layer(axum::Extension(axum::extract::ConnectInfo(localhost)));
     let (local, _local_handle) = spawn_axum(app).await;
     let client = reqwest::Client::new();
@@ -6204,7 +6213,8 @@ esac
 
     let codex = json!({"model": "codex-cli/default", "prompt": "--a prompt"});
     let claude = json!({"model": "claude-cli/default", "prompt": "-another prompt"});
-    for task in [&codex, &claude] {
+    let agy = json!({"model": "antigravity-cli/default", "prompt": "Read chosen workspace"});
+    for task in [&codex, &claude, &agy] {
         let mixed = json!({"tasks": [{"model": "gpu/coder", "prompt": "hi"}, task]});
         for (tool, args) in [("delegate", task.clone()), ("delegate_parallel", mixed)] {
             for url in [&remote, &unknown] {
@@ -6216,13 +6226,13 @@ esac
             }
         }
     }
-    for bin in ["codex", "claude"] {
+    for bin in ["codex", "claude", "agy"] {
         assert!(!home.join(format!("{bin}.args")).exists(), "remote peer ran {bin}");
     }
 
     let workspace = home.join("project folder");
     fs::create_dir(&workspace).unwrap();
-    let batch = json!({"workspace": workspace, "tasks": [codex, claude]});
+    let batch = json!({"orchestrator":"Codex", "workspace": workspace, "tasks": [codex, claude]});
     let (err, result) = run(&local, "delegate_parallel", batch).await;
     assert!(!err, "{result}");
     assert_eq!(result["succeeded"], 2);
@@ -6235,6 +6245,74 @@ esac
         assert!(!args.lines().any(|arg| arg == "--model"), "{args}");
         assert!(args.ends_with(&format!("--\n{prompt}\n")), "{args}");
     }
+
+    // Delegate from the Codex run to an isolated fake Antigravity process. The project has
+    // a space in its path so the CLI must receive a directory, not a split shell command.
+    let parent = result["results"][0]["request_id"].as_str().unwrap();
+    let mut task = agy;
+    task["workspace"] = json!(workspace);
+    task["orchestrator"] = json!("Codex");
+    task["parent_request_id"] = json!(parent);
+    task["agent_name"] = json!("Workspace reader");
+    let mut events = state.events_tx.subscribe();
+    let (err, delegated) = run(&local, "delegate", task.clone()).await;
+    assert!(!err, "{delegated}");
+    assert_eq!(delegated["content"], "from antigravity\n");
+    assert_eq!(log("agy.cwd").trim(), workspace.to_str().unwrap());
+    let args = log("agy.args");
+    // An exact argument list rules out a model override or any permission bypass.
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        ["--sandbox", "--no-server", "--disable-slash-commands", "--print", "Read chosen workspace"]
+    );
+
+    let id = delegated["request_id"].as_str().unwrap();
+    let mut lifecycle = Vec::new();
+    let mut output = String::new();
+    while let Ok(event) = events.try_recv() {
+        let StreamEvent::Swarm { event } = event else { continue };
+        match event {
+            SwarmEvent::Dispatch {
+                request_id, parent_request_id, orchestrator, node, agent_name, ..
+            } if request_id == id => {
+                assert_eq!(parent_request_id.as_deref(), Some(parent));
+                assert_eq!(orchestrator, "Codex · project folder");
+                assert_eq!(node, "antigravity-cli");
+                assert_eq!(agent_name.as_deref(), Some("Workspace reader"));
+                lifecycle.push("dispatch");
+            }
+            SwarmEvent::Token {
+                request_id, token_kind: SwarmTokenKind::Output, text, ..
+            } if request_id == id => {
+                assert_eq!(lifecycle, ["dispatch"]);
+                output.push_str(&text);
+            }
+            SwarmEvent::Complete { request_id, ok, .. } if request_id == id => {
+                assert!(ok);
+                lifecycle.push("complete");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(lifecycle, ["dispatch", "complete"]);
+    assert_eq!(output, "from antigravity\n");
+
+    task["prompt"] = json!("--looks-like-a-flag");
+    let (err, literal) = run(&local, "delegate", task.clone()).await;
+    assert!(!err, "{literal}");
+    assert_eq!(
+        log("agy.args").lines().collect::<Vec<_>>(),
+        ["--sandbox", "--no-server", "--disable-slash-commands", "--print=--looks-like-a-flag"]
+    );
+
+    task["prompt"] = json!("fail-now");
+    let (err, failed) = run(&local, "delegate", task).await;
+    assert!(err && failed["ok"] == false, "{failed}");
+    let failed_id = failed["request_id"].as_str().unwrap();
+    assert!(state.swarm_snapshot().runs.iter().any(|r| {
+        r.request_id == failed_id && r.parent_request_id.as_deref() == Some(parent)
+            && r.phase == SwarmPhase::Error && r.ended_at_ms.is_some()
+    }), "failed Antigravity run must close under the original Codex parent");
 
     let (err, result) = run(&local, "delegate", json!({
         "model": "codex-cli/test-model", "prompt": "Say right", "system": "Be brief",

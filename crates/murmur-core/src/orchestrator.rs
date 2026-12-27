@@ -754,6 +754,8 @@ pub enum SubscriptionBridgeKind {
     ClaudeCli,
     /// Codex CLI bridge.
     CodexCli,
+    /// One-shot local Antigravity CLI worker.
+    AntigravityCli,
 }
 
 impl SubscriptionBridgeKind {
@@ -762,6 +764,7 @@ impl SubscriptionBridgeKind {
         match self {
             SubscriptionBridgeKind::ClaudeCli => "claude_cli",
             SubscriptionBridgeKind::CodexCli => "codex_cli",
+            SubscriptionBridgeKind::AntigravityCli => "antigravity_cli",
         }
     }
 
@@ -770,6 +773,7 @@ impl SubscriptionBridgeKind {
         match self {
             SubscriptionBridgeKind::ClaudeCli => "Claude CLI",
             SubscriptionBridgeKind::CodexCli => "Codex CLI",
+            SubscriptionBridgeKind::AntigravityCli => "Antigravity CLI",
         }
     }
 
@@ -778,6 +782,7 @@ impl SubscriptionBridgeKind {
         match self {
             SubscriptionBridgeKind::ClaudeCli => "claude-cli",
             SubscriptionBridgeKind::CodexCli => "codex-cli",
+            SubscriptionBridgeKind::AntigravityCli => "antigravity-cli",
         }
     }
 
@@ -788,6 +793,7 @@ impl SubscriptionBridgeKind {
                 "https://docs.anthropic.com/en/docs/claude-code/overview"
             }
             SubscriptionBridgeKind::CodexCli => "https://github.com/openai/codex",
+            SubscriptionBridgeKind::AntigravityCli => "https://antigravity.google/download",
         }
     }
 }

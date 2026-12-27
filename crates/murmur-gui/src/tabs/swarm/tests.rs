@@ -274,7 +274,7 @@ use super::*;
                 .live_graph
                 .sparks
                 .values()
-                .any(|s| matches!(s.anchor, SparkAnchor::Core(_)) && s.kind == SparkKind::Tool)
+                .any(|s| matches!(s.anchor, SparkAnchor::Core(_)) && s.kind == SparkKind::Write)
         );
         assert!(
             state
@@ -283,6 +283,7 @@ use super::*;
                 .values()
                 .any(|s| matches!(s.anchor, SparkAnchor::Pod(_)) && s.kind == SparkKind::VerifyPass)
         );
+        state.live_graph.solve_layout_immediate(None);
         assert!(
             !state.live_graph.flint_particles.is_empty(),
             "spawning command/verify sparks must ignite flint-and-steel ember particles"
@@ -1603,7 +1604,7 @@ use super::*;
         }));
         assert!(graph.sparks.values().any(|s| {
             s.anchor == SparkAnchor::Petal("pet-r2".to_string())
-                && s.kind == SparkKind::Tool
+                && s.kind == SparkKind::Read
                 && s.label.contains("Read")
         }));
         assert!(graph.sparks.values().any(|s| {
@@ -2245,4 +2246,133 @@ fn startup_hydration_skips_already_finished_ephemeral_commands_and_terminal_runs
         "already-finished run must not materialize as a fresh pod on GUI open"
     );
     assert!(graph.runs.contains_key("req-live"));
+}
+
+#[test]
+fn cli_brand_wins_over_model() {
+    assert_eq!(infer_endpoint_brand("antigravity-cli", "gemini", BackendKind::Remote, None, None), EndpointBrand::Antigravity);
+    assert_eq!(infer_endpoint_brand("codex-cli", "default", BackendKind::Remote, None, None), EndpointBrand::OpenAi);
+    assert_eq!(infer_endpoint_brand("claude-cli", "default", BackendKind::Remote, None, None), EndpointBrand::Anthropic);
+}
+
+#[test]
+fn test_activity_kinds() {
+    assert_eq!(activity_kind("mcp__server__ping", "ping"), SparkKind::Mcp);
+    assert_eq!(activity_kind("mcp:read", "read"), SparkKind::Mcp);
+    assert_eq!(activity_kind("read_file", "/a/SKILL.md"), SparkKind::Skill);
+    assert_eq!(activity_kind("read_file", "/a/SKILL.md.bak"), SparkKind::Read);
+    assert_eq!(activity_kind("bash", "echo SKILL.md"), SparkKind::Tool);
+    assert_eq!(activity_kind("apply_patch", "diff ..."), SparkKind::Write);
+    assert_eq!(activity_kind("permission_request", "..."), SparkKind::Permission);
+    assert_eq!(activity_kind("context_compaction", "..."), SparkKind::Compact);
+}
+
+#[test]
+fn snapshot_deletion_kills_orb_and_clears_selection() {
+    let mut s = SwarmCanvasState::default();
+    let mut live = LiveDataState::default();
+    live.task_snapshot = Some(0);
+    live.task_snapshot_gen = 1;
+    let id = "task-1".to_string();
+    live.scheduled_tasks.push(ScheduledTaskRecord {
+        id: id.clone(),
+        trigger_kind: TaskTriggerKind::Cron,
+        state: TaskOrbState::Armed,
+        ..Default::default()
+    });
+    s.ingest_live(&live);
+    assert!(s.live_graph.task_orbs.contains_key(&id));
+    s.selection = Some(SwarmSelection::TaskOrb(id.clone()));
+
+    live.scheduled_tasks.clear();
+    live.task_snapshot_gen += 1;
+    live.swarm_last_seq = 2;
+    live.task_snapshot = Some(2);
+    live.swarm_events.push_back(crate::client::SequencedSwarmEvent {
+        seq: 2,
+        event: SwarmEvent::TaskOrb {
+            ts_ms: 123,
+            task: Box::new(ScheduledTaskRecord {
+                id: id.clone(),
+                trigger_kind: TaskTriggerKind::Cron,
+                state: TaskOrbState::Armed,
+                ..Default::default()
+            }),
+            heartbeat: true,
+        },
+    });
+    s.ingest_live(&live);
+    assert_eq!(
+        s.live_graph.task_orbs[&id].task.state,
+        TaskOrbState::Killed
+    );
+    for _ in 0..30 {
+        s.tick(0.1, None);
+    }
+    assert!(s.live_graph.task_orbs.is_empty());
+    assert!(s.selection.is_none());
+}
+
+#[test]
+fn flint_follows_the_solved_tether_in_all_four_directions_and_after_a_drag() {
+    let mut graph = SwarmGraph::default();
+    let key = "codex".to_owned();
+    graph.upsert_orchestrator(&SwarmOrchestratorState { name:"Codex".into(), ..Default::default() });
+    let labels = ["top", "bottom", "left", "right"];
+    for label in labels {
+        graph.spawn_or_refresh_spark(SparkAnchor::Core(key.clone()), SparkKind::Tool,
+            label.into(), String::new(), 1);
+    }
+    assert!(graph.flint_flashes.is_empty());
+    graph.solve_layout_immediate(None);
+    let check = |g: &SwarmGraph, index: usize, label: &str| {
+        let origin = g.core_pos_for_key(&key);
+        let pos = g.sparks.values().find(|sp| sp.label == label).unwrap().pos;
+        let expected = rounded_rect_rim_port(origin, CORE_SIZE, CORE_SIZE.x * 0.5, pos).0;
+        let flash = g.flint_flashes[index].pos;
+        assert!((flash - expected).length() < 0.01);
+        flash - origin
+    };
+    assert!(check(&graph, 0, "top").y < 0.0);
+    assert!(check(&graph, 1, "bottom").y > 0.0);
+    assert!(check(&graph, 2, "left").x < 0.0);
+    assert!(check(&graph, 3, "right").x > 0.0);
+    graph.core_user_offsets.insert(key.clone(), vec2(80.0, 20.0));
+    graph.spawn_or_refresh_spark(SparkAnchor::Core(key.clone()), SparkKind::Tool,
+        "right".into(), String::new(), 2);
+    graph.solve_layout_immediate(None);
+    assert!(check(&graph, 4, "right").x > 0.0);
+}
+
+#[test]
+fn shell_card_flashes_at_the_bottom_conduit_once_and_never_on_snapshot() {
+    let mut graph = SwarmGraph::default();
+    let task = ScheduledTaskRecord {
+        id:"cmd".into(), orchestrator:"Codex".into(), state:TaskOrbState::Running,
+        action_kind: TaskActionKind::Shell, last_run_at_ms:Some(123), ..Default::default()
+    };
+    let start = SwarmEvent::TaskOrb { ts_ms:123, task:Box::new(task.clone()), heartbeat:true };
+    graph.ingest_event(&start, None);
+    graph.maybe_spawn_pulse_spark("codex", 123, Some("Bash"), None);
+    graph.tick(0.016, 0.0, 1.0, None, &HitTarget::Background, &mut None, &mut None);
+    let origin = graph.core_pos_for_key("codex");
+    assert_eq!(graph.flint_flashes.len(), 1);
+    assert!(graph.flint_flashes[0].pos.y > origin.y);
+    let port = rounded_rect_rim_port(origin, CORE_SIZE, CORE_SIZE.x * 0.5, graph.task_orbs["cmd"].pos).0;
+    assert!((port - graph.flint_flashes[0].pos).length() < 0.01);
+    graph.ingest_event(&start, None);
+    graph.sync_tasks(&[task]);
+    graph.solve_layout_immediate(None);
+    assert_eq!(graph.flint_flashes.len(), 1);
+}
+
+#[test]
+fn a_removed_action_never_flashes_at_an_unrelated_node() {
+    let mut g = SwarmGraph::default();
+    g.upsert_orchestrator(&SwarmOrchestratorState { name:"Codex".into(), ..Default::default() });
+    g.spawn_or_refresh_spark(SparkAnchor::Core("codex".into()), SparkKind::Tool,
+        "gone".into(), String::new(), 42);
+    g.sparks.clear();
+    g.solve_layout_immediate(None);
+    assert!(g.flint_flashes.is_empty() && g.flint_particles.is_empty());
 }

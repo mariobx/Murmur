@@ -120,6 +120,7 @@ pub(crate) fn cli_bridge_kind(node: &str) -> Option<SubscriptionBridgeKind> {
     match node {
         "claude-cli" => Some(SubscriptionBridgeKind::ClaudeCli),
         "codex-cli" => Some(SubscriptionBridgeKind::CodexCli),
+        "antigravity-cli" => Some(SubscriptionBridgeKind::AntigravityCli),
         _ => None,
     }
 }
@@ -2477,6 +2478,7 @@ mod tests {
     fn test_cli_bridge_helpers() {
         assert!(is_cli_bridge_node("claude-cli"));
         assert!(is_cli_bridge_node("codex-cli"));
+        assert_eq!(cli_bridge_kind("antigravity-cli"), Some(SubscriptionBridgeKind::AntigravityCli));
         assert!(!is_cli_bridge_node("ananke"));
         assert!(matches!(
             cli_bridge_kind("claude-cli"),

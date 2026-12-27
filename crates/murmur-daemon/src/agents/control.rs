@@ -19,7 +19,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use murmur_core::{AppConfig, compose_orchestrator_id};
+use murmur_core::{AppConfig, compose_orchestrator_id, normalize_harness_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -187,7 +187,8 @@ impl Entry {
 
     fn describe(&self, id: &str) -> Value {
         let working = self.is_working();
-        let allowed = lock(&self.agent).as_ref().map(Agent::allowed).unwrap_or_default();
+        let (allowed, commands) = lock(&self.agent).as_ref()
+            .map(|agent| (agent.allowed(), agent.commands())).unwrap_or_default();
         let log = lock(&self.log);
         json!({
             "id": id,
@@ -198,6 +199,7 @@ impl Entry {
             "working": working,
             "waiting": log.waiting.values().collect::<Vec<_>>(),
             "allowed": allowed,
+            "commands": commands,
             "ended": log.ended,
         })
     }
@@ -301,6 +303,11 @@ impl Agents {
         let mut launch = self.launch_for(harness.as_deref(), &state.config).map_err(failed)?;
         launch.approve_all = approve_all;
         let name = launch.name;
+        if let Some(id) = chat.as_deref()
+            && super::live::already_open(name, &folder, id).await
+        {
+            return Err((StatusCode::CONFLICT, "That chat is already open. Select it under Live.".into()));
+        }
         let (agent, events) = Agent::start(launch, &folder, chat.clone()).await.map_err(failed)?;
         let entry = Arc::new(Entry {
             name,
@@ -342,9 +349,10 @@ impl Agents {
     }
 
     /// Remembers that the agent with this session reports its own work through hooks.
-    pub(crate) fn note_hook(&self, session_id: &str) {
+    pub(crate) fn note_hook(&self, harness: &str, session_id: &str) {
+        let harness = normalize_harness_name(harness);
         for entry in lock(&self.running).agents.values() {
-            if entry.session_id == session_id {
+            if entry.session_id == session_id && normalize_harness_name(entry.name) == harness {
                 entry.hooked.store(true, Ordering::Relaxed);
             }
         }
@@ -365,6 +373,7 @@ pub fn router(state: &Arc<DaemonState>) -> Router<Arc<DaemonState>> {
     Router::new()
         .route("/api/v1/agents", post(start))
         .route("/api/v1/agents/chats", get(chats))
+        .route("/api/v1/agents/live", post(super::live::handle))
         .route("/api/v1/agents/{id}", delete(remove))
         .route("/api/v1/agents/{id}/events", get(events))
         .route("/api/v1/agents/{id}/messages", post(message))

@@ -76,7 +76,7 @@ fn read_codex_configured_model(home: &Path) -> Option<String> {
     None
 }
 
-/// Probes both subscription bridges and returns their status.
+/// Probes local subscription bridges without starting the clients.
 pub fn probe_subscription_bridges() -> Vec<SubscriptionBridgeStatus> {
     let mut results = Vec::new();
     let home = home_dir();
@@ -142,6 +142,21 @@ pub fn probe_subscription_bridges() -> Vec<SubscriptionBridgeStatus> {
         default_models: codex_models,
     });
 
+    // The presence of agy says nothing about which account, if any, can use it.
+    let kind = SubscriptionBridgeKind::AntigravityCli;
+    let agy_path = find_in_path("agy");
+    results.push(SubscriptionBridgeStatus {
+        kind,
+        display_name: kind.display_name().to_string(),
+        node_name: kind.node_name().to_string(),
+        installed: agy_path.is_some(),
+        binary_path: agy_path.map(|p| p.display().to_string()),
+        logged_in: false,
+        account_hint: None,
+        install_url: kind.install_url().to_string(),
+        login_command: "agy login".to_string(),
+        default_models: vec!["default".to_string()],
+    });
     results
 }
 
@@ -411,13 +426,6 @@ impl CliBridge<'_> {
             None => prompt.to_string(),
         };
 
-        let explicit_model = model
-            .map(str::trim)
-            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
-        if explicit_model.is_some_and(|m| m.starts_with('-')) {
-            return Err("CLI model names cannot start with '-'".to_string());
-        }
-
         // Keep this directory alive for the whole command, including the final wait.
         let temporary;
         let cwd = match workspace {
@@ -441,19 +449,56 @@ impl CliBridge<'_> {
                 }
                 cmd
             }
+            SubscriptionBridgeKind::AntigravityCli => {
+                let path = find_in_path("agy").ok_or("Antigravity CLI (agy) is not installed")?;
+                let path = std::path::absolute(path).map_err(|e| format!("Cannot resolve agy: {e}"))?;
+                Command::new(path)
+            }
         };
-        if let Some(model) = explicit_model {
-            cmd.arg("--model").arg(model);
-        }
+        prompt_args(&mut cmd, kind, model, &full_prompt)?;
         if let Some(path) = secrets_env {
             for key in murmur_core::list_secret_env_keys(path) {
                 cmd.env_remove(key);
             }
         }
-        cmd.arg("--").arg(full_prompt).current_dir(cwd);
+        cmd.current_dir(cwd);
         run_bridge_command(cmd, kind, timeout_secs, on_event).await
     }
 }
+
+/// Pass untrusted prompts as data. Antigravity consumes a flag value, unlike
+/// Claude and Codex which take a positional argument after the option terminator.
+fn prompt_args(
+    cmd: &mut Command,
+    kind: SubscriptionBridgeKind,
+    model: Option<&str>,
+    prompt: &str,
+) -> Result<(), String> {
+    let explicit_model = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
+    if let Some(model) = explicit_model {
+        if model.starts_with('-') {
+            return Err("CLI model names cannot start with '-'".to_string());
+        }
+        cmd.arg("--model").arg(model);
+    }
+    if kind == SubscriptionBridgeKind::AntigravityCli {
+        // A delegated prompt stays in the supervised process group. Interactive
+        // slash commands and skills belong to the separately managed ACP session.
+        cmd.args(["--sandbox", "--no-server", "--disable-slash-commands"]);
+        if prompt.starts_with('-') {
+            cmd.arg(format!("--print={prompt}"));
+        } else {
+            cmd.arg("--print").arg(prompt);
+        }
+    } else {
+        cmd.arg("--").arg(prompt);
+    }
+    Ok(())
+}
+
+const MAX_AGY_OUTPUT: usize = 1024 * 1024;
 
 async fn run_bridge_command(
     mut cmd: Command,
@@ -487,12 +532,27 @@ async fn run_bridge_command(
     };
 
     let read_stdout = async {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Some(line) = lines.next_line().await? {
+        // Limit the pipe before buffering so one unterminated line cannot grow without bound.
+        let limit = if kind == SubscriptionBridgeKind::AntigravityCli {
+            MAX_AGY_OUTPUT as u64 + 1
+        } else {
+            u64::MAX
+        };
+        let mut lines = BufReader::new(stdout.take(limit));
+        let mut line = String::new();
+        while lines.read_line(&mut line).await? != 0 {
             let events = match kind {
                 SubscriptionBridgeKind::ClaudeCli => parse_claude_line(&line, result.content.is_empty()),
                 SubscriptionBridgeKind::CodexCli => parse_codex_jsonl_line(&line),
+                SubscriptionBridgeKind::AntigravityCli => {
+                    if result.content.len() + line.len() > MAX_AGY_OUTPUT {
+                        return Err(std::io::Error::other("output exceeds 1 MiB"));
+                    }
+                    // Print mode returns plain text. Preserve newlines and JSON-looking answers.
+                    vec![CliStreamEvent::Output(std::mem::take(&mut line))]
+                }
             };
+            line.clear();
             for event in events {
                 match event {
                     CliStreamEvent::Thinking(text) => {
@@ -530,6 +590,9 @@ async fn run_bridge_command(
         group.0 = None;
     }
 
+    if kind == SubscriptionBridgeKind::AntigravityCli && status.success() && result.content.trim().is_empty() {
+        result.error = Some("Antigravity CLI returned no text".into());
+    }
     result.ok = status.success() && result.error.is_none();
     if !status.success() && result.error.is_none() {
         let stderr = String::from_utf8_lossy(&diagnostics);
@@ -545,6 +608,77 @@ async fn run_bridge_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn fake_agy(dir: &Path, body: &str) -> Command {
+        // Pass the synthetic program as an argument. An executable rewritten between
+        // calls races parallel test processes that still have its inode open.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-ec", body, "agy"]);
+        cmd.current_dir(dir);
+        cmd
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_print_sandboxes_literal_prompts_and_preserves_text() {
+        let kind = SubscriptionBridgeKind::AntigravityCli;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = r#"
+            printf '%s\0' "$@" > args
+            printf '%s\n\n%s' 'First line' '{"type":"turn.failed"}'
+        "#;
+        for (model, prompt) in [
+            (None, "First line\n$(touch unexpected)"),
+            (Some(" DEFAULT "), "--mode=auto"),
+            (Some("custom model"), "Text; touch unexpected"),
+        ] {
+            let mut cmd = fake_agy(dir.path(), fake);
+            prompt_args(&mut cmd, kind, model, prompt).unwrap();
+            let mut output = String::new();
+            let result = run_bridge_command(cmd, kind, 5, |event, text| {
+                assert_eq!(event, SwarmTokenKind::Output);
+                output.push_str(text);
+            }).await.unwrap();
+            assert!(result.ok);
+            assert_eq!(output, "First line\n\n{\"type\":\"turn.failed\"}");
+            assert_eq!(result.content, output);
+            assert!(!dir.path().join("unexpected").exists());
+            let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+            let mut expected = Vec::new();
+            if model == Some("custom model") {
+                expected.extend(["--model", "custom model"]);
+            }
+            expected.extend(["--sandbox", "--no-server", "--disable-slash-commands"]);
+            if prompt == "--mode=auto" {
+                expected.push("--print=--mode=auto");
+            } else {
+                expected.extend(["--print", prompt]);
+            }
+            assert_eq!(args.split_terminator('\0').collect::<Vec<_>>(), expected);
+        }
+        let mut cmd = fake_agy(dir.path(), fake);
+        assert!(prompt_args(&mut cmd, kind, Some(" --mode=auto"), "hello").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_bounds_unterminated_output_and_handles_errors_and_deadlines() {
+        let kind = SubscriptionBridgeKind::AntigravityCli;
+        let dir = tempfile::tempdir().unwrap();
+        let run = |body: &str| run_bridge_command(fake_agy(dir.path(), body), kind, 1, |_, _| {});
+        let mut huge = Command::new("head");
+        huge.arg("-c").arg((MAX_AGY_OUTPUT + 1).to_string()).arg("/dev/zero");
+        let error = run_bridge_command(huge, kind, 10, |_, _| {}).await.unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
+        assert!(!run("exit 0").await.unwrap().ok);
+        let failed = run("echo 'sign in' >&2; exit 2").await.unwrap();
+        assert!(!failed.ok);
+        assert_eq!(failed.error.as_deref(), Some("sign in"));
+        let err = tokio::time::timeout(Duration::from_secs(4), run("exec sleep 10"))
+            .await.expect("agy outlived its deadline").unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -718,7 +852,12 @@ mod tests {
     #[test]
     fn test_probe_subscription_bridges_does_not_panic() {
         let results = probe_subscription_bridges();
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), 3);
+        let agy = results.iter().find(|r| r.kind == SubscriptionBridgeKind::AntigravityCli).unwrap();
+        assert_eq!(agy.installed, agy.binary_path.is_some());
+        assert!(!agy.logged_in && agy.account_hint.is_none());
+        assert_eq!(agy.default_models, ["default"]);
+        assert_eq!(agy.login_command, "agy login");
         assert!(results.iter().any(|r| r.kind == SubscriptionBridgeKind::ClaudeCli));
         assert!(results.iter().any(|r| r.kind == SubscriptionBridgeKind::CodexCli));
     }

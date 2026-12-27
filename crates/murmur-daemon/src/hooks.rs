@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod schedules;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -175,7 +177,7 @@ pub(crate) fn extract_tool_detail(args: Option<&Value>, payload: &Value) -> Opti
 fn is_shell_tool(tool_name: &str) -> bool {
     matches!(
         tool_name.trim().to_ascii_lowercase().as_str(),
-        "run_command" | "bash" | "shell" | "exec" | "terminal" | "run_shell_command"
+        "run_command" | "bash" | "shell" | "exec" | "exec_command" | "terminal" | "run_shell_command"
     )
 }
 
@@ -478,7 +480,7 @@ pub async fn antigravity_hook(
                     }
                 }
                 "PreToolUse" if !tool_name.is_empty() => {
-                    capture_antigravity_external_task_orb(
+                    capture_external_task_orb(
                         &state,
                         hook_event,
                         &tool_name,
@@ -486,7 +488,7 @@ pub async fn antigravity_hook(
                         args,
                         &payload,
                         &sub.parent_orch,
-                        sub.workspace.as_deref().or(ws_path.as_deref()),
+                        ws_path.as_deref().or(sub.workspace.as_deref()),
                         Some(&sub.request_id),
                         now_ms,
                     );
@@ -522,7 +524,7 @@ pub async fn antigravity_hook(
                     });
                 }
                 "PostToolUse" => {
-                    capture_antigravity_external_task_orb(
+                    capture_external_task_orb(
                         &state,
                         hook_event,
                         &tool_name,
@@ -530,7 +532,7 @@ pub async fn antigravity_hook(
                         args,
                         &payload,
                         &sub.parent_orch,
-                        sub.workspace.as_deref().or(ws_path.as_deref()),
+                        ws_path.as_deref().or(sub.workspace.as_deref()),
                         Some(&sub.request_id),
                         now_ms,
                     );
@@ -610,7 +612,7 @@ pub async fn antigravity_hook(
                     }
                 }
                 "Stop" => {
-                    capture_antigravity_external_task_orb(
+                    capture_external_task_orb(
                         &state,
                         hook_event,
                         "",
@@ -618,7 +620,7 @@ pub async fn antigravity_hook(
                         None,
                         &payload,
                         &sub.parent_orch,
-                        sub.workspace.as_deref().or(ws_path.as_deref()),
+                        ws_path.as_deref().or(sub.workspace.as_deref()),
                         Some(&sub.request_id),
                         now_ms,
                     );
@@ -652,6 +654,7 @@ pub async fn antigravity_hook(
         // Known normal parent conversation: record it so a second tab in the same workspace
         // never steals a pending subagent launch.
         state.note_parent_conversation(cid, now_ms);
+        state.agents.note_hook("Antigravity", cid);
     }
 
     let orchestrator = compose_orchestrator_id("Antigravity", workspace.as_deref(), None);
@@ -824,7 +827,7 @@ pub async fn antigravity_hook(
     }
 
     // 2.5 Capture external schedules, timers, daemons, kills, and cron heartbeats as Task Orbs.
-    capture_antigravity_external_task_orb(
+    capture_external_task_orb(
         &state,
         hook_event,
         &tool_name,
@@ -976,7 +979,8 @@ fn record_events_and_sync_external_subagents(
 
 /// Names a session in the traces, the same way for hooks and for agents started from here.
 pub(crate) fn vendor_session_key(harness_name: &str, session: &str) -> String {
-    format!("{}:{session}", harness_name.to_ascii_lowercase().replace(' ', "-"))
+    let harness = compose_orchestrator_id(harness_name, None, None);
+    format!("{}:{session}", harness.to_ascii_lowercase().replace(' ', "-"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1002,7 +1006,7 @@ fn record_vendor_hook_traces(
         state.note_orchestrator_workspace_path(&orchestrator, session_id.as_deref(), &p);
     }
     if let Some(id) = &session_id {
-        state.agents.note_hook(id);
+        state.agents.note_hook(harness_name, id);
     }
     let session_key = vendor_session_key(
         harness_name,
@@ -1168,7 +1172,7 @@ pub async fn claude_code_hook(
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
-    capture_vendor_shell_task_orb(&state, "Claude Code", "cc-sub-", &payload, now_ms);
+    capture_vendor_task_orb(&state, "Claude Code", "cc-sub-", &payload, now_ms);
     let mut events = normalize_claude_code_hook(&payload, now_ms);
     record_vendor_hook_traces(
         &state,
@@ -1190,7 +1194,7 @@ pub async fn kimi_hook(
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
-    capture_vendor_shell_task_orb(&state, "Kimi Code", "kimi-sub-", &payload, now_ms);
+    capture_vendor_task_orb(&state, "Kimi Code", "kimi-sub-", &payload, now_ms);
     let mut events = normalize_kimi_hook(&payload, now_ms);
     record_vendor_hook_traces(
         &state,
@@ -1212,7 +1216,7 @@ pub async fn codex_hook(
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
-    capture_vendor_shell_task_orb(&state, "Codex", "codex-sub-", &payload, now_ms);
+    capture_vendor_task_orb(&state, "Codex", "codex-sub-", &payload, now_ms);
     let mut events = normalize_codex_hook(&payload, now_ms);
     record_vendor_hook_traces(
         &state,
@@ -1234,7 +1238,7 @@ pub async fn cursor_hook(
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
-    capture_vendor_shell_task_orb(&state, "Cursor", "cursor-sub-", &payload, now_ms);
+    capture_vendor_task_orb(&state, "Cursor", "cursor-sub-", &payload, now_ms);
     let mut events = normalize_cursor_hook(&payload, now_ms);
     record_vendor_hook_traces(
         &state,
@@ -1253,11 +1257,12 @@ pub async fn cursor_hook(
 /// `POST /api/v1/hooks/hermes`
 pub async fn hermes_hook(
     State(state): State<Arc<DaemonState>>,
-    Json(payload): Json<Value>,
+    Json(mut payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
-    capture_vendor_shell_task_orb(&state, "Hermes", "hermes-sub-", &payload, now_ms);
-    let mut events = normalize_hermes_hook(&payload, now_ms);
+    let native = prepare_hermes_payload(&mut payload);
+    capture_vendor_task_orb(&state, "Hermes", "hermes-sub-", &payload, now_ms);
+    let mut events = hermes_events(&payload, native, now_ms);
     record_vendor_hook_traces(
         &state,
         "Hermes",
@@ -1308,6 +1313,10 @@ pub struct GenericHookPayload {
     pub error: Option<String>,
     #[serde(default)]
     pub decode_tps: Option<f64>,
+    #[serde(default, alias = "args")]
+    pub tool_input: Option<Value>,
+    #[serde(default, alias = "result")]
+    pub tool_response: Option<Value>,
 }
 
 /// `POST /api/v1/hooks/generic`
@@ -1318,6 +1327,16 @@ pub async fn generic_hook(
     Json(payload): Json<GenericHookPayload>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
+    if payload.event.eq_ignore_ascii_case("tool_end")
+        && payload.task.as_deref().is_some_and(schedules::is_schedule_tool)
+    {
+        capture_vendor_task_orb(&state, &payload.orchestrator, "gen-sub-", &json!({
+            "event": "tool_end", "task": payload.task, "session_id": payload.session_id,
+            "workspace": payload.workspace, "cwd": payload.cwd, "tool_input": payload.tool_input,
+            "tool_response": payload.tool_response, "ok": payload.ok, "error": payload.error,
+            "status": payload.status,
+        }), now_ms);
+    }
     let mut events = normalize_generic_hook(&payload, now_ms);
     let emitted = events.len();
     for ev in &mut events {
@@ -1380,6 +1399,30 @@ pub async fn generic_hook(
     )
 }
 
+// Only explicit vendor events animate these actions. In particular, do not display the
+// permission payload or infer an approval from a request.
+fn lifecycle_pulse(
+    event: &str,
+    orchestrator: &str,
+    session_id: Option<&str>,
+    now_ms: i64,
+) -> Option<SwarmEvent> {
+    let action = match event.trim().to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+        "precompact" | "contextcompaction" => "context_compaction",
+        "permissionrequest" => "permission_request",
+        _ => return None,
+    };
+    Some(SwarmEvent::OrchestratorPulse {
+        ts_ms: now_ms,
+        orchestrator: orchestrator.to_string(),
+        status: "active".to_string(),
+        goal: None,
+        active_task: Some(action.to_string()),
+        detail: None,
+        session_id: session_id.map(str::to_owned),
+    })
+}
+
 pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEvent> {
     let hook_event = payload
         .get("hookEventName")
@@ -1402,6 +1445,9 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
         .map(|s| truncate_utf8(&s, 180));
     let model_name = non_empty_str(payload.get("modelName"));
 
+    if let Some(pulse) = lifecycle_pulse(hook_event, &orchestrator, session_id.as_deref(), now_ms) {
+        return vec![pulse];
+    }
     let mut out = Vec::new();
     match hook_event {
         "SessionStart" => {
@@ -1691,6 +1737,9 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
         .or_else(|| non_empty_str(payload.get("teammate_id")));
     let error = non_empty_str(payload.get("error"));
 
+    if let Some(pulse) = lifecycle_pulse(&hook_event, &orchestrator, session_id.as_deref(), now_ms) {
+        return vec![pulse];
+    }
     let mut out = Vec::new();
     match hook_event.as_str() {
         "SessionStart" => {
@@ -1988,6 +2037,9 @@ fn normalize_vendor_hook_common(
     let is_spawn_tool = spawn_tools.iter().any(|t| *t == tool_lower);
     let is_close_tool = close_tools.iter().any(|t| *t == tool_lower);
 
+    if let Some(pulse) = lifecycle_pulse(&event_key, &orchestrator, session_id.as_deref(), now_ms) {
+        return vec![pulse];
+    }
     let mut out = Vec::new();
     match event_key.as_str() {
         "sessionstart" | "beforesubmitprompt" => {
@@ -2382,9 +2434,54 @@ pub fn normalize_codex_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEvent> {
     )
 }
 
+// Normalize the native Hermes plugin payload once for task capture, trace spans and sparks.
+// A parent session identifies the owning conversation, not a synthetic subagent request.
+fn prepare_hermes_payload(payload: &mut Value) -> bool {
+    let event = payload_event_name(payload);
+    let child = non_empty_str(payload.pointer("/extra/child_session_id"));
+    let parent = non_empty_str(payload.pointer("/extra/parent_session_id"));
+    if payload.get("tool_use_id").is_none()
+        && let Some(id) = non_empty_str(payload.pointer("/extra/tool_call_id"))
+    {
+        payload["tool_use_id"] = json!(id);
+    }
+    let canonical = match event.as_str() {
+        "pre_tool_call" => "PreToolUse",
+        "post_tool_call" => "PostToolUse",
+        "on_session_start" => "SessionStart",
+        "on_session_end" => "Stop",
+        "subagent_start" if child.is_some() => "SubagentStart",
+        "subagent_stop" if child.is_some() => "SubagentStop",
+        _ => return false,
+    };
+    payload["hook_event_name"] = json!(canonical);
+    if let Some(child) = child {
+        payload["agent_id"] = json!(child);
+    }
+    if let Some(parent) = parent {
+        payload["session_id"] = json!(parent);
+    }
+    for (source, target) in [
+        ("tool_args", "tool_input"),
+        ("tool_result", "tool_response"),
+        ("tool_call_id", "tool_use_id"),
+    ] {
+        if payload.get(target).is_none() && let Some(value) = payload.get(source) {
+            payload[target] = value.clone();
+        }
+    }
+    true
+}
+
 pub fn normalize_hermes_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEvent> {
+    let mut payload = payload.clone();
+    let native = prepare_hermes_payload(&mut payload);
+    hermes_events(&payload, native, now_ms)
+}
+
+fn hermes_events(payload: &Value, native: bool, now_ms: i64) -> Vec<SwarmEvent> {
     // Support GenericHookPayload shape if caller sends `orchestrator` + `event`.
-    if payload.get("orchestrator").is_some()
+    if !native && payload.get("orchestrator").is_some()
         && let Ok(gen_payload) = serde_json::from_value::<GenericHookPayload>(payload.clone())
     {
         return normalize_generic_hook(&gen_payload, now_ms);
@@ -2396,8 +2493,10 @@ pub fn normalize_hermes_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEvent> {
         "nous",
         "hermes",
         "hermes-sub-",
-        &["delegate_task", "coi_worker", "spawn_worker", "task", "agent"],
-        &["stop_worker"],
+        // Native Hermes emits distinct child lifecycle events. A delegation tool call
+        // may start several children, so do not synthesize an extra one from its call ID.
+        if native { &[] } else { &["delegate_task", "coi_worker", "spawn_worker", "task", "agent"] },
+        if native { &[] } else { &["stop_worker"] },
     )
 }
 
@@ -2433,6 +2532,9 @@ pub fn normalize_generic_hook(payload: &GenericHookPayload, now_ms: i64) -> Vec<
             .map(str::to_string)
     };
     let session_id = clean(&payload.session_id);
+    if let Some(pulse) = lifecycle_pulse(&payload.event, &orchestrator, session_id.as_deref(), now_ms) {
+        return vec![pulse];
+    }
     let id = clean(&payload.id);
     let parent_id = clean(&payload.parent_id);
     let agent_name = clean(&payload.agent_name);
@@ -2602,7 +2704,7 @@ fn extract_shell_command_arg(args: Option<&Value>) -> Option<String> {
         .or_else(|| non_empty_str(args.and_then(|a| a.get("cmd"))))
 }
 
-fn capture_vendor_shell_task_orb(
+fn capture_vendor_task_orb(
     state: &Arc<DaemonState>,
     harness_name: &str,
     sub_prefix: &str,
@@ -2610,15 +2712,19 @@ fn capture_vendor_shell_task_orb(
     now_ms: i64,
 ) {
     let raw_event = payload_event_name(payload);
-    let event_lower = raw_event.to_ascii_lowercase();
+    let event_lower = raw_event.to_ascii_lowercase().replace(['-', '_'], "");
     let norm_event = match event_lower.as_str() {
         "pretooluse" | "toolstart" | "beforemcpexecution" => "PreToolUse",
         "posttooluse" | "toolend" | "aftermcpexecution" => "PostToolUse",
         "stop" => "Stop",
         _ => return,
     };
-    let tool_name = payload_tool_name(payload);
-    if norm_event != "Stop" && !is_shell_tool(&tool_name) {
+    let tool_name = if payload.get("task").is_some() && event_lower == "toolend" {
+        non_empty_str(payload.get("task")).unwrap_or_default()
+    } else {
+        payload_tool_name(payload)
+    };
+    if norm_event != "Stop" && !is_shell_tool(&tool_name) && !schedules::is_schedule_tool(&tool_name) {
         return;
     }
     let tool_input = payload_tool_input(payload);
@@ -2637,7 +2743,7 @@ fn capture_vendor_shell_task_orb(
         .or_else(|| non_empty_str(payload.get("subagent_id")));
     let parent_req = agent_id.map(|aid| format_prefixed_id(sub_prefix, &aid));
 
-    capture_antigravity_external_task_orb(
+    capture_external_task_orb(
         state,
         norm_event,
         &tool_name,
@@ -2652,7 +2758,7 @@ fn capture_vendor_shell_task_orb(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn capture_antigravity_external_task_orb(
+fn capture_external_task_orb(
     state: &Arc<DaemonState>,
     hook_event: &str,
     tool_name: &str,
@@ -2666,72 +2772,33 @@ fn capture_antigravity_external_task_orb(
 ) {
     use murmur_core::{ScheduledTaskRecord, TaskActionKind, TaskOrbState, TaskTriggerKind};
 
-    let suffix = tool_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| now_ms.to_string());
+    let scope = schedules::scope_key(orchestrator, workspace, payload);
+    if schedules::is_schedule_tool(tool_name) {
+        if hook_event == "PostToolUse"
+            && let Some(input) = args
+            && let Some(result) = payload.get("result").or_else(|| payload.get("tool_response"))
+                .or_else(|| payload.get("toolResponse"))
+        {
+            schedules::Observation { orchestrator, workspace, parent: parent_request_id, scope: &scope, now_ms }
+                .apply(state, tool_name, input, result, payload);
+        }
+        return;
+    }
 
+    let suffix = tool_id.map(str::trim).filter(|s| !s.is_empty())
+        .map(|s| format!("{scope}-{s}"))
+        .unwrap_or_else(|| format!("{scope}-{now_ms}"));
+    let in_scope = |t: &ScheduledTaskRecord| {
+        t.is_external && t.orchestrator == orchestrator
+            && t.workspace.as_deref() == workspace
+            && t.parent_request_id.as_deref() == parent_request_id
+            && t.id.split('-').nth(2) == Some(scope.as_str())
+    };
+
+    // Serialize observed updates with reconciliation and task deletion.
+    let _guard = state.task_runs.lock().unwrap_or_else(|e| e.into_inner());
     if hook_event == "PreToolUse" {
-        if tool_name == "schedule" {
-            let cron_expr = non_empty_str(args.and_then(|a| a.get("CronExpression")));
-            let duration_secs = args
-                .and_then(|a| a.get("DurationSeconds"))
-                .and_then(Value::as_u64);
-            let prompt = non_empty_str(args.and_then(|a| a.get("Prompt")));
-            let is_cron = cron_expr.is_some();
-            let name = prompt
-                .as_deref()
-                .map(|p| {
-                    let first_line = p.lines().next().unwrap_or(p).trim();
-                    truncate_utf8(first_line, 48)
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    if is_cron {
-                        "External Cron".to_string()
-                    } else {
-                        "External Timer".to_string()
-                    }
-                });
-            let next_run_at_ms = if let Some(ref expr) = cron_expr {
-                murmur_core::compute_next_run_ms(expr, now_ms).ok()
-            } else {
-                duration_secs.map(|s| now_ms + (s as i64) * 1_000)
-            };
-            let task = ScheduledTaskRecord {
-                id: format!("ext-sched-{suffix}"),
-                name,
-                orchestrator: orchestrator.to_string(),
-                workspace: workspace.map(ToString::to_string),
-                parent_request_id: parent_request_id.map(ToString::to_string),
-                trigger_kind: if is_cron {
-                    TaskTriggerKind::Cron
-                } else {
-                    TaskTriggerKind::OneShot
-                },
-                action_kind: TaskActionKind::External,
-                state: TaskOrbState::Armed,
-                is_external: true,
-                ephemeral_oneshot: !is_cron,
-                cron_expr,
-                check_cmd: None,
-                check_match_pattern: None,
-                command: None,
-                prompt,
-                model: None,
-                target_file: None,
-                timeout_secs: duration_secs.unwrap_or(60),
-                next_run_at_ms,
-                last_run_at_ms: None,
-                run_count: 0,
-                last_ok: None,
-                last_output: String::new(),
-                created_at_ms: now_ms,
-                updated_at_ms: now_ms,
-            };
-            state.upsert_scheduled_task(&task, true);
-        } else if is_shell_tool(tool_name) {
+        if is_shell_tool(tool_name) {
             let is_daemon = args
                 .and_then(|a| a.get("IsDaemon"))
                 .and_then(Value::as_bool)
@@ -2749,7 +2816,7 @@ fn capture_antigravity_external_task_orb(
                     .list_all_tasks()
                     .into_iter()
                     .filter(|t| {
-                        t.is_external
+                        in_scope(t)
                             && t.id.starts_with("ext-cmd-")
                             && t.state == TaskOrbState::Running
                             && t.last_output == "background"
@@ -2824,36 +2891,6 @@ fn capture_antigravity_external_task_orb(
                 updated_at_ms: now_ms,
             };
             state.upsert_scheduled_task(&task, true);
-        } else if tool_name == "manage_task"
-            && non_empty_str(args.and_then(|a| a.get("Action")))
-                .is_some_and(|a| a.eq_ignore_ascii_case("kill"))
-        {
-            let task_id_arg = non_empty_str(args.and_then(|a| a.get("TaskId")));
-            let all = state.list_all_tasks();
-            let exact_match = task_id_arg.as_ref().and_then(|tid| {
-                all.iter()
-                    .find(|t| {
-                        t.is_external
-                            && t.state != TaskOrbState::Killed
-                            && (t.id == *tid || t.id.ends_with(tid))
-                    })
-                    .cloned()
-            });
-            // Never kill an unrelated Armed recurring cron when killing a background shell/daemon
-            // task whose TaskId does not match any `ext-sched-*` ID.
-            let matched = exact_match.or_else(|| {
-                all.into_iter().find(|t| {
-                    t.is_external
-                        && (t.id.starts_with("ext-cmd-") || t.id.starts_with("ext-daemon-"))
-                        && t.state == TaskOrbState::Running
-                        && t.orchestrator.eq_ignore_ascii_case(orchestrator)
-                })
-            });
-            if let Some(mut task) = matched {
-                task.state = TaskOrbState::Killed;
-                task.updated_at_ms = now_ms;
-                state.upsert_scheduled_task(&task, false);
-            }
         }
     } else if hook_event == "PostToolUse" && is_shell_tool(tool_name) {
         let is_daemon = args
@@ -2864,16 +2901,9 @@ fn capture_antigravity_external_task_orb(
             return;
         }
         let cmd_id = format!("ext-cmd-{suffix}");
-        let target_task = state.get_task(&cmd_id).or_else(|| {
-            state.list_all_tasks().into_iter().find(|t| {
-                t.is_external
-                    && t.id.starts_with("ext-cmd-")
-                    && t.state == TaskOrbState::Running
-                    && t.orchestrator.eq_ignore_ascii_case(orchestrator)
-                    && t.parent_request_id.as_deref() == parent_request_id
-            })
-        });
-        if let Some(mut task) = target_task
+        if tool_id.is_some()
+            && let Some(mut task) = state.get_task(&cmd_id)
+            && in_scope(&task)
             && task.state == TaskOrbState::Running
         {
             let error = non_empty_str(payload.get("error"));
@@ -2908,11 +2938,9 @@ fn capture_antigravity_external_task_orb(
             .and_then(Value::as_bool)
             .unwrap_or(true);
         for mut task in state.list_all_tasks() {
-            if !task.is_external
+            if !in_scope(&task)
                 || !task.id.starts_with("ext-cmd-")
                 || task.state != TaskOrbState::Running
-                || !task.orchestrator.eq_ignore_ascii_case(orchestrator)
-                || task.parent_request_id.as_deref() != parent_request_id
             {
                 continue;
             }
@@ -2929,7 +2957,6 @@ fn capture_antigravity_external_task_orb(
             .as_deref()
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        let has_tag = input_lower.contains("[5-min") || input_lower.contains("[20-min");
         let bg_finished = input_lower.contains("finished with result")
             || input_lower.contains("command exited with code");
         let bg_failed = bg_finished
@@ -2937,7 +2964,7 @@ fn capture_antigravity_external_task_orb(
             && !input_lower.contains("command exited with code 0");
 
         for mut task in state.list_all_tasks() {
-            if !task.is_external || !task.orchestrator.eq_ignore_ascii_case(orchestrator) {
+            if !in_scope(&task) {
                 continue;
             }
             if task.id.starts_with("ext-cmd-") && task.state == TaskOrbState::Running {
@@ -2968,16 +2995,18 @@ fn capture_antigravity_external_task_orb(
                 continue;
             }
             let prompt_matches = task.prompt.as_deref().is_some_and(|p| {
-                let prefix: String = p.trim().chars().take(24).collect();
-                !prefix.is_empty() && input_lower.contains(&prefix.to_ascii_lowercase())
+                !p.trim().is_empty() && input_lower == p.trim().to_ascii_lowercase()
             });
-            if prompt_matches || has_tag {
+            if prompt_matches {
                 task.run_count = task.run_count.saturating_add(1);
                 task.last_run_at_ms = Some(now_ms);
                 task.last_ok = Some(true);
                 task.last_output = "heartbeat observed".to_string();
                 task.updated_at_ms = now_ms;
-                if let Some(ref expr) = task.cron_expr {
+                if task.ephemeral_oneshot {
+                    task.state = TaskOrbState::Done;
+                    task.next_run_at_ms = None;
+                } else if let Some(ref expr) = task.cron_expr {
                     task.next_run_at_ms = murmur_core::compute_next_run_ms(expr, now_ms).ok();
                 }
                 state.upsert_scheduled_task(&task, true);
@@ -3383,6 +3412,42 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn hermes_native_events_preserve_session_and_real_child_identity() {
+        let mut payload = json!({
+            "event":"on_session_start", "session_id":"parent", "orchestrator":"Hermes",
+            "cwd":"/project"
+        });
+        for name in ["on_session_start", "on_session_end"] {
+            payload["event"] = json!(name);
+            assert!(matches!(normalize_hermes_hook(&payload, 1).as_slice(),
+                [SwarmEvent::OrchestratorPulse { session_id: Some(id), status, .. }]
+                    if id == "parent" && status == "idle"));
+        }
+        payload["event"] = json!("pre_tool_call");
+        payload["tool_name"] = json!("delegate_task");
+        payload["tool_call_id"] = json!("call");
+        assert!(matches!(normalize_hermes_hook(&payload, 2).as_slice(),
+            [SwarmEvent::OrchestratorPulse { active_task: Some(name), .. }] if name == "delegate_task"));
+        payload["tool_name"] = json!("Bash");
+        payload["tool_args"] = json!({"command":"cargo test"});
+        payload["event"] = json!("post_tool_call");
+        assert!(matches!(normalize_hermes_hook(&payload, 3).as_slice(),
+            [SwarmEvent::OrchestratorPulse { active_task: Some(name), .. }] if name == "verify pass"));
+
+        let mut child = json!({
+            "event":"subagent_start", "session_id":"child", "orchestrator":"Hermes",
+            "extra":{"child_session_id":"child","parent_session_id":"parent"}
+        });
+        let start = normalize_hermes_hook(&child, 4);
+        assert!(matches!(&start[1], SwarmEvent::Dispatch {
+            request_id, trace_id: Some(id), parent_request_id: None, ..
+        } if request_id == "hermes-sub-child" && id == "parent"));
+        child["event"] = json!("subagent_stop");
+        assert!(matches!(normalize_hermes_hook(&child, 5).as_slice(),
+            [SwarmEvent::Complete { request_id, .. }] if request_id == "hermes-sub-child"));
+    }
+
     #[tokio::test]
     async fn stale_subagent_watchdog_closes_abandoned_subagents_cleanly() {
         let state = test_state();
@@ -3410,6 +3475,27 @@ mod tests {
     }
 
     #[test]
+    fn explicit_lifecycle_events_emit_one_label_without_private_payload() {
+        for (name, expected) in [("PreCompact", "context_compaction"), ("PermissionRequest", "permission_request")] {
+            let raw = json!({
+                "hookEventName":name, "event":name, "orchestrator":"Custom",
+                "prompt":"irrelevant", "detail":"irrelevant", "tool_input":{"command":"irrelevant"}
+            });
+            let generic = serde_json::from_value(raw.clone()).unwrap();
+            for events in [
+                normalize_antigravity_hook(&raw, 123),
+                normalize_claude_code_hook(&raw, 123),
+                normalize_codex_hook(&raw, 123),
+                normalize_generic_hook(&generic, 123),
+            ] {
+                assert!(matches!(events.as_slice(), [SwarmEvent::OrchestratorPulse {
+                    active_task: Some(label), goal: None, detail: None, ..
+                }] if label == expected));
+            }
+        }
+    }
+
+    #[test]
     fn generic_hook_supports_custom_orchestrator_chained_parent_and_tokens() {
         let start = GenericHookPayload {
             orchestrator: "Kimi".to_string(),
@@ -3430,6 +3516,8 @@ mod tests {
             ok: None,
             error: None,
             decode_tps: None,
+            tool_input: None,
+            tool_response: None,
         };
         let evs = normalize_generic_hook(&start, 500);
         assert_eq!(evs.len(), 2);
@@ -3457,74 +3545,118 @@ mod tests {
         ));
     }
 
+    async fn observe(state: &Arc<DaemonState>, payload: Value) {
+        let _ = antigravity_hook(State(Arc::clone(state)), Json(payload)).await;
+    }
+
     #[tokio::test]
     async fn antigravity_external_schedule_heartbeat_and_kill_lifecycle() {
+        use murmur_core::TaskOrbState;
         let state = test_state();
-
-        // 1. PreToolUse(schedule) -> Armed external Task Orb
-        let _ = antigravity_hook(
-            State(Arc::clone(&state)),
-            Json(json!({
-                "hookEventName": "PreToolUse",
-                "conversationId": "sched-parent-1",
-                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
-                "toolCall": {
-                    "id": "sched-42",
-                    "name": "schedule",
-                    "args": {
-                        "CronExpression": "*/5 * * * *",
-                        "Prompt": "[5-min watchdog] check build status"
-                    }
-                }
-            })),
-        )
-        .await;
-
-        let task = state
-            .get_task("ext-sched-sched-42")
-            .expect("external schedule task orb created");
+        let remote = "6e1ed702-fbcd-43fb-b897-a45156e0b017/task-42";
+        let mut schedule = json!({
+            "hookEventName": "PreToolUse", "conversationId": "sched-parent-1",
+            "workspacePaths": ["/one/project"],
+            "toolCall": { "id": "call-9", "name": "schedule", "args": {
+                "CronExpression": "*/5 * * * *", "Prompt": "[5-min watchdog] check build status"
+            }}
+        });
+        observe(&state, schedule.clone()).await;
+        assert!(state.list_all_tasks().is_empty());
+        schedule["hookEventName"] = json!("PostToolUse");
+        schedule["error"] = json!("schedule failed");
+        schedule["result"] = json!(format!("Created schedule. Task ID: {remote}"));
+        observe(&state, schedule.clone()).await;
+        assert!(state.list_all_tasks().is_empty());
+        schedule["error"] = Value::Null;
+        observe(&state, schedule.clone()).await;
+        let task = state.list_all_tasks().pop().unwrap();
         assert!(task.is_external);
-        assert_eq!(task.state, murmur_core::TaskOrbState::Armed);
+        assert_eq!(task.state, TaskOrbState::Armed);
         assert_eq!(task.run_count, 0);
+        let mut pulse = json!({
+            "hookEventName": "PreInvocation", "conversationId": "sched-parent-1",
+            "workspacePaths": ["/one/project"], "lastUserInput": "[5-min watchdog] different job"
+        });
+        observe(&state, pulse.clone()).await;
+        assert_eq!(state.get_task(&task.id).unwrap().run_count, 0);
+        pulse["lastUserInput"] = schedule["toolCall"]["args"]["Prompt"].clone();
+        observe(&state, pulse).await;
+        observe(&state, schedule.clone()).await;
+        assert_eq!(state.get_task(&task.id).unwrap().run_count, 1);
 
-        // 2. PreInvocation heartbeat matching prompt prefix -> bumps run_count
-        let _ = antigravity_hook(
-            State(Arc::clone(&state)),
-            Json(json!({
-                "hookEventName": "PreInvocation",
-                "conversationId": "sched-parent-1",
-                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
-                "lastUserInput": "[5-min watchdog] check build status"
-            })),
-        )
-        .await;
+        let mut kill = json!({
+            "hookEventName": "PreToolUse", "conversationId": "sched-parent-1",
+            "workspacePaths": ["/one/project"],
+            "toolCall": { "id": "kill-1", "name": "manage_task", "args": {
+                "Action": "kill", "TaskId": remote
+            }}
+        });
+        observe(&state, kill.clone()).await;
+        kill["hookEventName"] = json!("PostToolUse");
+        observe(&state, kill.clone()).await;
+        kill["result"] = json!("Task was not killed");
+        observe(&state, kill.clone()).await;
+        kill["result"] = json!("Task killed successfully");
+        kill["error"] = json!("permission denied");
+        observe(&state, kill.clone()).await;
+        kill["error"] = Value::Null;
+        for bad_id in ["task-42", "call-9", "other/task-42", ""] {
+            let mut unrelated = kill.clone();
+            unrelated["toolCall"]["args"]["TaskId"] = json!(bad_id);
+            observe(&state, unrelated).await;
+        }
+        assert_eq!(state.get_task(&task.id).unwrap().state, TaskOrbState::Armed);
+        schedule["workspacePaths"] = json!(["/two/project"]);
+        observe(&state, schedule).await;
+        assert_eq!(state.list_all_tasks().len(), 2);
+        observe(&state, kill).await;
+        let killed = state.get_task(&task.id).unwrap();
+        assert_eq!(killed.state, TaskOrbState::Killed);
+        assert!(killed.next_run_at_ms.is_none());
+        let tasks = state.list_all_tasks();
+        let survivor = tasks.iter().find(|t| t.state == TaskOrbState::Armed).unwrap();
+        assert_eq!(survivor.workspace.as_deref(), Some("/two/project"));
+    }
 
-        let pulsed = state.get_task("ext-sched-sched-42").expect("task still exists");
-        assert_eq!(pulsed.run_count, 1);
-        assert_eq!(pulsed.last_output, "heartbeat observed");
-        assert!(pulsed.last_run_at_ms.is_some());
+    #[tokio::test]
+    async fn vendor_and_generic_schedules_require_matching_scope_and_success() {
+        use murmur_core::TaskOrbState;
+        let state = test_state();
+        let create = json!({
+            "hook_event_name":"PostToolUse", "session_id":"s", "cwd":"/project",
+            "tool_name":"CronCreate", "tool_input":{"cron":"*/5 * * * *","prompt":"build"},
+            "tool_response":{"id":"abc123"}
+        });
+        let _ = claude_code_hook(State(state.clone()), Json(create.clone())).await;
+        let task = state.list_all_tasks().pop().unwrap();
+        let mut delete = json!({
+            "hook_event_name":"PostToolUse", "session_id":"s", "cwd":"/project",
+            "tool_name":"CronDelete", "tool_input":{"id":"abc123"},
+            "tool_response":{"id":"abc123", "success":false}
+        });
+        let _ = claude_code_hook(State(state.clone()), Json(delete.clone())).await;
+        delete["tool_response"]["success"] = json!(true);
+        let _ = codex_hook(State(state.clone()), Json(delete.clone())).await;
+        assert_eq!(state.get_task(&task.id).unwrap().state, TaskOrbState::Armed);
+        let _ = claude_code_hook(State(state.clone()), Json(delete)).await;
+        assert_eq!(state.get_task(&task.id).unwrap().state, TaskOrbState::Killed);
 
-        // 3. PreToolUse(manage_task kill) -> Killed
-        let _ = antigravity_hook(
-            State(Arc::clone(&state)),
-            Json(json!({
-                "hookEventName": "PreToolUse",
-                "conversationId": "sched-parent-1",
-                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
-                "toolCall": {
-                    "id": "kill-1",
-                    "name": "manage_task",
-                    "args": {
-                        "Action": "kill",
-                        "TaskId": "sched-42"
-                    }
-                }
-            })),
-        )
-        .await;
-
-        let killed = state.get_task("ext-sched-sched-42").expect("task updated to killed");
-        assert_eq!(killed.state, murmur_core::TaskOrbState::Killed);
+        let generic = json!({
+            "orchestrator":"Custom", "event":"tool_end", "session_id":"s", "cwd":"/project",
+            "task":"schedule", "args":{"DurationSeconds":30},
+            "result":"Created timer s/.system_generated/tasks/task-7"
+        });
+        let _ = generic_hook(State(state.clone()), Json(serde_json::from_value(generic).unwrap())).await;
+        let timer = state.list_all_tasks().into_iter().find(|t| t.ephemeral_oneshot).unwrap();
+        assert_eq!(timer.next_run_at_ms, Some(timer.created_at_ms + 30_000));
+        let generic = json!({
+            "orchestrator":"Custom", "event":"tool_end", "session_id":"s", "cwd":"/project",
+            "task":"manage_task", "args":{"Action":"kill","TaskId":"s/.system_generated/tasks/task-7"},
+            "result":{"success":true}
+        });
+        let _ = generic_hook(State(state.clone()), Json(serde_json::from_value(generic).unwrap())).await;
+        assert_eq!(state.get_task(&timer.id).unwrap().state, TaskOrbState::Killed);
     }
 
     #[tokio::test]
@@ -3552,7 +3684,7 @@ mod tests {
         .await;
 
         let cmd_task = state
-            .get_task("ext-cmd-cmd-99")
+            .list_all_tasks().pop()
             .expect("running shell command task created");
         assert_eq!(cmd_task.state, murmur_core::TaskOrbState::Running);
         assert_eq!(cmd_task.orchestrator, "Antigravity · FuzzerLLM");
@@ -3580,7 +3712,7 @@ mod tests {
             })),
         )
         .await;
-        let bg = state.get_task("ext-cmd-cmd-99").expect("task still present");
+        let bg = state.get_task(&cmd_task.id).expect("task still present");
         assert_eq!(bg.state, murmur_core::TaskOrbState::Running);
         assert_eq!(bg.last_output, "background");
 
@@ -3596,7 +3728,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            state.get_task("ext-cmd-cmd-99").unwrap().state,
+            state.get_task(&cmd_task.id).unwrap().state,
             murmur_core::TaskOrbState::Running
         );
 
@@ -3612,7 +3744,7 @@ mod tests {
         )
         .await;
         assert_eq!(
-            state.get_task("ext-cmd-cmd-99").unwrap().state,
+            state.get_task(&cmd_task.id).unwrap().state,
             murmur_core::TaskOrbState::Done
         );
     }
@@ -3639,58 +3771,28 @@ mod tests {
         )
         .await;
         assert!(
-            state.get_task("ext-cmd-cmd-murmur-1").is_none(),
+            state.list_all_tasks().is_empty(),
             "murmur run already emits real Swarm Endpoint Pods and must not create duplicate [CMD] cards"
         );
     }
 
     #[tokio::test]
-    async fn manage_task_kill_for_shell_task_id_does_not_kill_unrelated_armed_cron() {
+    async fn unrelated_kill_or_unknown_shell_completion_never_closes_running_shell() {
         let state = test_state();
-        let _ = antigravity_hook(
-            State(Arc::clone(&state)),
-            Json(json!({
-                "hookEventName": "PreToolUse",
-                "conversationId": "sched-keep-1",
-                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
-                "toolCall": {
-                    "id": "sched-cron-keep",
-                    "name": "schedule",
-                    "args": {
-                        "CronExpression": "*/5 * * * *",
-                        "Prompt": "Log Scanner (5m)"
-                    }
-                }
-            })),
-        )
-        .await;
-        assert_eq!(
-            state.get_task("ext-sched-sched-cron-keep").unwrap().state,
-            murmur_core::TaskOrbState::Armed
-        );
-
-        // Killing an unrelated shell background task ID must NOT touch the Armed cron!
-        let _ = antigravity_hook(
-            State(Arc::clone(&state)),
-            Json(json!({
-                "hookEventName": "PreToolUse",
-                "conversationId": "sched-keep-1",
-                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
-                "toolCall": {
-                    "id": "kill-shell-1",
-                    "name": "manage_task",
-                    "args": {
-                        "Action": "kill",
-                        "TaskId": "conv/task-9999"
-                    }
-                }
-            })),
-        )
-        .await;
-        assert_eq!(
-            state.get_task("ext-sched-sched-cron-keep").unwrap().state,
-            murmur_core::TaskOrbState::Armed,
-            "killing a background shell command must never kill an Armed recurring cron"
-        );
+        let mut shell = json!({
+            "hookEventName":"PreToolUse", "conversationId":"s", "workspace":"/project",
+            "toolCall":{"id":"run-1","name":"run_command","args":{"CommandLine":"build"}}
+        });
+        observe(&state, shell.clone()).await;
+        let task = state.list_all_tasks().pop().unwrap();
+        shell["hookEventName"] = json!("PostToolUse");
+        shell["toolCall"]["id"] = json!("run-2");
+        observe(&state, shell).await;
+        observe(&state, json!({
+            "hookEventName":"PostToolUse", "conversationId":"s", "workspace":"/project",
+            "toolCall":{"id":"kill-1","name":"manage_task","args":{"Action":"kill","TaskId":"s/task-9"}},
+            "result":"Task killed"
+        })).await;
+        assert_eq!(state.get_task(&task.id).unwrap().state, murmur_core::TaskOrbState::Running);
     }
 }
