@@ -355,6 +355,47 @@ fn parse_meminfo(proc_root: &Path) -> HashMap<String, u64> {
     map
 }
 
+/// Memory figures in bytes, by their names in `/proc/meminfo`.
+fn read_memory(proc_root: &Path) -> HashMap<String, u64> {
+    if cfg!(target_os = "macos") && proc_root == Path::new("/proc") {
+        // macOS has no /proc.
+        let run = |program: &str, args: &[&str]| {
+            let output = std::process::Command::new(program).args(args).output().ok()?;
+            String::from_utf8(output.stdout).ok()
+        };
+        let total = run("/usr/sbin/sysctl", &["-n", "hw.memsize"]).unwrap_or_default();
+        let pages = run("/usr/bin/vm_stat", &[]).unwrap_or_default();
+        return parse_macos_memory(&total, &pages);
+    }
+    parse_meminfo(proc_root)
+}
+
+/// Reads the output of `sysctl -n hw.memsize` and `vm_stat`.
+fn parse_macos_memory(total: &str, vm_stat: &str) -> HashMap<String, u64> {
+    let mut map = HashMap::new();
+    if let Ok(total) = total.trim().parse() {
+        map.insert("MemTotal".to_string(), total);
+    }
+    let page_size = vm_stat
+        .split_once("page size of ")
+        .and_then(|(_, rest)| rest.split_whitespace().next()?.parse::<u64>().ok());
+    let bytes = |name: &str| {
+        let line = vm_stat.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?;
+        let pages: u64 = line.trim().trim_end_matches('.').parse().ok()?;
+        Some(pages.saturating_mul(page_size?))
+    };
+    if let (Some(free), Some(inactive)) = (bytes("Pages free"), bytes("Pages inactive")) {
+        // Speculative pages were read ahead and can be dropped at any time.
+        let free = free.saturating_add(bytes("Pages speculative").unwrap_or(0));
+        map.insert("MemFree".to_string(), free);
+        map.insert("MemAvailable".to_string(), free.saturating_add(inactive));
+    }
+    if let Some(cached) = bytes("File-backed pages") {
+        map.insert("Cached".to_string(), cached);
+    }
+    map
+}
+
 fn parse_cpu_totals(proc_root: &Path) -> Option<CpuTotals> {
     let raw = fs::read_to_string(proc_root.join("stat")).ok()?;
     let line = raw.lines().find(|l| l.starts_with("cpu "))?;
@@ -759,7 +800,7 @@ pub fn detect_host_profile(roots: &SysfsRoots) -> HostProfile {
     let hostname = read_trimmed(&roots.proc_root.join("sys/kernel/hostname"))
         .unwrap_or_else(|| "localhost".to_string());
     let (cpu_model, cpu_cores) = read_cpu_model_and_cores(&roots.proc_root);
-    let mem = parse_meminfo(&roots.proc_root);
+    let mem = read_memory(&roots.proc_root);
     let total_ram_bytes = mem.get("MemTotal").copied().unwrap_or(0);
 
     let (drm_card_name, gpu_vendor, gpu_device, gpu_driver, vram_total_bytes, gtt_total_bytes) =
@@ -888,7 +929,7 @@ impl TelemetryCollector {
         let (load_1m, load_5m, load_15m) = parse_loadavg(&self.roots.proc_root);
         let cpu_freq_mhz = read_avg_cpu_freq_mhz(&self.roots.sys_root);
 
-        let mem = parse_meminfo(&self.roots.proc_root);
+        let mem = read_memory(&self.roots.proc_root);
         let mem_total_bytes = mem.get("MemTotal").copied().unwrap_or(0);
         let mem_free_bytes = mem.get("MemFree").copied().unwrap_or(0);
         let mem_available_bytes = mem.get("MemAvailable").copied().unwrap_or(mem_free_bytes);
@@ -1210,6 +1251,28 @@ mod tests {
     }
 
     #[test]
+    fn macos_memory_is_read_from_its_tools() {
+        let vm_stat = "Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               100000.
+Pages active:                             500000.
+Pages inactive:                           300000.
+Pages speculative:                         20000.
+Pages wired down:                         150000.
+\"Translation faults\":                 987654321.
+File-backed pages:                        250000.
+";
+        let memory = parse_macos_memory("17179869184\n", vm_stat);
+        let expected = [
+            ("MemTotal", 17_179_869_184),
+            ("MemFree", 120_000 * 16384),
+            ("MemAvailable", 420_000 * 16384),
+            ("Cached", 250_000 * 16384),
+        ];
+        assert_eq!(memory, expected.map(|(name, bytes)| (name.to_string(), bytes)).into());
+        assert!(parse_macos_memory("", "").is_empty());
+    }
+
+    #[test]
     fn live_host_smoke_test() {
         let mut collector = TelemetryCollector::new();
         let profile = collector.host_profile();
@@ -1219,6 +1282,7 @@ mod tests {
 
         let snap = collector.sample();
         assert!(snap.mem_total_bytes > 0);
+        assert!(snap.mem_available_bytes > 0);
         assert!(snap.mem_available_bytes <= snap.mem_total_bytes);
     }
 }
