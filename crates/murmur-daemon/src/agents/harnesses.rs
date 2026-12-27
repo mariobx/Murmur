@@ -49,7 +49,8 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         id: "antigravity",
         name: "Antigravity",
         vendor: "Google",
-        adapter_bins: &["agy", "antigravity"],
+        // The desktop editor can also install a command named antigravity.
+        adapter_bins: &["agy"],
         args: &["acp"],
         install_hint: "Install Google Antigravity CLI",
     },
@@ -239,6 +240,31 @@ fn opencode_config(only_poe: bool) -> String {
         config["enabled_providers"] = json!(["poe"]);
     }
     config.to_string()
+}
+
+/// Match a profile only to its explicit adapter. A custom adapter comes
+/// exclusively from the host's configuration and must be installed.
+pub(super) fn account_harnesses(custom_cmd: Option<&str>) -> impl Iterator<Item = (&'static str, &'static str)> {
+    account_harnesses_with(custom_cmd, find_in_path)
+}
+
+fn account_harnesses_with(
+    custom_cmd: Option<&str>, find: fn(&str) -> Option<PathBuf>,
+) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let custom = custom_cmd.and_then(|cmd| cmd.split_whitespace().next()).and_then(find);
+    BUILTIN_HARNESSES.iter().map(|spec| spec.id)
+        .chain(custom.map(|_| "custom"))
+        .filter_map(|id| {
+            let vendor = if id == "claude-code" { "claude" } else { id };
+            murmur_core::ACCOUNT_VENDORS.iter().any(|row| row.0 == vendor).then_some((vendor, id))
+        })
+}
+
+pub(super) fn account_installed(vendor: &str, custom_cmd: Option<&str>) -> bool {
+    account_harnesses(custom_cmd).any(|(name, id)| {
+        name == vendor && (id == "custom" || BUILTIN_HARNESSES.iter()
+            .any(|spec| spec.id == id && available(spec, find_in_path)))
+    })
 }
 
 fn available(spec: &HarnessSpec, find: fn(&str) -> Option<PathBuf>) -> bool {
@@ -447,7 +473,7 @@ mod tests {
 
     /// Programs that share a vendor's name but do not speak ACP the way Murmur starts them.
     fn lookalikes_only(bin: &str) -> Option<PathBuf> {
-        ["cursor", "vibe", "amp", "deepseek", "minimax", "glm", "aider", "roo", "codex", "poe"]
+        ["cursor", "vibe", "amp", "deepseek", "minimax", "glm", "aider", "roo", "codex", "poe", "antigravity"]
             .contains(&bin)
             .then(|| Path::new("bin").join(bin))
     }
@@ -483,6 +509,40 @@ mod tests {
             let mut words = command.split(' ');
             assert_eq!(launch.program, Path::new("bin").join(words.next().unwrap()), "{id}");
             assert_eq!(launch.args, words.collect::<Vec<_>>(), "{id}");
+        }
+    }
+
+    #[test]
+    fn named_accounts_select_only_the_requested_adapter() {
+        let mut found = std::collections::HashSet::new();
+        let custom = Some("opencode acp");
+        for (vendor, id) in account_harnesses_with(custom, any) {
+            assert!(found.insert(vendor), "duplicate profile vendor {vendor}");
+            let account = murmur_core::AgentAccount {
+                name: "second".into(), vendor: vendor.into(),
+                home: PathBuf::from("home"), project: PathBuf::from("project"),
+            };
+            assert_eq!(account.harness(), id);
+            let launch = build_launch_with(Some(id), custom, Path::new(""), any).unwrap();
+            if id == "custom" {
+                assert_eq!(launch.program, Path::new("bin").join("opencode"));
+                assert_eq!(launch.args, ["acp"]);
+                continue;
+            }
+            let spec = BUILTIN_HARNESSES.iter().find(|s| s.id == id).unwrap();
+            assert_eq!(launch.name, spec.name);
+            // The presence of another ACP agent or a custom command is never a substitute.
+            for find in [adapter_only as fn(&str) -> Option<PathBuf>, opencode_only, lookalikes_only] {
+                let result = build_launch_with(Some(id), custom, Path::new(""), find);
+                assert_eq!(result.is_ok(), available(spec, find), "{vendor}");
+            }
+        }
+        assert_eq!(found.len(), murmur_core::ACCOUNT_VENDORS.len());
+        for id in ["custom", "claude-code", "unknown", ""] {
+            assert!(!account_installed(id, None), "{id}");
+        }
+        for cmd in [None, Some(" "), Some("missing --acp")] {
+            assert!(!account_harnesses_with(cmd, opencode_only).any(|(vendor, _)| vendor == "custom"));
         }
     }
 

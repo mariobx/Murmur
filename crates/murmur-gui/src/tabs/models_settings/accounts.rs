@@ -1,17 +1,16 @@
-//! Native, local account registrations. Only vendor clients handle sign-in.
+//! Local project registrations for vendor-managed profiles and named API connections.
 use super::*;
-use murmur_core::AgentAccount;
+use murmur_core::{ACCOUNT_VENDORS as VENDORS, AgentAccount, ApiAccount};
 
-const VENDORS: [(&str, &str, &str); 4] = [
-    ("codex", "Codex", "CODEX_HOME"),
-    ("claude", "Claude", "CLAUDE_CONFIG_DIR"),
-    ("hermes", "Hermes", "HERMES_HOME"),
-    ("opencode", "OpenCode", "XDG_DATA_HOME"),
-];
+type Accounts = (Vec<AgentAccount>, Vec<ApiAccount>);
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct AccountSettings {
-    loaded: Option<Result<Vec<AgentAccount>, String>>,
+    loaded: Option<Result<Accounts, String>>,
+    mode: usize,
+    connection: String,
+    model: String,
+    filter: String,
     expanded: bool,
     adding: bool,
     vendor: usize,
@@ -23,7 +22,9 @@ pub(super) struct AccountSettings {
 
 impl AccountSettings {
     fn reload(&mut self) {
-        self.loaded = Some(AgentAccount::load());
+        self.loaded = Some(AgentAccount::load().and_then(|native| {
+            ApiAccount::load().map(|api| (native, api))
+        }));
         self.error = None;
     }
 
@@ -36,27 +37,54 @@ impl AccountSettings {
         }
     }
 
-    fn finish_add(&mut self) {
-        self.adding = false;
+    fn api_draft(&self) -> ApiAccount {
+        ApiAccount {
+            connection: self.connection.clone(),
+            name: self.name.trim().into(),
+            project: self.project.trim().into(),
+            model: self.model.trim().into(),
+        }
+    }
+
+    fn clear_identity(&mut self) {
         self.name.clear();
         self.home.clear();
+        self.connection.clear();
+        self.model.clear();
+        self.error = None;
+    }
+
+    fn finish_add(&mut self) {
+        self.adding = false;
+        self.clear_identity();
+        self.filter.clear();
         // Keep vendor and project selected for the next account.
         self.expanded = true;
     }
 }
 
-pub(super) fn show(ui: &mut Ui, brands: &BrandTextureAtlas, state: &mut AccountSettings) {
+pub(super) fn show(
+    ui: &mut Ui,
+    brands: &BrandTextureAtlas,
+    state: &mut AccountSettings,
+    config: &AppConfig,
+    snapshot: Option<&DashboardSnapshot>,
+) {
     if state.loaded.is_none() {
         state.reload();
     }
     rfc_card(ui, |ui| {
         let count = match &state.loaded {
-            Some(Ok(accounts)) => accounts.len(),
+            Some(Ok((agents, api))) => agents.len() + api.len(),
             _ => 0,
         };
         ui.horizontal(|ui| {
             ui.spacing = 6.0;
-            ui.styled_text("Agent accounts", TextStyle::new(13.5).weight(Weight::Semibold), TEXT_PRIMARY);
+            ui.styled_text(
+                "Agent accounts",
+                TextStyle::new(13.5).weight(Weight::Semibold),
+                TEXT_PRIMARY,
+            );
             if !state.adding
                 && rfc_action_button(ui, "Add account", Some(SEMANTIC_TEAL), 110.0, true, true)
             {
@@ -74,8 +102,8 @@ pub(super) fn show(ui: &mut Ui, brands: &BrandTextureAtlas, state: &mut AccountS
             }
         });
         ui.styled_text(
-            "The chat you open leads the work. Enable other accounts for each project on this machine.",
-            TextStyle::new(11.5),
+            "Your chat leads the work. Enable other accounts per project on this machine.",
+            TextStyle::new(11.5).wrap(ui.available_width()),
             TEXT_SECONDARY,
         );
         if let Some(Err(error)) = &state.loaded {
@@ -84,28 +112,67 @@ pub(super) fn show(ui: &mut Ui, brands: &BrandTextureAtlas, state: &mut AccountS
         }
         if state.adding {
             draw_rfc_divider(ui);
-            draw_form(ui, state);
+            draw_form(ui, state, config, snapshot);
         }
         if let Some(error) = &state.error {
             ui.styled_text(error, TextStyle::new(11.5), DOT_BAD);
         }
-        if state.expanded && let Some(Ok(accounts)) = &state.loaded {
-            let mut remove = None;
-            for account in accounts {
-                draw_rfc_divider(ui);
-                if draw_account(ui, brands, account) {
-                    remove = Some(account);
+        if state.expanded && count > 0 && let Some(Ok((agents, api))) = &state.loaded {
+            draw_rfc_divider(ui);
+            if count > 5 {
+                ui.add(TextEdit::new(&mut state.filter).hint("Find accounts, vendors or projects")
+                    .width(ui.available_width().min(460.0)));
+            } else {
+                state.filter.clear();
+            }
+            let query = state.filter.trim().to_lowercase();
+            let mut removal = None;
+            let mut rows = |ui: &mut Ui| {
+                let mut shown = 0;
+                for account in agents {
+                    let title = VENDORS.iter().find(|v| v.0 == account.vendor)
+                        .map(|v| v.1).unwrap_or(&account.vendor);
+                    let label = format!("{title} · {}", account.name);
+                    let folder = account.project.display().to_string();
+                    if !format!("{label} {folder}").to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    shown += 1;
+                    if draw_account(ui, brands, &account.vendor, &label, &folder,
+                        &format!("Profile   {}", account.home.display())) {
+                        removal = Some(account.remove());
+                    }
                 }
+                for account in api {
+                    let label = format!("{} · {} · API", account.connection, account.name);
+                    let folder = account.project.display().to_string();
+                    if !format!("{label} {folder} {}", account.model)
+                        .to_lowercase()
+                        .contains(&query)
+                    {
+                        continue;
+                    }
+                    shown += 1;
+                    if draw_account(ui, brands, &account.connection, &label, &folder,
+                        &format!("Model   {}", account.model)) {
+                        removal = Some(account.remove());
+                    }
+                }
+                if shown == 0 {
+                    ui.styled_text("No matching accounts.", TextStyle::new(11.5), TEXT_MUTED);
+                }
+            };
+            if count > 5 {
+                ScrollArea::new().id("project_accounts").height(270.0).show(ui, rows);
+            } else {
+                rows(ui);
             }
-            if !accounts.is_empty() {
-                ui.styled_text(
-                    "Removing an account here only disables it for the listed project. Your vendor login stays intact.",
-                    TextStyle::new(11.0),
-                    TEXT_MUTED,
-                );
-            }
-            if let Some(account) = remove {
-                match account.remove() {
+            ui.styled_text(
+                "Removing a registration keeps its vendor login and API connection intact.",
+                TextStyle::new(11.0).wrap(ui.available_width()), TEXT_MUTED,
+            );
+            if let Some(result) = removal {
+                match result {
                     Ok(()) => state.reload(),
                     Err(error) => state.error = Some(error),
                 }
@@ -114,38 +181,136 @@ pub(super) fn show(ui: &mut Ui, brands: &BrandTextureAtlas, state: &mut AccountS
     });
 }
 
-fn draw_form(ui: &mut Ui, state: &mut AccountSettings) {
-    let labels = VENDORS.map(|(_, label, _)| label);
-    let previous = state.vendor;
-    ui.add(Segmented::new(&mut state.vendor, &labels).fit().scale(0.9));
-    if previous != state.vendor {
-        state.home.clear();
-        state.error = None;
-    }
-    let (_, vendor, variable) = VENDORS[state.vendor];
-    ui.styled_text(
-        &format!("Sign in through {vendor} first. Use a separate {variable} folder for each login."),
-        TextStyle::new(11.5),
-        TEXT_SECONDARY,
-    );
+fn eligible(node: &RemoteNode) -> bool {
+    let name = node.name.trim().to_ascii_lowercase();
+    !name.is_empty()
+        && node.name.trim() == node.name
+        && !name.chars().any(char::is_control)
+        && !name.contains('/')
+        && name != "thisbe"
+        && !name.ends_with("-cli")
+        && !name.ends_with("-acp")
+        && node.api_key_env.as_deref().map(str::trim).is_some_and(|key| {
+            !key.is_empty() && !key.eq_ignore_ascii_case(murmur_core::GCLOUD_ADC_ENV_MARKER)
+        })
+}
+
+fn field(ui: &mut Ui, label: &str, draw: impl FnOnce(&mut Ui)) {
     let width = ui.available_width();
-    for (label, hint, value) in [
-        ("Account name", "Unique in this project, e.g. work-2", &mut state.name),
-        (variable, "Full path of the vendor profile folder", &mut state.home),
-        ("Project folder", "Full path of the exact project to enable", &mut state.project),
-    ] {
-        ui.horizontal(|ui| {
-            ui.spacing = 8.0;
-            ui.vertical(140.0, |ui| {
-                ui.styled_text(label, TextStyle::new(11.0).weight(Weight::Medium), TEXT_SECONDARY);
-            });
-            ui.add(TextEdit::new(value).hint(hint).width((width - 148.0).max(80.0)));
+    ui.horizontal(|ui| {
+        ui.spacing = 8.0;
+        ui.vertical(148.0, |ui| {
+            ui.styled_text(
+                label,
+                TextStyle::new(11.0).weight(Weight::Medium).wrap(144.0),
+                TEXT_SECONDARY,
+            );
         });
+        ui.vertical((width - 156.0).max(80.0), draw);
+    });
+}
+
+fn input(ui: &mut Ui, label: &str, hint: &str, value: &mut String) {
+    field(ui, label, |ui| {
+        ui.add(TextEdit::new(value).hint(hint).width(ui.available_width()));
+    });
+}
+
+fn draw_form(
+    ui: &mut Ui,
+    state: &mut AccountSettings,
+    config: &AppConfig,
+    snapshot: Option<&DashboardSnapshot>,
+) {
+    let old_mode = state.mode;
+    ui.add(Segmented::new(&mut state.mode, &["Agent login", "API connection"]).fit().scale(0.9));
+    if old_mode != state.mode {
+        state.clear_identity();
     }
-    let ready = [&state.name, &state.home, &state.project].iter().all(|v| !v.trim().is_empty());
+    let mut ready = false;
+    if state.mode == 0 {
+        let labels: Vec<_> = VENDORS.iter().map(|v| v.1).collect();
+        field(ui, "Vendor", |ui| {
+            if let Some(index) = pick_account_option(ui, "account_vendors", labels[state.vendor], &labels)
+                && index != state.vendor
+            {
+                state.vendor = index;
+                state.clear_identity();
+            }
+        });
+        let (_, vendor, variable) = VENDORS[state.vendor];
+        let help = if variable == "HOME" {
+            format!(
+                "Start {vendor} with a dedicated HOME and sign in there. Check the active account \
+                 in the client. Some vendors share OS keyring logins."
+            )
+        } else {
+            format!(
+                "Sign in through {vendor} first. Use a separate {variable} folder per login \
+                 and check the active account in the client."
+            )
+        };
+        ui.styled_text(&help, TextStyle::new(11.5).wrap(ui.available_width()), TEXT_SECONDARY);
+        input(ui, variable, "Full path of the vendor profile folder", &mut state.home);
+        ready = !state.home.trim().is_empty();
+    } else {
+        ui.styled_text(
+            "Add a connection below under Connected Providers with its own key name. \
+             Select it here to enable a model for this project.",
+            TextStyle::new(11.5).wrap(ui.available_width()), TEXT_SECONDARY,
+        );
+        let nodes = &config.remote_nodes;
+        let mut names: Vec<_> = nodes.iter()
+            .filter(|n| eligible(n))
+            .map(|n| n.name.as_str())
+            .collect();
+        names.sort_unstable();
+        if names.is_empty() {
+            ui.styled_text("No keyed API connections yet.", TextStyle::new(11.0), DOT_WARN);
+        } else {
+            field(ui, "Connection", |ui| {
+                let selected = if state.connection.is_empty() {
+                    "Choose a connection"
+                } else {
+                    &state.connection
+                };
+                if let Some(index) = pick_account_option(ui, "account_connections", selected, &names)
+                    && state.connection != names[index]
+                {
+                    if state.name.is_empty() || state.name == state.connection {
+                        state.name = names[index].to_string();
+                    }
+                    state.connection = names[index].to_string();
+                    state.model.clear();
+                    state.error = None;
+                }
+            });
+            if let Some(remote) = snapshot.and_then(|s| s.remote_nodes.iter()
+                .find(|n| n.name.eq_ignore_ascii_case(&state.connection)))
+                && !remote.models.is_empty()
+            {
+                let ids: Vec<_> = remote.models.iter().map(String::as_str).collect();
+                field(ui, "Available models", |ui| {
+                    if let Some(i) = pick_account_option(ui, "account_models", "Choose a model", &ids) {
+                        state.model = ids[i].to_owned();
+                    }
+                });
+            }
+            input(ui, "Model ID", "Upstream model ID, e.g. deepseek-chat", &mut state.model);
+            ready = names.contains(&state.connection.as_str()) && !state.model.trim().is_empty();
+        }
+    }
+    input(ui, "Account name", "Unique in this project, e.g. work-2", &mut state.name);
+    input(ui, "Project folder", "Full path of the exact project to enable", &mut state.project);
+    ready &= !state.name.trim().is_empty() && !state.project.trim().is_empty();
     ui.horizontal(|ui| {
         if rfc_action_button(ui, "Enable for project", Some(SEMANTIC_TEAL), 145.0, ready, true) {
-            match state.draft().save() {
+            let result = if state.mode == 0 {
+                state.draft().save()
+            } else {
+                state.api_draft().save()
+            };
+            match result {
                 Ok(()) => {
                     state.finish_add();
                     state.reload();
@@ -156,22 +321,26 @@ fn draw_form(ui: &mut Ui, state: &mut AccountSettings) {
         }
         if rfc_action_button(ui, "Cancel", None, 72.0, true, false) {
             state.adding = false;
-            state.home.clear();
-            state.name.clear();
+            state.clear_identity();
             state.project.clear();
-            state.error = None;
         }
     });
 }
 
-fn draw_account(ui: &mut Ui, brands: &BrandTextureAtlas, account: &AgentAccount) -> bool {
-    let title = VENDORS.iter().find(|v| v.0 == account.vendor)
-        .map(|v| v.1).unwrap_or(&account.vendor);
+fn draw_account(
+    ui: &mut Ui,
+    brands: &BrandTextureAtlas,
+    vendor: &str,
+    title: &str,
+    folder: &str,
+    detail: &str,
+) -> bool {
+    draw_rfc_divider(ui);
     let width = ui.available_width();
     ui.horizontal(|ui| {
         ui.spacing = 10.0;
         let badge = ui.allocate(vec2(28.0, 28.0));
-        let brand = BrandTextureAtlas::infer_provider_only(&account.vendor, None, None);
+        let brand = BrandTextureAtlas::infer_provider_only(vendor, None, None);
         if let Some(key) = brand && let Some(img) = brands.get(key) {
             draw_brand_texture_medallion(
                 &mut ui.painter(),
@@ -186,18 +355,18 @@ fn draw_account(ui: &mut Ui, brands: &BrandTextureAtlas, account: &AgentAccount)
         ui.vertical((width - 124.0).max(60.0), |ui| {
             ui.spacing = 2.0;
             ui.styled_text(
-                &format!("{title} · {}", account.name),
-                TextStyle::new(12.5).weight(Weight::Semibold),
+                title,
+                TextStyle::new(12.5).weight(Weight::Semibold).wrap(ui.available_width()),
                 TEXT_PRIMARY,
             );
             ui.styled_text(
-                &format!("Project   {}", account.project.display()),
-                TextStyle::new(11.0).mono(),
+                &format!("Project   {folder}"),
+                TextStyle::new(11.0).mono().wrap(ui.available_width()),
                 TEXT_SECONDARY,
             );
             ui.styled_text(
-                &format!("Profile   {}", account.home.display()),
-                TextStyle::new(11.0).mono(),
+                detail,
+                TextStyle::new(11.0).mono().wrap(ui.available_width()),
                 TEXT_MUTED,
             );
         });
@@ -245,7 +414,7 @@ mod tests {
             ..Default::default()
         };
         let saved = state.draft();
-        state.loaded = Some(Ok(vec![saved.clone()]));
+        state.loaded = Some(Ok((vec![saved.clone()], vec![])));
         state.name = "work-2".into();
         state.home = "/profiles/two".into();
         let mut ctx = Context::new();
@@ -253,12 +422,123 @@ mod tests {
         for (i, width) in [640.0, 640.0, 1280.0].into_iter().enumerate() {
             ctx.begin_frame(vec2(width, 720.0), 1.0, 0.05 * i as f64, &[]);
             region(&mut ctx, "providers", rect(0.0, 0.0, width, 720.0), |ui| {
-                show(ui, &brands, &mut state);
+                show(ui, &brands, &mut state, &AppConfig::default(), None);
             });
             ctx.end_frame();
         }
-        assert_eq!(state.loaded, Some(Ok(vec![saved])));
+        assert_eq!(state.loaded, Some(Ok((vec![saved], vec![]))));
         assert_eq!(state.name, "work-2");
         assert_eq!(state.home, "/profiles/two");
+    }
+
+    fn fixture_config() -> AppConfig {
+        let mut config = AppConfig::default();
+        config.remote_nodes.clear();
+        config.secrets_env_path.clear();
+        config.extra_env_paths.clear();
+        config.storage.dynamic_nodes_path.clear();
+        config
+    }
+
+    fn preset(id: &str) -> ProviderStatusEntry {
+        ProviderStatusEntry {
+            preset: murmur_core::default_provider_presets().into_iter().find(|p| p.id == id).unwrap(),
+            detected_env_key: Some(format!("MURMUR_TEST_{}_KEY", id.to_ascii_uppercase())),
+            key_detected: true,
+            key_source: None,
+            configured: false,
+        }
+    }
+
+    fn node(name: &str, key: Option<&str>) -> RemoteNode {
+        RemoteNode {
+            name: name.into(),
+            url: "https://example.invalid/v1".into(),
+            api_key_env: key.map(str::to_owned),
+            protocol: RemoteProtocol::OpenAi,
+            ephemeral: true,
+        }
+    }
+
+    #[test]
+    fn only_named_keyed_connections_can_be_selected_even_without_local_env_values() {
+        let key = Some("MURMUR_TEST_KEY_ON_DAEMON_ONLY");
+        assert!(eligible(&node("kimi-2", key)));
+        for name in ["", "THISBE", "example-cli", "test-ACP", "a/b", "a\nb", " padded"] {
+            assert!(!eligible(&node(name, key)));
+        }
+        for key in [None, Some("  "), Some(murmur_core::GCLOUD_ADC_ENV_MARKER)] {
+            assert!(!eligible(&node("invalid", key)));
+        }
+    }
+
+    #[test]
+    fn next_preset_skips_both_names_and_bound_keys() {
+        let mut entry = preset("kimi");
+        entry.configured = true;
+        let nodes = vec![
+            (node("KIMI-2", None), true),
+            (node("other", Some("murmur_test_kimi_key_3")), false),
+        ];
+        let mut state = ModelsSettingsState::default();
+        select_provider_preset(&mut state, &entry, &fixture_config(), &nodes);
+        assert_eq!(state.new_node_name, "kimi-4");
+        assert_eq!(state.new_node_api_key_env, "MURMUR_TEST_KIMI_KEY_4");
+    }
+
+    #[test]
+    fn ten_kimi_and_ten_deepseek_connections_keep_separate_keys_and_project_registrations() {
+        let mut config = fixture_config();
+        let mut providers = ModelsSettingsState::default();
+        let mut accounts = Vec::new();
+        for vendor in ["kimi", "deepseek"] {
+            let mut entry = preset(vendor);
+            for i in 1..=10 {
+                providers.new_node_secret_value = "discarded fixture".into();
+                providers.show_secret = true;
+                let nodes = config.effective_remote_nodes_with_source();
+                select_provider_preset(&mut providers, &entry, &config, &nodes);
+                let name = if i == 1 { vendor.into() } else { format!("{vendor}-{i}") };
+                let key = entry.detected_env_key.as_deref().unwrap();
+                let key = if i == 1 { key.into() } else { format!("{key}_{i}") };
+                assert_eq!(providers.new_node_name, name);
+                assert_eq!(providers.new_node_api_key_env, key);
+                assert!(providers.new_node_secret_value.is_empty() && !providers.show_secret);
+                config.remote_nodes.push(node(&name, Some(&key)));
+                accounts.push(ApiAccount {
+                    name: name.clone(),
+                    connection: name,
+                    model: format!("{vendor}-model"),
+                    project: "/code/Project".into(),
+                });
+                entry.configured = true;
+            }
+        }
+        let mut state = AccountSettings {
+            mode: 1,
+            adding: true,
+            expanded: true,
+            name: "work".into(),
+            connection: "deepseek-10".into(),
+            model: "  another-model  ".into(),
+            project: "/code/Project".into(),
+            loaded: Some(Ok((vec![], accounts))),
+            ..Default::default()
+        };
+        let mut ctx = Context::new();
+        let brands = BrandTextureAtlas::default();
+        for (i, width) in [640.0, 1280.0].into_iter().enumerate() {
+            ctx.begin_frame(vec2(width, 720.0), 1.0, 0.05 * i as f64, &[]);
+            region(&mut ctx, "providers", rect(0.0, 0.0, width, 720.0), |ui| {
+                show(ui, &brands, &mut state, &config, None);
+            });
+            ctx.end_frame();
+        }
+        assert_eq!(state.api_draft().target(), "deepseek-10/another-model");
+        assert_eq!(state.loaded.as_ref().unwrap().as_ref().unwrap().1.len(), 20);
+        state.finish_add();
+        assert_eq!(state.mode, 1);
+        assert_eq!(state.project, "/code/Project");
+        assert!(state.name.is_empty() && state.connection.is_empty() && state.model.is_empty());
     }
 }

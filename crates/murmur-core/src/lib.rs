@@ -5,7 +5,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod accounts;
 #[cfg(not(target_arch = "wasm32"))]
-pub use accounts::AgentAccount;
+pub use accounts::{ACCOUNT_VENDORS, AgentAccount, ApiAccount};
 pub mod api;
 pub mod config;
 pub mod engines;

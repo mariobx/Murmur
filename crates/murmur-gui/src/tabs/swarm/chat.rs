@@ -413,9 +413,10 @@ fn draw_account_picker(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataState) 
     ui.horizontal(|ui| {
         ui.spacing = 6.0;
         ui.styled_text("Account", small(11.0), TEXT_MUTED);
-        if ComboBox::new(&mut index, &labels).width((ui.available_width() - 4.0).max(100.0)).show(ui)
-            && index <= accounts.len()
-        {
+        if let Some(selected) = crate::tabs::models_settings::pick_account_option(
+            ui, "chat_accounts", labels[index], &labels,
+        ) && selected <= accounts.len() {
+            index = selected;
             chat.account = index.checked_sub(1).map(|i| accounts[i].to_owned());
             chat.approve_all = false;
         }

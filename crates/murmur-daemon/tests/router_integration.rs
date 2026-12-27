@@ -7223,3 +7223,6 @@ mod private;
 
 #[path = "router_integration/borrow.rs"]
 mod borrow;
+
+#[path = "router_integration/vendor_accounts.rs"]
+mod vendor_accounts;

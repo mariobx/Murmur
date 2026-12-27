@@ -6,21 +6,18 @@ const INTERACTIVE: &str =
     "This worker needs permission or input. Open its account in Swarm Chat to review the request.";
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 
-fn adapter(vendor: &str, config: &AppConfig) -> Result<Launch, String> {
-    if !matches!(vendor, "hermes" | "opencode") {
-        return Err("Unsupported named ACP worker.".into());
-    }
-    harnesses::build_launch(Some(vendor), None, &config.secrets_env_path)
-}
-
 pub(crate) fn named_worker_installed(vendor: &str, config: &AppConfig) -> bool {
-    adapter(vendor, config).is_ok()
+    harnesses::account_installed(vendor, config.custom_acp_command.as_deref())
 }
 
 pub(crate) async fn run_worker(
     config: &AppConfig, account: &AgentAccount, prompt: &str, delegate_id: &str,
 ) -> Result<String, String> {
-    let launch = adapter(&account.vendor, config)?;
+    let custom = config.custom_acp_command.as_deref();
+    let (_, id) = harnesses::account_harnesses(custom)
+        .find(|(vendor, _)| *vendor == account.vendor)
+        .ok_or("Unsupported named ACP worker.")?;
+    let launch = harnesses::build_launch(Some(id), custom, &config.secrets_env_path)?;
     one_turn(launch, account, prompt, delegate_id).await
 }
 
@@ -130,7 +127,11 @@ mod tests {
 [ "$MURMUR_ACCOUNT" = "fixture" ] || exit 2
 case "$1" in
   hermes) [ "$HERMES_HOME" = "$PWD/fixture" ] || exit 3 ;;
-  opencode) [ "$XDG_DATA_HOME" = "$PWD/fixture" ] || exit 4 ;;
+  opencode|poe) [ "$XDG_DATA_HOME" = "$PWD/fixture" ] || exit 4 ;;
+  antigravity|deepseek|custom) [ "$HOME" = "$PWD/fixture" ] || exit 5 ;;
+  gemini-cli) [ "$GEMINI_CLI_HOME" = "$PWD/fixture" ] || exit 6 ;;
+  kimi) [ "$KIMI_SHARE_DIR" = "$PWD/fixture" ] || exit 7 ;;
+  *) exit 8 ;;
 esac
 send() { echo "{\"jsonrpc\":\"2.0\",$1}"; }
 while read -r l; do
@@ -154,7 +155,7 @@ while read -r l; do
   esac
 done
 "#;
-        for vendor in ["opencode", "hermes"] {
+        for vendor in ["opencode", "poe", "hermes", "antigravity", "gemini-cli", "kimi", "deepseek", "custom"] {
             let dir = tempfile::tempdir().unwrap();
             let project = dir.path().canonicalize().unwrap();
             let account = AgentAccount {
@@ -167,7 +168,7 @@ done
                 ..Launch::default()
             };
             let result = one_turn(launch.clone(), &account, "review", "cli-42").await;
-            assert_eq!(result.unwrap(), "Reviewed");
+            assert_eq!(result.unwrap_or_else(|e| panic!("{vendor}: {e}")), "Reviewed");
             let error = one_turn(launch, &account, "edit", "cli-42").await.unwrap_err();
             assert_eq!(error, INTERACTIVE);
             assert_eq!(std::fs::read_to_string(account.project.join("decision")).unwrap(), "rejected\n");

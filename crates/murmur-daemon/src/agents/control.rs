@@ -278,11 +278,9 @@ impl Agents {
         &self, harness: Option<&str>, config: &AppConfig, folder: &std::path::Path, account: Option<&str>,
     ) -> Result<Launch, String> {
         let profile = account.map(|name| {
-            let vendor = match harness {
-                Some("claude-code") => "claude",
-                Some(id @ ("codex" | "hermes" | "opencode")) => id,
-                _ => return Err("Choose an agent that supports separate accounts.".to_string()),
-            };
+            let (vendor, _) = harnesses::account_harnesses(config.custom_acp_command.as_deref())
+                .find(|(_, id)| Some(*id) == harness)
+                .ok_or("Choose an agent that supports separate accounts.")?;
             AgentAccount::resolve(folder, vendor, name)
         }).transpose()?;
         let mut launch = match harness {

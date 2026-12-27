@@ -4,7 +4,7 @@
 
 Use the vendor's own sign-in flow with a separate profile directory for each account. Confirm the intended identity in the vendor client. Some profiles can inherit settings or use an operating system credential store. A separate folder alone does not prove a different billing identity.
 
-In the native **Providers** tab, select **Add account**, choose a vendor, enter a unique name such as `review`, and supply the existing profile directory and exact project folder. Repeat for each login. The same profile can be registered separately for a second project. Two registrations in one project cannot reuse a name or point the same vendor at the same directory.
+In the native **Providers** tab, select **Add account → Agent login**, choose a vendor, enter a unique name such as `review`, and supply the existing profile directory and exact project folder. Repeat for each login. The same profile can be registered separately for a second project. Two registrations in one project cannot reuse a name or point the same vendor at the same directory.
 
 | Vendor | Directory to register | Named worker target |
 | --- | --- | --- |
@@ -12,6 +12,19 @@ In the native **Providers** tab, select **Add account**, choose a vendor, enter 
 | [Codex](https://developers.openai.com/codex/config-advanced/) | `CODEX_HOME` | `codex-cli/default` or a supported CLI model |
 | [Hermes](https://hermesagent.com/docs/user-guide/profiles) | `HERMES_HOME` | `hermes-acp/default` |
 | [OpenCode](https://opencode.ai/docs/cli/providers) | `XDG_DATA_HOME`, the parent of OpenCode's data directory | `opencode-acp/default` |
+| [Google Antigravity](https://antigravity.google/docs/cli/reference/) | Dedicated home for the installed `agy acp` process | `antigravity-acp/default` |
+| [Google Gemini CLI](https://geminicli.com/docs/get-started/configuration-v1/) | `GEMINI_CLI_HOME` | `gemini-cli-acp/default` |
+| [Kimi Code](https://moonshotai.github.io/kimi-cli/en/configuration/env-vars.html) | `KIMI_SHARE_DIR` | `kimi-acp/default` |
+| DeepSeek CLI | Dedicated home for the installed ACP adapter | `deepseek-acp/default` |
+| [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/) | `QWEN_HOME` | `qwen-code-acp/default` |
+| [Mistral Vibe](https://docs.mistral.ai/vibe/code/cli/configuration) | `VIBE_HOME` | `mistral-acp/default` |
+| [Cline](https://docs.cline.bot/getting-started/config) | `CLINE_DIR` | `cline-acp/default` |
+| [Kiro CLI](https://kiro.dev/docs/cli/chat/configuration/) | `KIRO_HOME` | `kiro-acp/default` |
+| [Grok CLI](https://docs.grok.com/build/settings/reference) | `GROK_HOME` | `grok-acp/default` |
+| Goose | `GOOSE_PATH_ROOT` | `goose-acp/default` |
+| Poe via OpenCode | `XDG_DATA_HOME` | `poe-acp/default` |
+
+The picker also offers Cursor Agent, MiniMax CLI, GLM, Aider, Roo Code, Amp, Droid, Auggie and Custom ACP. These get a dedicated home and separate user configuration and data directories in the launched process. The custom command must be configured on this machine. Check [adapter compatibility](vendor-compatibility.md) before relying on a client for saved sessions or delegation. Murmur can register a profile before the adapter is installed. Only installed workers appear in project discovery.
 
 Use **Swarm → Chat → New / Saved** to select the project, agent and account. The conversation you speak to leads the work. Try “Ask another account enabled for this project to review this change.” The lead agent chooses the worker, subject to the vendor's capabilities and your permissions. You can also name a specific account. If a worker needs an interactive decision, open a chat with that account and give it the task there.
 
@@ -30,7 +43,17 @@ An ACP adapter that advertises HTTP MCP gets a session-specific Murmur server on
 
 ACP workers use the profile's configured model for one new turn. They receive no additional Murmur MCP server and cannot approve permission prompts. CLI workers use their installed vendor client. To link the vendor's own tool hooks to the originating worker, refresh the Murmur-generated Codex, Claude Code or Antigravity hooks through **Providers → Agent activity** and review them in the vendor client. A vendor must pass the worker environment to its hooks.
 
-The local registry is `agent-accounts.toml` next to the default Murmur configuration. It stores names, vendors and directories. **Remove** disables new launches through the registration. Stop existing chats separately. Existing terminal chat discovery uses the default vendor profile. Registration is a local routing preference. A worker still has its vendor's permissions and access to files available to the daemon user.
+The local registry is `agent-accounts.toml` next to the default Murmur configuration. It stores names, vendors, directories and API connection and model references. The vendor and the provider connection retain their own credentials. **Remove** disables new launches through the registration. Stop existing chats separately. Existing terminal chat discovery uses the default vendor profile. Registration is a local routing preference. A worker still has its vendor's permissions and access to files available to the daemon user.
+
+## Use ten Kimi and ten DeepSeek API accounts
+
+1. In **Providers → Connected Providers**, select Kimi and add the first connection. Pick the same preset again for each additional key. Murmur suggests unused names such as `kimi-2` and `KIMI_API_KEY_2`. Repeat with DeepSeek. The connections can share a URL and model. Use a separate key for each login.
+2. Open **Add account → API connection**. Select the connection, choose or enter its exact upstream model ID, give the account a unique name and select the project folder. Click **Enable for project** and repeat. Keyed provider presets and custom connections are supported. Dynamic nodes and Google Application Default Credentials are excluded.
+3. In a project chat, ask the lead agent to use the enabled accounts, or name one. For example, “Ask kimi-2 to review this diff and deepseek-3 to propose tests.” The agent must support Murmur MCP. API accounts run model requests. Use **Agent login** for an interactive vendor chat.
+
+A local MCP client uses the exact `name` and `model` from each `list_fleet.project_accounts` entry as `account` and `model`. Include the absolute `workspace` and select the account on each task. A batch of 20 tasks has up to 16 in flight at a time and returns all 20 results in request order. Missing keys, removed grants and mismatched targets fail the named request. The provider controls rate limits and billing.
+
+Removing a project registration leaves the underlying provider connection available through normal gateway routing. Remove the connection separately to stop that use. Keep keys out of prompts and MCP arguments.
 
 ## Share hardware through Thisbe
 

@@ -8,9 +8,9 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use futures_util::future::join_all;
+use futures_util::{StreamExt, stream};
 use murmur_core::{
-    AgentAccount, BackendKind, DashboardSnapshot, MURMUR_HDR_AGENT, MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT,
+    AgentAccount, ApiAccount, BackendKind, DashboardSnapshot, MURMUR_HDR_AGENT, MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT,
     MURMUR_HDR_REASON, MURMUR_HDR_SESSION, MURMUR_HDR_TASK, MURMUR_HDR_WORKSPACE,
     OrchestrateBatchRequest, OrchestrateFileRequest, OrchestrateSpawnResponse, OrchestratorMode,
     OrchestratorModeResponse, OrchestratorModeUpdateRequest, ProfileSetRequest, RoutingScope,
@@ -80,7 +80,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "stay_home": { "type": "boolean", "description":"Do not discover shared models." },
-                    "workspace": { "type": "string", "description": "Absolute project directory. Local clients receive project_accounts for named CLI or ACP delegation. Choose an eligible account when asked to delegate, honoring an explicit name." },
+                    "workspace": { "type": "string", "description": "Absolute project directory. Local clients receive project_accounts for named CLI, ACP and provider API delegation. Choose an eligible account when asked to delegate, honoring an explicit name." },
                     "caller_account": { "type": "string", "description": "Your own Murmur account name (MURMUR_ACCOUNT), to exclude from project_accounts." },
                     "task_type": { "type": "string", "description": "Optional task type filter (e.g. 'fix', 'review')." },
                     "online_only": { "type": "boolean", "default": true, "description": "Only include online engines." },
@@ -99,7 +99,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "prompt": { "type": "string", "description": "The user prompt to send." },
                     "model": { "type": "string", "default": "auto", "description": "Model ID or auto. For shared hardware, use a peer_models ID or thisbe/auto for a project-approved automatic choice. Requires an absolute workspace." },
                     "stay_home": { "type": "boolean", "description":"Prohibit Thisbe delegation." },
-                    "account": { "type": "string", "description": "Named agent account from list_fleet.project_accounts. Pass its explicit model target and absolute workspace." },
+                    "account": { "type": "string", "description": "Named agent or API account from list_fleet.project_accounts. Pass its explicit model target and absolute workspace." },
                     "caller_account": { "type": "string", "description": "Your Murmur account name to prevent self-delegation." },
                     "system": { "type": "string", "description": "Optional system message." },
                     "orchestrator": { "type": "string", "description": "Orchestrator name for tracing." },
@@ -125,7 +125,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "delegate_parallel",
-            "description": "Run prompts concurrently. CLI models and verify_cmd require loopback for the entire batch.",
+            "description": "Run all tasks in order of submission with up to 16 in flight. Named accounts, CLI workers and verify_cmd require loopback.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -139,7 +139,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                                 "prompt": { "type": "string" },
                                 "model": { "type": "string" },
                                 "stay_home": { "type": "boolean" },
-                                "account": { "type": "string", "description": "Named agent account from list_fleet.project_accounts. Use its explicit model target." },
+                                "account": { "type": "string", "description": "Named agent or API account from list_fleet.project_accounts. Use its explicit model target." },
                                 "system": { "type": "string" },
                                 "workspace": { "type": "string", "description": "Overrides the batch workspace. CLI models require an absolute directory if supplied." },
                                 "agent_name": { "type": "string" },
@@ -575,7 +575,7 @@ pub(crate) async fn mcp_post_handler(
                     }]
                 }),
                 "delegate" | "delegate_parallel"
-                    if !peer.is_loopback() && any_delegate(&args, |a| delegate_cli(a).is_some() || a.get("account").is_some()) => json!({
+                    if !peer.is_loopback() && any_delegate(&args, |a| delegate_cli(a).is_some() || a.get("account").is_some() || a["model"].as_str().and_then(acp_target).is_some()) => json!({
                         "isError": true,
                         "content": [{
                             "type": "text",
@@ -795,37 +795,61 @@ fn build_local_engine_fleet_entries(
 
 // Project grants apply only to local named workers. Do not publish profile
 // paths, grant lists or account labels in general fleet or LAN discovery.
-fn project_accounts(args: &Value, workers: &[String], config: &murmur_core::AppConfig) -> Vec<Value> {
-    let Some(path) = args["workspace"].as_str().map(Path::new).filter(|p| p.is_absolute()) else {
+pub(crate) fn api_available(account: &ApiAccount, config: &murmur_core::AppConfig) -> bool {
+    let mut matches = config.remote_nodes.iter().filter(|n| n.name.eq_ignore_ascii_case(&account.connection));
+    let Some(node) = matches.next() else { return false };
+    let Some(key) = node.api_key_env.as_deref().map(str::trim) else { return false };
+    matches.next().is_none() && !node.url.trim().is_empty() && !key.is_empty()
+        && !key.eq_ignore_ascii_case(murmur_core::GCLOUD_ADC_ENV_MARKER)
+        && config.resolve_env_secret(key).is_some()
+}
+
+fn project_accounts(args: &Value, workers: &[String], state: &DaemonState) -> Vec<Value> {
+    let Some(path) = args["workspace"].as_str().map(Path::new).filter(|p| p.is_absolute() && p.is_dir()) else {
         return Vec::new();
     };
     let Ok(project) = path.canonicalize() else { return Vec::new() };
+    let config = state.effective_config();
     let caller = args["caller_account"].as_str().unwrap_or_default();
-    AgentAccount::load().unwrap_or_default().into_iter()
-        .filter(|a| a.project == project && !a.name.eq_ignore_ascii_case(caller))
-        .filter_map(|a| {
-            let model = match a.vendor.as_str() {
-                "hermes" | "opencode" if crate::agents::named_worker_installed(&a.vendor, config) =>
-                    format!("{}-acp/default", a.vendor),
-                _ => {
-                    let id = format!("{}-cli/default", a.vendor);
-                    if !workers.contains(&id) { return None; }
-                    id
-                }
-            };
-            AgentAccount::resolve(&project, &a.vendor, &a.name).ok()?;
-            Some(json!({"name":a.name, "vendor":a.vendor, "model":model}))
-        }).collect()
+    let mut result = Vec::new();
+    let Ok((agents, api)) = AgentAccount::for_project(&project) else { return result };
+    for a in agents {
+        if a.name.eq_ignore_ascii_case(caller) { continue; }
+        let target = match a.vendor.as_str() {
+            "codex" | "claude" => {
+                let id = format!("{}-cli/default", a.vendor);
+                if !workers.contains(&id) { continue; }
+                id
+            }
+            vendor if crate::agents::named_worker_installed(vendor, &config) => format!("{vendor}-acp/default"),
+            _ => continue,
+        };
+        result.push(json!({"name":a.name, "vendor":a.vendor, "model":target, "kind":"agent"}));
+    }
+    for a in api {
+        if !a.name.eq_ignore_ascii_case(caller) && api_available(&a, &config)
+            && !state.is_model_forbidden(&a.connection, &a.model)
+        {
+            result.push(json!({"name":a.name, "vendor":a.connection, "model":a.target(), "kind":"api"}));
+        }
+    }
+    result
 }
 
-fn named_worker(args: &Value) -> Result<Option<AgentAccount>, String> {
-    let acp = match args["model"].as_str() {
-        Some("hermes-acp/default") => Some("hermes"),
-        Some("opencode-acp/default") => Some("opencode"),
-        Some(id) if id.starts_with("hermes-acp/") || id.starts_with("opencode-acp/") =>
-            return Err("Use the model configured in the selected ACP profile.".into()),
-        _ => None,
-    };
+fn acp_target(model: &str) -> Option<(&str, &str)> {
+    let (node, choice) = model.split_once('/')?;
+    let vendor = node.strip_suffix("-acp")?;
+    murmur_core::ACCOUNT_VENDORS.iter().any(|v| v.0 == vendor).then_some((vendor, choice))
+}
+
+enum NamedWorker {
+    Native(AgentAccount),
+    Api(ApiAccount),
+}
+
+fn named_worker(state: &DaemonState, args: &Value) -> Result<Option<NamedWorker>, String> {
+    let model = args["model"].as_str().unwrap_or("");
+    let acp = acp_target(model);
     let Some(value) = args.get("account") else {
         if acp.is_some() || (delegate_cli(args).is_some() && args.get("caller_account").is_some()) {
             return Err("Choose a project account from list_fleet.".into());
@@ -839,13 +863,24 @@ fn named_worker(args: &Value) -> Result<Option<AgentAccount>, String> {
             return Err("Choose a worker other than the current account.".into());
         }
     }
-    let vendor = match delegate_cli(args) {
-        Some((SubscriptionBridgeKind::ClaudeCli, _)) => "claude",
-        Some((SubscriptionBridgeKind::CodexCli, _)) => "codex",
-        _ => acp.ok_or("Named workers require a supported CLI or ACP target.")?,
+    let project = Path::new(args["workspace"].as_str().ok_or("Specify the full project folder for this account.")?);
+    let vendor = match (delegate_cli(args), acp) {
+        (Some((SubscriptionBridgeKind::ClaudeCli, _)), _) => "claude",
+        (Some((SubscriptionBridgeKind::CodexCli, _)), _) => "codex",
+        (Some((SubscriptionBridgeKind::AntigravityCli, _)), _) => "antigravity",
+        (_, Some((vendor, "default"))) => vendor,
+        (_, Some(_)) => return Err("Use the model configured in the selected ACP profile.".into()),
+        _ => {
+            let account = ApiAccount::resolve(project, name, model)?;
+            if !api_available(&account, &state.effective_config())
+                || state.is_model_forbidden(&account.connection, &account.model)
+            {
+                return Err("This provider connection or key is unavailable for this model.".into());
+            }
+            return Ok(Some(NamedWorker::Api(account)));
+        }
     };
-    let project = args["workspace"].as_str().ok_or("Specify the full project folder for this account.")?;
-    AgentAccount::resolve(Path::new(project), vendor, name).map(Some)
+    AgentAccount::resolve(project, vendor, name).map(|a| Some(NamedWorker::Native(a)))
 }
 
 async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value, local: bool) -> Value {
@@ -1017,7 +1052,7 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value, local: bool) 
     };
 
     if local && args.get("workspace").is_some() {
-        summary["project_accounts"] = json!(project_accounts(args, &local_cli_workers, &state.config));
+        summary["project_accounts"] = json!(project_accounts(args, &local_cli_workers, state));
         if let Some(folder) = args["workspace"].as_str() && args["stay_home"] != true {
             let peers = crate::thisbe::models(Path::new(folder)).await;
             summary["peer_models"] = Value::Array(peers.iter().map(|p| json!({
@@ -1102,8 +1137,10 @@ async fn delegate_once(state: &Arc<DaemonState>, args: &Value, feedback: &str) -
         }
     };
 
-    let account = match named_worker(args) {
-        Ok(account) => account,
+    let (account, api_account) = match named_worker(state, args) {
+        Ok(Some(NamedWorker::Native(a))) => (Some(a), None),
+        Ok(Some(NamedWorker::Api(a))) => (None, Some(a)),
+        Ok(None) => (None, None),
         Err(error) => return json!({"ok":false, "error":error}),
     };
     let asked_model = args
@@ -1157,6 +1194,12 @@ async fn delegate_once(state: &Arc<DaemonState>, args: &Value, feedback: &str) -
         .get("route_reason")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let (agent_name, task_type) = if let Some(a) = &api_account {
+        let label = agent_name.map_or_else(|| a.name.clone(), |label| format!("{} · {label}", a.name));
+        (Some(label), Some("subagent".into()))
+    } else {
+        (agent_name, task_type)
+    };
     let max_tokens = args.get("max_tokens").and_then(|v| v.as_u64());
     let temperature = args.get("temperature").and_then(|v| v.as_f64());
     let no_think = args.get("no_think").and_then(|v| v.as_bool());
@@ -1174,8 +1217,7 @@ async fn delegate_once(state: &Arc<DaemonState>, args: &Value, feedback: &str) -
     if cli.is_some() || account.is_some() {
         let (node, cli_model) = match (cli, account.as_ref()) {
             (Some((kind, model)), _) => (kind.node_name(), model),
-            (None, Some(a)) if a.vendor == "hermes" => ("hermes-acp", "default"),
-            (None, Some(a)) if a.vendor == "opencode" => ("opencode-acp", "default"),
+            (None, Some(_)) => model.split_once('/').expect("validated ACP target"),
             _ => return json!({"ok":false, "error":"Unknown agent target."}),
         };
         if cli_model.is_empty() {
@@ -1320,6 +1362,14 @@ async fn delegate_once(state: &Arc<DaemonState>, args: &Value, feedback: &str) -
 
     let borrowed = model.starts_with("thisbe/");
     let mut req = state.client.post(&url).json(&body);
+    if let Some(a) = &api_account {
+        let Some(folder) = a.project.to_str() else {
+            return json!({"ok":false, "error":"This account requires a UTF-8 project path."});
+        };
+        let encoded = percent_encoding::utf8_percent_encode(folder, percent_encoding::NON_ALPHANUMERIC);
+        req = req.header("x-murmur-api-account", &a.name)
+            .header("x-murmur-api-project", encoded.to_string());
+    }
     if borrowed {
         let Some(folder) = workspace.as_deref().filter(|s| Path::new(s).is_absolute()) else {
             return json!({"ok":false, "error":"Peer delegation requires the full project directory."});
@@ -1557,6 +1607,9 @@ async fn delegate_once(state: &Arc<DaemonState>, args: &Value, feedback: &str) -
         "usage": usage,
         "request_id": request_id,
     });
+    if let Some(a) = api_account {
+        out["account"] = json!(a.name);
+    }
     if let Some((person, route)) = peer_info {
         out["person"] = json!(person);
         out["model"] = json!(route);
@@ -1641,10 +1694,9 @@ async fn handle_delegate_parallel(state: &Arc<DaemonState>, args: &Value) -> Val
     let top_sid = args.get("session_id").and_then(|v| v.as_str());
     let top_parent = args.get("parent_request_id").and_then(|v| v.as_str());
 
-    let capped: Vec<Value> = tasks
-        .iter()
-        .take(16)
-        .map(|t| {
+    let total = tasks.len();
+    let queued = tasks.iter()
+        .map(|t: &Value| {
             let mut item = t.clone();
             if let Some(obj) = item.as_object_mut() {
                 if let Some(caller) = args.get("caller_account") {
@@ -1672,19 +1724,12 @@ async fn handle_delegate_parallel(state: &Arc<DaemonState>, args: &Value) -> Val
                 }
             }
             item
-        })
-        .collect();
-    let total = capped.len();
-
-    let futures: Vec<_> = capped
-        .into_iter()
-        .map(|task| {
-            let state = Arc::clone(state);
-            async move { handle_delegate(&state, &task).await }
-        })
-        .collect();
-
-    let results = join_all(futures).await;
+        }).collect::<Vec<_>>();
+    // Bound simultaneous work without dropping later accounts. Preserve request order.
+    let results: Vec<Value> = stream::iter(queued)
+        .map(|task| async move { handle_delegate(state, &task).await })
+        .buffered(16)
+        .collect().await;
     let succeeded = results
         .iter()
         .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))

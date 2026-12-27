@@ -110,7 +110,9 @@ Use the in-app **Connect** wizard (Step 3) for 1-click copy snippets or explicit
 
 ### Use multiple vendor logins in one project
 
-Open **Providers → Add account** to register each existing vendor profile. In **Swarm → Chat → New / Saved**, choose the account that will lead the conversation. See [project accounts and shared models](docs/project-accounts.md) for profile folders, MCP delegation and the optional Thisbe interface.
+Open **Providers → Add account → Agent login** to register profiles for Google Antigravity, Gemini CLI, Kimi Code, DeepSeek CLI or any other built-in or custom ACP adapter. Check the active login in each client, especially if it uses an OS keyring. In **Swarm → Chat → New / Saved**, choose the account that will lead the conversation. See [project accounts and shared models](docs/project-accounts.md) for profile folders, MCP delegation and the optional Thisbe interface.
+
+For API workers, select a preset again under **Connected Providers** to create a separate connection with a new key name. Use **Add account → API connection** to enable each connection and model for the project. See [ten Kimi and ten DeepSeek accounts](docs/project-accounts.md#use-ten-kimi-and-ten-deepseek-api-accounts) for setup and batching.
 
 ### Use two API accounts with the same model
 

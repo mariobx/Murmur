@@ -106,7 +106,12 @@ pub(super) fn infer_endpoint_brand(
 
     // A directly delegated CLI keeps its own badge even if its model is from another vendor.
     match n.as_str() {
-        "antigravity-cli" => return EndpointBrand::Antigravity,
+        "antigravity-cli" | "antigravity-acp" => return EndpointBrand::Antigravity,
+        "gemini-cli-acp" => return EndpointBrand::Gemini,
+        "kimi-acp" => return EndpointBrand::Kimi,
+        "deepseek-acp" => return EndpointBrand::DeepSeek,
+        "mistral-acp" => return EndpointBrand::Mistral,
+        "grok-acp" => return EndpointBrand::Xai,
         "codex-cli" => return EndpointBrand::OpenAi,
         "claude-cli" => return EndpointBrand::Anthropic,
         "hermes-acp" => return EndpointBrand::Nous,

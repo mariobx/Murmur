@@ -1212,6 +1212,24 @@ async fn proxy_openai_request(
 
     let eff_cfg = state.effective_config();
     let effective_nodes = eff_cfg.effective_remote_nodes();
+    // MCP and the gateway read separate configuration snapshots. Recheck the
+    // exact project grant here so a removed provider cannot fall back to local.
+    if let Some(label) = incoming_headers.get("x-murmur-api-account") {
+        let project = incoming_headers.get("x-murmur-api-project")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| percent_encoding::percent_decode_str(s).decode_utf8().ok());
+        let valid = client_ip.is_some_and(|addr| addr.ip().is_loopback())
+            && label.to_str().ok().zip(project).and_then(|(name, project)| {
+                murmur_core::ApiAccount::resolve(std::path::Path::new(project.as_ref()), name, &asked_model).ok()
+            }).is_some_and(|a| {
+                crate::mcp::api_available(&a, &eff_cfg)
+                    && !state.is_model_forbidden(&a.connection, &a.model)
+                    && resolve_remote_node(&effective_nodes, &asked_model).is_some()
+            });
+        if !valid {
+            return (StatusCode::FORBIDDEN, "Project API account unavailable.").into_response();
+        }
+    }
     let _waiting = resolve_remote_node(&effective_nodes, &asked_model).is_none()
         .then(|| state.owner_waiting());
     let target = if let Some((node, stripped_model)) =

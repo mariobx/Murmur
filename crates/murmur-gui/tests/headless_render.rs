@@ -908,3 +908,36 @@ fn render_swarm_visual_invariants_pixel_checks() {
         );
     }
 }
+
+#[test]
+fn render_project_account_picker() {
+    let (out, _guard) = screenshot_output_dir();
+    let (w, h) = (1280, 800);
+    let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
+    let mut app = MurmurApp::with_demo_data(4);
+    app.set_accent_preset(AccentPreset::ProMonochrome);
+    app.setup(&mut host.ctx);
+    host.settle(&mut app, 2.0);
+    let mut before = host.pixels();
+    for (name, x, y) in [
+        ("agent_profile", 195.0, 109.0),
+        ("agent_vendors", 245.0, 216.0),
+    ] {
+        for event in [Event::PointerMoved(vec2(x, y)), Event::PointerDown, Event::PointerUp] {
+            host.step(&mut app, 1.0 / 60.0, &[event]);
+        }
+        host.settle(&mut app, 1.0);
+        let after = host.pixels();
+        save_and_verify_png(&out.join(format!("{name}.png")), w, h, &after);
+        assert!(diff_fraction(&before, &after) > 0.005, "{name} did not open");
+        before = after;
+    }
+    host.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(vec2(270.0, 316.0))]);
+    for _ in 0..5 {
+        host.step(&mut app, 1.0 / 60.0, &[Event::Scroll(vec2(0.0, -220.0))]);
+    }
+    host.settle(&mut app, 1.0);
+    let after = host.pixels();
+    save_and_verify_png(&out.join("agent_vendors_end.png"), w, h, &after);
+    assert!(diff_fraction(&before, &after) > 0.002, "Expected the later vendors to be reachable");
+}

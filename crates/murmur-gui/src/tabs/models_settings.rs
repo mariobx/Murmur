@@ -648,7 +648,7 @@ pub fn show_providers_tab(
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        accounts::show(ui, brands, &mut state.accounts);
+        accounts::show(ui, brands, &mut state.accounts, config, snapshot);
         ui.space(8.0);
     }
 
@@ -1075,7 +1075,8 @@ fn draw_remote_nodes_section(
                 TextStyle::new(11.5),
                 TEXT_MUTED,
             );
-        } else {
+        }
+        let mut draw_nodes = |ui: &mut Ui| {
             let old_spacing = ui.spacing;
             ui.spacing = 0.0;
             for (idx, rn) in display_nodes.iter().enumerate() {
@@ -1277,13 +1278,18 @@ fn draw_remote_nodes_section(
                 }
             }
             ui.spacing = old_spacing;
+        };
+        if display_nodes.len() > 6 {
+            ScrollArea::new().id("connected_providers").height(270.0).show(ui, draw_nodes);
+        } else {
+            draw_nodes(ui);
         }
 
         // Vendor Presets (with full-color vendor logos!)
         ui.space(6.0);
         draw_rfc_divider(ui);
         ui.space(4.0);
-        draw_provider_preset_strip(ui, brands, state, providers);
+        draw_provider_preset_strip(ui, brands, state, providers, config, &effective_nodes);
 
         // Add Custom Provider + API Key Form
         ui.space(6.0);
@@ -1293,11 +1299,77 @@ fn draw_remote_nodes_section(
     });
 }
 
+// The standard combo draws every item in one popup. Use a bounded menu so the
+// last provider remains reachable on small screens and with large account lists.
+pub(super) fn pick_account_option(ui: &mut Ui, id: &'static str, selected: &str, choices: &[&str]) -> Option<usize> {
+    let width = ui.available_width().min(420.0);
+    let chars = ((width - 62.0) / 9.0).max(8.0) as usize;
+    let mut chosen = None;
+    let button = MenuButton::new(&truncate_chars(selected, chars)).chevron()
+        .min_width(width).menu_width(width).show(ui, |ui| {
+            let height = choices.len().min(6) as f32 * 36.0;
+            ui.spacing = 0.0;
+            ScrollArea::new().id(id).height(height).show_rows(ui, 36.0, choices.len(), |ui, rows| {
+                for index in rows {
+                    let name = choices[index];
+                    let label = truncate_chars(name, chars);
+                    let row = ui.add(MenuItem::new(&label).checked(name == selected));
+                    if row.clicked {
+                        chosen = Some(index);
+                    }
+                    if name.chars().count() > chars {
+                        let _ = row.on_hover_text(ui, name);
+                    }
+                }
+            });
+        });
+    if chosen.is_some() {
+        ui.ctx.set_popup(button.id, false);
+    }
+    chosen
+}
+
+// Repeated clicks prepare a new identity. Do not put the previous key or an
+// already bound key reference in a new provider's form.
+fn select_provider_preset(
+    state: &mut ModelsSettingsState,
+    entry: &ProviderStatusEntry,
+    config: &AppConfig,
+    nodes: &[(RemoteNode, bool)],
+) {
+    let base = &entry.preset.id;
+    let key = entry.detected_env_key.as_ref().or_else(|| entry.preset.env_keys.first())
+        .map(String::as_str).unwrap_or("");
+    // ADC names an authentication mechanism, not an API key.
+    let numbered = !key.is_empty() && key != murmur_core::GCLOUD_ADC_ENV_MARKER;
+    let first = if entry.configured { 2 } else { 1 };
+    for n in first.. {
+        let name = if n == 1 { base.clone() } else { format!("{base}-{n}") };
+        let env = if n == 1 || !numbered { key.to_string() } else { format!("{key}_{n}") };
+        if nodes.iter().any(|(node, _)| node.name.eq_ignore_ascii_case(&name)
+            || (numbered && node.api_key_env.as_deref().is_some_and(|k| k.trim().eq_ignore_ascii_case(&env))))
+            || (n > 1 && numbered && config.resolve_env_secret_source(&env).is_some())
+        {
+            continue;
+        }
+        state.new_node_name = name;
+        state.new_node_api_key_env = env;
+        break;
+    }
+    state.new_node_secret_value.clear();
+    state.show_secret = false;
+    state.new_node_url = entry.preset.default_url.clone();
+    state.new_node_protocol_idx = protocol_to_idx(entry.preset.protocol);
+    state.new_node_ephemeral = true;
+}
+
 fn draw_provider_preset_strip(
     ui: &mut Ui,
     brands: &BrandTextureAtlas,
     state: &mut ModelsSettingsState,
     providers: &[ProviderStatusEntry],
+    config: &AppConfig,
+    nodes: &[(RemoteNode, bool)],
 ) {
     let mut detected_keys: Vec<&str> = Vec::new();
     for entry in providers {
@@ -1378,8 +1450,8 @@ fn draw_provider_preset_strip(
         p.text(vec2(sub_r.min.x + 13.0, sub_r.min.y), &sub_lay, TEXT_SECONDARY);
     } else {
         ui.styled_text(
-            "Pick a vendor preset (Nous, OpenRouter, Kimi, Claude, Gemini) to fill the form, or enter any custom URL below.",
-            TextStyle::new(10.5),
+            "Pick a preset or enter a custom URL. Pick the same preset again for another account with its own key.",
+            TextStyle::new(10.5).wrap(avail_w),
             TEXT_MUTED,
         );
     }
@@ -1391,7 +1463,7 @@ fn draw_provider_preset_strip(
     let flow_w = ui.available_width().max(120.0);
     let label_st = TextStyle::new(11.0).weight(Weight::Medium);
     let added_st = TextStyle::new(9.5).weight(Weight::Medium).mono();
-    let added_lay = ui.layout_text("added", &added_st);
+    let added_lay = ui.layout_text("+ another", &added_st);
 
     let mut layouts = Vec::with_capacity(providers.len());
     let mut imgs = Vec::with_capacity(providers.len());
@@ -1447,11 +1519,12 @@ fn draw_provider_preset_strip(
         let hov = ui
             .ctx
             .animate_bool(chip_id.with("hov"), resp.hovered, Tuning::SNAP);
-        let selected = !state.new_node_name.trim().is_empty()
-            && state
-                .new_node_name
-                .trim()
-                .eq_ignore_ascii_case(&entry.preset.id);
+        let name = state.new_node_name.trim();
+        let selected = name.eq_ignore_ascii_case(&entry.preset.id)
+            || (state.new_node_url == entry.preset.default_url
+                && name.rsplit_once('-').is_some_and(|(base, suffix)| {
+                    base.eq_ignore_ascii_case(&entry.preset.id) && suffix.parse::<usize>().is_ok()
+                }));
 
         let bg = if selected {
             BG_ACTIVE
@@ -1512,15 +1585,10 @@ fn draw_provider_preset_strip(
             }
         }
 
-        let tip = if let Some(ref key) = entry.detected_env_key {
-            if entry.configured {
-                format!("{} ({key} found, already added)", entry.preset.description)
-            } else {
-                format!(
-                    "{} ({key} found in env, click to fill)",
-                    entry.preset.description
-                )
-            }
+        let tip = if entry.configured {
+            format!("{} (add another connection)", entry.preset.description)
+        } else if let Some(ref key) = entry.detected_env_key {
+            format!("{} ({key} found in env, click to fill)", entry.preset.description)
         } else if let Some(first_key) = entry.preset.env_keys.first() {
             format!(
                 "{} (uses {first_key}, click to fill)",
@@ -1532,15 +1600,7 @@ fn draw_provider_preset_strip(
         let _ = resp.on_hover_text(ui, &tip);
 
         if resp.clicked() {
-            state.new_node_name = entry.preset.id.clone();
-            state.new_node_url = entry.preset.default_url.clone();
-            state.new_node_api_key_env = entry
-                .detected_env_key
-                .clone()
-                .or_else(|| entry.preset.env_keys.first().cloned())
-                .unwrap_or_default();
-            state.new_node_protocol_idx = protocol_to_idx(entry.preset.protocol);
-            state.new_node_ephemeral = true;
+            select_provider_preset(state, entry, config, nodes);
         }
     }
 
@@ -1711,14 +1771,36 @@ fn draw_add_remote_node_form(
                 Some(trimmed.to_string())
             }
         };
-        if let Some(ref env_k) = api_key_env
-            && !state.new_node_secret_value.trim().is_empty()
+        // SaveSecret dispatches before app.rs validates the node. Never change
+        // an existing account on a rejected Add or an accidental key collision.
+        let nodes = config.effective_remote_nodes();
+        if nodes.iter().any(|node| node.name.eq_ignore_ascii_case(&name))
+            || !(url.starts_with("https://") || url.starts_with("http://"))
         {
+            ui.ctx.toast(Some(Icon::Warning), "Use a unique provider name and an HTTP or HTTPS URL.");
+            ui.spacing = old_spacing;
+            return;
+        }
+        if !state.new_node_secret_value.trim().is_empty() {
+            let Some(ref env_k) = api_key_env else {
+                ui.ctx.toast(Some(Icon::Warning), "Enter an environment variable name for this key.");
+                ui.spacing = old_spacing;
+                return;
+            };
+            if env_k == murmur_core::GCLOUD_ADC_ENV_MARKER
+                || nodes.iter().any(|node| node.api_key_env.as_deref().is_some_and(|k| k.trim().eq_ignore_ascii_case(env_k)))
+                || config.resolve_env_secret_source(env_k).is_some()
+            {
+                ui.ctx.toast(Some(Icon::Warning), "This key name is in use. Choose a new one or clear the pasted key.");
+                ui.spacing = old_spacing;
+                return;
+            }
             pending_cmds.push(ClientCommand::SaveSecret {
                 env_key: env_k.clone(),
                 value: state.new_node_secret_value.trim().to_string(),
             });
             state.new_node_secret_value.clear();
+            state.show_secret = false;
         }
         let protocol = protocol_from_idx(state.new_node_protocol_idx);
         state.node_action = Some(NodeEditAction::Add {
@@ -1766,6 +1848,7 @@ fn draw_add_remote_node_form(
                 state.show_secret = !state.show_secret;
             }
             let can_save_key = !state.new_node_api_key_env.trim().is_empty()
+                && state.new_node_api_key_env.trim() != murmur_core::GCLOUD_ADC_ENV_MARKER
                 && !state.new_node_secret_value.trim().is_empty();
             if rfc_action_button(
                 ui,
