@@ -110,6 +110,30 @@ Use the in-app **Connect** wizard (Step 3) for 1-click copy snippets or explicit
 
 ---
 
+## Control Agents from Murmur
+
+Start Claude Code from the Swarm view, chat with it, and approve or deny what it wants to do. This is off by default and only works on the machine `murmurd` runs on.
+
+1. Install [Claude Code](https://code.claude.com/docs) and sign in to it. Murmur uses that installation and never sees the sign-in. Then install the adapter, which needs Node.js:
+   ```bash
+   npm install -g @agentclientprotocol/claude-agent-acp
+   ```
+2. Create a token and restart `murmurd`. The token is shown once; Murmur stores only a hash of it.
+   ```bash
+   murmurd --new-agent-token
+   ```
+3. In the **Models** tab, paste the token under **Agent Control** and turn the switch on. The app forgets the token when it closes, so you paste it again next time.
+4. In the **Swarm** tab, click the node in the middle, open **Chat**, and start an agent with the full path of a folder.
+
+An agent waits, marked **NEEDS YOU**, until you answer its request. **Stop** ends what it is doing, and **End** closes it. Turning the switch off, or stopping `murmurd`, ends every agent and what it started.
+
+**Before you use it:**
+- An approved command runs as you, with your files and your network access. Read it first: the command or edit is shown in full, above the agent's own description of it.
+- Claude Code asks before it runs commands, changes files, uses the web, or calls MCP tools. It can read files in the folder without asking.
+- Murmur keeps the chat itself only in memory, but your messages and the start of each tool call are saved in Murmur's traces, like those of other agents.
+
+---
+
 ## Configuration (`~/.config/murmur/config.toml`)
 
 Murmur runs with zero configuration required. To customize bind address, engine URLs, retention, appearance, or remote/cloud nodes, edit `~/.config/murmur/config.toml`:
@@ -119,6 +143,8 @@ host = "127.0.0.1"
 port = 11435
 # Web apps on other sites that may call Murmur from a browser (localhost always can).
 allowed_origins = ["https://chat.example.com"]
+# Start and control agents from the app. Also needs a token (see Control Agents from Murmur).
+agent_control = false
 models_dir = "/path/to/models"
 secrets_env_path = "/home/you/.config/murmur/secrets.env"
 wake_lock = "on-inference"
@@ -168,6 +194,7 @@ protocol = "openai"
 - **Loopback + CSRF Protection:** Local admin endpoints (`/api/v1/secrets`, `/api/v1/providers/test`, `/api/v1/providers/nodes`, `/api/v1/onboarding/*`) reject non-loopback peers (even if `host = "0.0.0.0"`) and block cross-origin browser `Origin` headers with `403 Forbidden`.
 - **Browser Guard:** Web pages can only use the gateway, traces, and live stream if they are served from localhost or listed in `allowed_origins`. Admin endpoints and `/mcp` accept localhost pages only. Behind a reverse proxy on the same machine, list the public origin in `allowed_origins`. CLI tools, SDKs, hooks, and peer Murmur nodes are unaffected.
 - **MCP Guard:** `/mcp` blocks cross-origin browser requests the same way. Clients on other machines can use `list_fleet`, `delegate`, `delegate_parallel`, `report_status`, and `route_task`; tools that run commands, write files, or change settings work only over loopback, and so does `verify_cmd` in `delegate`.
+- **Agent Control:** Off by default. Every request needs the token, also the one that turns it on, and is only accepted from this machine and from Murmur's own page, even with `host = "0.0.0.0"`. Nothing is approved automatically: each approval answers one request, once, and options such as "always allow" are not offered. Agents don't get the token, and approvals are not available through MCP. Don't approve commands that run `murmurd --new-agent-token` or change Murmur's files, because an agent could use them to get control.
 - **Secret Isolation:** API keys saved through the GUI are written atomically to `~/.config/murmur/secrets.env` with `chmod 0600` permissions, wrapped in redacted `SecretString` types, never echoed by API endpoints, and never written to `config.toml` or logs.
 - **Non-Destructive Auto-Configure:** Optional orchestrator setup previews exact target files before writing and creates a `.murmur.bak` backup of any pre-existing file.
 
