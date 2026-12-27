@@ -1,4 +1,5 @@
 use super::*;
+use crate::agents::{LiveChats, LiveDelivery};
 
 pub(super) fn thread_label(title: &str, id: &str) -> String {
     let trimmed = title.trim();
@@ -85,7 +86,24 @@ impl ChatState {
         list
     }
 
+    fn finish_delivery(&mut self, view: &LiveChats) {
+        let Some((target, before, draft)) = &self.queueing else { return };
+        if view.complete && view.attempts == *before { return; }
+        if view.attempts > *before && view.receipt.as_deref()
+            .is_some_and(|id| identity(view.instance.as_deref(), id) == *target) {
+            let current = if self.agent.as_ref() == Some(target) {
+                Some(&mut self.draft)
+            } else {
+                self.drafts.get_mut(target)
+            };
+            if let Some(text) = current && text == draft { text.clear(); }
+        }
+        self.queueing = None;
+        self.poll = None;
+    }
+
     pub(super) fn poll_live(&mut self, live: &LiveDataState) -> Option<AgentCommand> {
+        self.finish_delivery(&live.agents.live);
         let harness = self.harness.clone()?;
         if self.folder.is_empty() || live.agents.harnesses.is_empty() { return None; }
         let view = &live.agents.live;
@@ -101,10 +119,45 @@ impl ChatState {
         }
         let id = self.live_id(live).filter(|_| view.instance.is_some());
         let interval = if id.is_some() { 2 } else { 8 };
-        if view.busy || self.poll.is_some_and(|t| t.elapsed().as_secs() < interval) { return None; }
+        if view.busy || self.queueing.is_some() || self.poll.is_some_and(|t| t.elapsed().as_secs() < interval) { return None; }
         self.poll = Some(web_time::Instant::now());
-        Some(AgentCommand::Live { folder:self.folder.clone(), harness, id, instance:same.then(|| view.instance.clone()).flatten(), text:None })
+        Some(AgentCommand::Live {
+            folder:self.folder.clone(), harness, id, instance:same.then(|| view.instance.clone()).flatten(),
+            text:None, delivery:LiveDelivery::Auto,
+        })
     }
+
+    fn submit_live(&mut self, view: &LiveChats, id: String, delivery: LiveDelivery) -> AgentCommand {
+        self.queueing = Some((identity(view.instance.as_deref(), &id), view.attempts, self.draft.clone()));
+        self.scrolled_up = false;
+        AgentCommand::Live {
+            folder:self.folder.clone(), harness:view.harness.clone(), id:Some(id),
+            instance:view.instance.clone(), text:Some(self.draft.clone()), delivery,
+        }
+    }
+}
+
+fn live_buttons(ui: &mut Ui, active: bool, ready: bool, status: &str) -> Option<LiveDelivery> {
+    let width = ui.available_width();
+    let button = if active { ((width - 6.0) / 2.0).clamp(52.0, 64.0) } else { width.min(64.0) };
+    let row = if active { button * 2.0 + 6.0 } else { button };
+    let inline = row + 6.0 + ui.layout_text(status, &small(10.5)).size.x <= width;
+    let mut delivery = None;
+    ui.horizontal(|ui| {
+        ui.spacing = 6.0;
+        if swarm_hud_button(ui, "Send", None, button, ready, true) {
+            delivery = Some(LiveDelivery::Auto);
+        }
+        if active && row <= width && swarm_hud_button(ui, "Queue", None, button, ready, false) {
+            delivery = Some(LiveDelivery::Queue);
+        }
+        if inline { ui.styled_text(status, small(10.5), TEXT_MUTED); }
+    });
+    if active && row > width && swarm_hud_button(ui, "Queue", None, button, ready, false) {
+        delivery = Some(LiveDelivery::Queue);
+    }
+    if !inline { ui.styled_text(status, small(10.5), TEXT_MUTED); }
+    delivery
 }
 
 pub(super) fn draw_external(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataState, command: &mut Option<AgentCommand>) {
@@ -122,39 +175,99 @@ pub(super) fn draw_external(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataSt
         ui.styled_text("Loading recent messages…", small(11.0), TEXT_SECONDARY);
         return;
     }
-    if let Some((target, before, draft)) = &chat.queueing
-        && view.sent > *before && view.receipt.as_ref() == Some(&id) && *target == id {
-        if &chat.draft == draft { chat.draft.clear(); }
-        chat.queueing = None;
-    }
     let agent = AgentView { id:id.clone(), chat:view.lines.clone(), cut:true, ..Default::default() };
     draw_conversation(ui, &agent, chat, command);
     let top = ui.used().max.y;
     let enter = chat.typing_message && !ui.ctx.input.modifiers.shift && ui.ctx.input.take_key(Key::Enter);
     if enter { ui.ctx.input.text.retain(|c| c != '\n' && c != '\r'); }
     let width = ui.available_width();
-    chat.typing_message = ui.add(TextEdit::new(&mut chat.draft).width(width).rows(3).hint("Queue in this Codex chat")).focused;
+    chat.typing_message = ui.add(TextEdit::new(&mut chat.draft).width(width).rows(3).hint("Message Codex")).focused;
     chat.typing |= chat.typing_message;
     let slash = slash_name(&chat.draft).is_some();
-    let ready = !view.busy && !chat.draft.trim().is_empty() && !slash;
-    ui.horizontal(|ui| {
-        if swarm_hud_button(ui, "Queue", None, 72.0, ready, ready) || (enter && ready) {
-            chat.queueing = Some((id.clone(), view.sent, chat.draft.clone()));
-            *command = Some(AgentCommand::Live { folder:chat.folder.clone(), harness:view.harness.clone(),
-                id:Some(id.clone()), instance:view.instance.clone(), text:Some(chat.draft.clone()) });
-        }
-        ui.space(6.0);
-        let msg = if slash { "Run this command in Codex." }
-            else if view.receipt.as_ref() == Some(&id) { "Last message queued in Codex" }
-            else { "Approvals stay in Codex" };
-        ui.styled_text(msg, small(10.5), TEXT_MUTED);
-    });
-    chat.composer_h = ui.used().max.y - top + 4.0;
+    let active = view.threads.iter().any(|t| t.id == id && t.status == "active");
+    let sending = view.sending || chat.queueing.is_some();
+    let ready = !sending && !chat.draft.trim().is_empty() && !slash;
+    let msg = if slash { "Run this in Codex." }
+        else if sending { "Sending…" }
+        else if active { "Send steers this turn" }
+        else { "Approvals stay in Codex" };
+    let clicked = live_buttons(ui, active, ready, msg);
+    if let Some(delivery) = clicked.or_else(|| (enter && ready).then_some(LiveDelivery::Auto)) {
+        *command = Some(chat.submit_live(view, id, delivery));
+    }
+    let height = ui.used().max.y - top + 4.0;
+    if (height - chat.composer_h).abs() > 0.5 {
+        chat.composer_h = height;
+        ui.ctx.request_repaint();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_glass::input::Event;
+
+    fn open_chat() -> (ChatState, LiveDataState) {
+        let mut live = LiveDataState::default();
+        live.agents.live = LiveChats {
+            folder: "/project".into(), harness: "codex".into(), instance: Some("server".into()),
+            shown: Some("one".into()), complete: true,
+            threads: serde_json::from_value(serde_json::json!([
+                {"id":"one","folder":"/project","status":"active"}
+            ])).unwrap(),
+            ..Default::default()
+        };
+        let chat = ChatState {
+            folder: "/project".into(), harness: Some("codex".into()), agent: Some("live:server:one".into()),
+            draft: "send this".into(), typing_message: true, composer_h: 120.0, ..Default::default()
+        };
+        (chat, live)
+    }
+
+    #[test]
+    fn enter_during_a_poll_sends_auto_and_preserves_an_edited_draft() {
+        let (mut chat, mut live) = open_chat();
+        live.agents.live.busy = true;
+        let mut command = None;
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(192.0, 440.0), 1.0, 0.0, &[Event::Key(Key::Enter), Event::Text("\n".into())]);
+        region(&mut ctx, "compose", rect(0.0, 0.0, 192.0, 440.0), |ui| {
+            draw_external(ui, &mut chat, &live, &mut command);
+            assert!(ui.used().max.x <= 192.5);
+        });
+        ctx.end_frame();
+        assert!(matches!(command, Some(AgentCommand::Live {
+            id: Some(id), text: Some(text), delivery: LiveDelivery::Auto, ..
+        }) if id == "one" && text == "send this"));
+        assert_eq!(chat.draft, "send this");
+        chat.draft = "next draft".into();
+        live.agents.live.attempts += 1;
+        live.agents.live.receipt = Some("one".into());
+        chat.finish_delivery(&live.agents.live);
+        assert_eq!(chat.draft, "next draft");
+        assert!(chat.queueing.is_none());
+    }
+
+    #[test]
+    fn queue_keeps_failed_drafts_and_clears_only_the_acknowledged_chat() {
+        let (mut chat, mut live) = open_chat();
+        let view = &mut live.agents.live;
+        let queue = chat.submit_live(view, "one".into(), LiveDelivery::Queue);
+        assert!(matches!(queue, AgentCommand::Live { delivery: LiveDelivery::Queue, .. }));
+        view.attempts += 1;
+        chat.finish_delivery(view);
+        assert!(chat.queueing.is_none());
+        assert_eq!(chat.draft, "send this");
+        chat.submit_live(view, "one".into(), LiveDelivery::Queue);
+        chat.choose(Some("live:server:two".into()));
+        chat.draft = "other draft".into();
+        view.attempts += 1;
+        view.receipt = Some("one".into());
+        chat.finish_delivery(view);
+        assert_eq!(chat.draft, "other draft");
+        chat.choose(Some("live:server:one".into()));
+        assert!(chat.draft.is_empty());
+    }
 
     #[test]
     fn scope_requires_exact_path() {

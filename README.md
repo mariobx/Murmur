@@ -137,9 +137,11 @@ For activity from a terminal or IDE, open **Providers → Agent activity** and f
 
 Turn on **Models → Agent Control**, select a project node in **Swarm**, then open **Chat**. A single open conversation is selected automatically. For multiple conversations, use the title and ID suffix to choose one. **New / Saved** starts a separate session or continues a closed chat using an installed ACP adapter. The adapter determines whether it can list and load chats. Murmur only sends slash commands advertised for that session. Run other commands in the vendor client.
 
-- **Codex** uses its local shared Unix socket. **Queue** sends to the selected loaded thread after rechecking its server, ID and project directory. Approvals stay in the original client. If the connection drops during a send, check Codex before retrying.
+- **Codex** uses its local shared Unix socket. **Send** or Enter steers the current turn while Codex is working. **Queue** leaves a message for the next turn and shows it as pending until Codex takes it. When idle, Codex picks up the message through its native queue. Murmur checks the server, thread and project directory before sending and requires a matching turn ID to steer. Approvals stay in the original client. If the connection drops during a send, check Codex before retrying.
 - **Claude Code** lists open chats with `claude agents --json`. **OpenCode** lists running sessions when `MURMUR_OPENCODE_ADDR` points to an existing loopback server. Discovery is read-only.
 - Other clients can report activity through native hooks or ACP. Where live access is unavailable, use the original client for that conversation.
+
+Swarm Chat renders user and agent messages with rust-glass, including lists, tables and fenced code with a **Copy** button. Hover over a web link to see its destination and click to open it. Tool details and approval prompts stay literal.
 
 **Example setup for Claude Code**
 

@@ -7,6 +7,14 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Delivery {
+    #[default]
+    Queue,
+    Auto,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
@@ -15,6 +23,8 @@ pub(super) struct Request {
     id: Option<String>,
     instance: Option<String>,
     text: Option<String>,
+    #[serde(default)]
+    delivery: Delivery,
 }
 
 pub(super) async fn handle(Json(mut req): Json<Request>) -> Response {
@@ -68,7 +78,10 @@ pub(super) async fn already_open(name: &str, folder: &Path, id: &str) -> bool {
         "opencode" => "opencode",
         _ => return false,
     };
-    let mut req = Request { harness: harness.into(), folder: folder.into(), id: None, instance: None, text: None };
+    let mut req = Request {
+        harness: harness.into(), folder: folder.into(), id: None, instance: None, text: None,
+        delivery: Delivery::Queue,
+    };
     let Ok(Ok(data)) = tokio::time::timeout(Duration::from_secs(5), query(&mut req)).await else {
         return false;
     };
@@ -88,6 +101,8 @@ mod codex {
     const DOWN: &str = "Codex shared server unavailable. Open Codex or use Saved for a closed chat.";
     const STALE: &str = "The original chat or server changed. Select an open chat again.";
     const UNCERTAIN: &str = "Queue receipt unavailable. Check Codex before retrying.";
+    const STEER_UNCERTAIN: &str = "Steering receipt unavailable. Check Codex before retrying.";
+    const NO_TURN: &str = "Cannot confirm the active Codex turn. Refresh the chat before sending.";
     type Socket = WebSocketStream<UnixStream>;
 
     pub(super) fn socket() -> Result<PathBuf, String> {
@@ -108,6 +123,10 @@ mod codex {
             let Message::Text(text) = message else { continue };
             let mut reply: Value = serde_json::from_str(&text).map_err(|_| DOWN)?;
             if reply["id"] != 1 || reply.get("method").is_some() { continue; }
+            // Older servers can still show a transcript without queue inspection.
+            if method == "thread/queue/list" && reply["error"]["code"] == -32601 {
+                return Ok(json!({"data":[]}));
+            }
             if !reply["error"].is_null() || reply["result"].is_null() {
                 return Err("Codex does not support this operation here. Use its original client.".into());
             }
@@ -126,14 +145,25 @@ mod codex {
             }).as_deref() == Some(folder)
     }
 
+    fn user_text(parts: &Value) -> String {
+        parts.as_array().into_iter().flatten()
+            .filter(|part| part["type"] == "text").filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>().join("\n")
+    }
+
+    fn pending(queue: &Value) -> Vec<String> {
+        queue["data"].as_array().into_iter().flatten()
+            .map(|entry| user_text(&entry["input"]))
+            .filter(|text| !text.trim().is_empty())
+            .take(64).map(|text| text.chars().take(8192).collect()).collect()
+    }
+
     fn lines(turns: &Value) -> Vec<Value> {
         let mut lines = Vec::new();
         for turn in turns["data"].as_array().into_iter().flatten() {
             for item in turn["items"].as_array().into_iter().flatten().rev() {
                 let (role, text) = match item["type"].as_str() {
-                    Some("userMessage") => ("user", item["content"].as_array().into_iter().flatten()
-                        .filter(|part| part["type"] == "text").filter_map(|part| part["text"].as_str())
-                        .collect::<Vec<_>>().join("\n")),
+                    Some("userMessage") => ("user", user_text(&item["content"])),
                     Some("agentMessage") => ("agent", item["text"].as_str().unwrap_or_default().to_owned()),
                     _ => continue,
                 };
@@ -171,16 +201,33 @@ mod codex {
         }
         let mut result = json!({"threads":threads, "instance":server});
         let Some(id) = req.id.as_deref() else { return Ok(result) };
-        if !threads.iter().any(|t| t["id"] == id) || instance(path)? != server { return Err(STALE.into()); }
+        let selected = threads.iter().find(|t| t["id"] == id).ok_or(STALE)?;
+        if instance(path)? != server { return Err(STALE.into()); }
         if let Some(text) = &req.text {
             let mut bytes = [0u8; 16];
             getrandom::fill(&mut bytes).map_err(|_| DOWN)?;
             let key = format!("{:032x}", u128::from_be_bytes(bytes));
-            let queued = rpc(&mut ws, "thread/queue/add", json!({"threadId":id,"clientUserMessageId":key,
-                "input":[{"type":"text","text":text,"text_elements":[]}]})).await.map_err(|_| UNCERTAIN)?;
+            let mut params = json!({"threadId":id,"clientUserMessageId":key,
+                "input":[{"type":"text","text":text,"text_elements":[]}]});
+            if matches!(req.delivery, Delivery::Auto) && selected["status"] == "active" {
+                let turns = rpc(&mut ws, "thread/turns/list",
+                    json!({"threadId":id,"limit":1,"itemsView":"full","deferImages":true})).await?;
+                let turn = &turns["data"][0];
+                let turn_id = turn["id"].as_str()
+                    .filter(|s| !s.trim().is_empty() && turn["status"] == "inProgress").ok_or(NO_TURN)?;
+                if instance(path)? != server { return Err(STALE.into()); }
+                // Codex enforces this precondition if the active turn changes mid-request.
+                params["expectedTurnId"] = json!(turn_id);
+                let receipt = rpc(&mut ws, "turn/steer", params).await.map_err(|_| STEER_UNCERTAIN)?;
+                if receipt["turnId"] != turn_id { return Err(STEER_UNCERTAIN.into()); }
+                return Ok(json!({"steered":true}));
+            }
+            let queued = rpc(&mut ws, "thread/queue/add", params).await.map_err(|_| UNCERTAIN)?;
             if queued["queuedSubmission"]["clientUserMessageId"] != key { return Err(UNCERTAIN.into()); }
             return Ok(json!({"queued":true}));
         }
+        let queue = rpc(&mut ws, "thread/queue/list", json!({"threadId":id,"limit":64})).await?;
+        result["pending"] = json!(pending(&queue));
         let turns = rpc(&mut ws, "thread/turns/list",
             json!({"threadId":id,"limit":8,"itemsView":"full","deferImages":true})).await?;
         result["lines"] = json!(lines(&turns));

@@ -1677,6 +1677,7 @@ pub struct DaemonState {
     pub latest_snapshot: Arc<RwLock<Option<DashboardSnapshot>>>,
     pub runtime: Arc<Mutex<RuntimeMetrics>>,
     hive: Mutex<SwarmTracker>,
+    pub(crate) codex_projects: Mutex<crate::hooks::CodexProjects>,
     coding_eval_cache: Mutex<CodingEvalCache>,
     /// Tracks Antigravity background `invoke_subagent`/`swarm`/`run_workflow` launches until the
     /// spawned subagent conversation fires its first hook (`SessionStart`/`PreInvocation`/`PreToolUse`).
@@ -1811,6 +1812,7 @@ impl DaemonState {
             latest_snapshot: Arc::new(RwLock::new(None)),
             runtime: Arc::new(Mutex::new(RuntimeMetrics::default())),
             hive: Mutex::new(initial_hive),
+            codex_projects: Mutex::default(),
             coding_eval_cache: Mutex::new(CodingEvalCache::default()),
             pending_subagent_launches: Mutex::new(Vec::new()),
             subagent_convs: Mutex::new(HashMap::new()),

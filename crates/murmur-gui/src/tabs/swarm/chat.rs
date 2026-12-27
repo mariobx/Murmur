@@ -79,6 +79,28 @@ impl ChatState {
         self.allowed_open = false;
     }
 
+    // A stale worktree node can survive in a client snapshot during a daemon
+    // update. Do not let it reset the signed-in conversation or its draft.
+    pub(super) fn clicked_core(&self, key: &str, live: &LiveDataState) -> String {
+        if !self.open || self.core == key || self.harness.as_deref() != Some("codex")
+            || resolve_core_harness(key, &live.agents.harnesses).as_deref() != Some("codex") {
+            return key.to_owned();
+        }
+        if let Some(id) = self.live_id(live)
+            && live.agents.live.shown.as_ref() == Some(&id)
+            && live.swarm_orchestrators.iter().any(|o|
+                SwarmGraph::normalize_orch_key(&o.name) == key
+                && matches!(o.active_sessions.as_slice(), [only] if only == &id))
+            && live.swarm_orchestrators.iter().any(|o|
+                SwarmGraph::normalize_orch_key(&o.name) == self.core
+                && o.workspace_path.as_ref() == Some(&self.folder)
+                && o.active_sessions.contains(&id))
+        {
+            return self.core.clone();
+        }
+        key.to_owned()
+    }
+
     /// Picks the agent to show after the node or the list of agents changed.
     fn follow(&mut self, core_key: &str, live: &LiveDataState) {
         let agents = &live.agents.agents;
@@ -613,7 +635,11 @@ fn draw_line(ui: &mut Ui, line: &ChatLine) {
         // Not the accent colour: amber is for what needs an answer.
         ChatLine::You(text) => draw_tinted_card(ui, TEXT_PRIMARY, |ui| {
             eyebrow(ui, "YOU", TEXT_MUTED);
-            ui.styled_text(text, small(12.0), TEXT_PRIMARY);
+            draw_markdown(ui, text, 12.0, TEXT_PRIMARY);
+        }),
+        ChatLine::Queued(text) => draw_tinted_card(ui, SEMANTIC_TEAL, |ui| {
+            eyebrow(ui, "QUEUED", SEMANTIC_TEAL);
+            draw_markdown(ui, text, 12.0, TEXT_SECONDARY);
         }),
         ChatLine::Agent(text) => {
             draw_markdown(ui, text, 12.0, SWARM_OUTPUT_INK);
@@ -1084,6 +1110,21 @@ mod live_chat_tests {
         state.agents.live = view;
         assert!(matches!(chat.poll_live(&state), Some(AgentCommand::Live { id:Some(id), text:None, .. }) if id=="one"));
         chat.draft = "keep this draft".into();
+        chat.open = true;
+        state.agents.live.shown = Some("one".into());
+        let mut original = state.swarm_orchestrator.clone();
+        original.active_sessions = vec!["one".into()];
+        let duplicate = SwarmOrchestratorState { name:"Codex · temp".into(), workspace_path:Some("/temp".into()), ..original.clone() };
+        state.swarm_orchestrators = vec![original, duplicate];
+        let clicked = chat.clicked_core("codex · temp", &state);
+        assert_eq!(clicked, "codex · site");
+        chat.follow(&clicked, &state);
+        assert_eq!(chat.live_id(&state).as_deref(), Some("one"));
+        assert_eq!(chat.draft, "keep this draft");
+        state.swarm_orchestrators[1].active_sessions.push("independent".into());
+        assert_eq!(chat.clicked_core("codex · temp", &state), "codex · temp");
+        state.swarm_orchestrators[1].active_sessions.remove(0);
+        assert_eq!(chat.clicked_core("codex · temp", &state), "codex · temp");
         state.agents.live.instance = Some("server2".into());
         assert!(chat.live_id(&state).is_none());
         assert_eq!(chat.draft, "keep this draft");

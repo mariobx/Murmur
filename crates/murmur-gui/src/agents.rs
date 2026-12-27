@@ -15,7 +15,7 @@ use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
 mod live;
-pub use live::LiveChats;
+pub use live::{LiveChats, LiveDelivery};
 
 use crate::client::{LiveDataState, wake_ui};
 use crate::platform::{self, Task};
@@ -44,7 +44,10 @@ pub enum AgentCommand {
     /// Follow this agent's conversation. Only one is followed at a time, because browsers allow
     /// few connections.
     Show(String),
-    Live { folder:String, harness:String, id:Option<String>, instance:Option<String>, text:Option<String> },
+    Live {
+        folder: String, harness: String, id: Option<String>, instance: Option<String>,
+        text: Option<String>, delivery: LiveDelivery,
+    },
     Send { id: String, text: String },
     /// Answer a permission request with one of its options, or refuse it. `for_agent` also allows
     /// what the request offered for the rest of the conversation.
@@ -153,6 +156,8 @@ pub struct AgentView {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatLine {
     You(String),
+    /// A submission still in the vendor's queue at the last refresh.
+    Queued(String),
     Agent(String),
     Thought(String),
     Tool { id: String, title: String, status: String },
@@ -538,8 +543,8 @@ impl Session {
 
     async fn run(self, command: AgentCommand) {
         let done = match command {
-            AgentCommand::Live { folder, harness, id, instance, text } => {
-                self.live(folder, harness, id, instance, text).await;
+            AgentCommand::Live { folder, harness, id, instance, text, delivery } => {
+                self.live(folder, harness, id, instance, text, delivery).await;
                 return;
             }
             AgentCommand::Switch(on) => {

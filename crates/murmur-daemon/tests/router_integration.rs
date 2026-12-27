@@ -5423,7 +5423,8 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
 
     let dir = tempfile::tempdir().expect("tmp");
     let workspace = dir.path().join("ws");
-    std::fs::create_dir_all(&workspace).expect("ws dir");
+    // Keep the worker inside this fixture even when the temp directory is in a checkout.
+    std::fs::create_dir_all(workspace.join(".git")).expect("ws dir");
 
     let captured_bodies: Arc<std::sync::Mutex<Vec<Value>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));

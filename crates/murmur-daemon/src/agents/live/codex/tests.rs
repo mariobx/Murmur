@@ -27,6 +27,7 @@ impl Fixture {
             id: Some("open".into()),
             instance: Some(instance(&self.socket).unwrap()),
             text: text.map(str::to_owned),
+            delivery: Delivery::Queue,
         }
     }
 
@@ -45,10 +46,18 @@ impl Fixture {
 enum Action {
     Discover,
     Read,
+    ReadLegacy,
     WrongProject,
     Confirm,
+    QueueActive,
     WrongReceipt,
     Disconnect,
+    Steer,
+    TurnEnded,
+    MissingTurnId,
+    WrongTurnReceipt,
+    SteerRejected,
+    SteerDisconnect,
 }
 
 async fn receive(ws: &mut Socket, method: &str) -> Value {
@@ -82,7 +91,7 @@ async fn serve(listener: &UnixListener, cwd: &Path, action: Action) {
     })).await;
     reply(&mut ws, &list, json!({"data":["child","open"],"nextCursor":null})).await;
 
-    if matches!(action, Action::Discover | Action::Read) {
+    if matches!(action, Action::Discover | Action::Read | Action::ReadLegacy) {
         let child = receive(&mut ws, "thread/read").await;
         assert_eq!(child["params"]["threadId"], "child");
         reply(&mut ws, &child, json!({"thread":{
@@ -92,14 +101,36 @@ async fn serve(listener: &UnixListener, cwd: &Path, action: Action) {
     }
     let read = receive(&mut ws, "thread/read").await;
     assert_eq!(read["params"], json!({"threadId":"open","includeTurns":false}));
+    let status = match action {
+        Action::QueueActive | Action::Steer | Action::TurnEnded | Action::MissingTurnId |
+        Action::WrongTurnReceipt | Action::SteerRejected | Action::SteerDisconnect => "active",
+        _ => "idle",
+    };
     reply(&mut ws, &read, json!({"thread":{
         "id":"open", "name":"Current chat", "source":"cli", "cwd":cwd,
-        "status":{"type":"idle"}
+        "status":{"type":status}
     }})).await;
 
     match action {
         Action::Discover | Action::WrongProject => {}
-        Action::Read => {
+        Action::Read | Action::ReadLegacy => {
+            let queue = receive(&mut ws, "thread/queue/list").await;
+            assert_eq!(queue["params"], json!({"threadId":"open","limit":64}));
+            if matches!(action, Action::ReadLegacy) {
+                send(&mut ws, json!({"jsonrpc":"2.0","id":queue["id"],
+                    "error":{"code":-32601,"message":"Method not found"}})).await;
+            } else {
+                reply(&mut ws, &queue, json!({"data":[
+                    {"id":"one","clientUserMessageId":"private","input":[
+                        {"type":"text","text":"pending"},
+                        {"type":"image","text":"skip"},
+                        {"type":"text","text":"first"}
+                    ]},
+                    {"input":[{"type":"localImage","path":"skip"}]},
+                    {"input":[{"type":"text","text":"  "}]},
+                    {"input":[{"type":"text","text":"**second**"}]}
+                ]})).await;
+            }
             let turns = receive(&mut ws, "thread/turns/list").await;
             assert_eq!(turns["params"]["threadId"], "open");
             assert_eq!(turns["params"]["deferImages"], true);
@@ -118,7 +149,36 @@ async fn serve(listener: &UnixListener, cwd: &Path, action: Action) {
                 {"items":[{"type":"agentMessage","text":"first"}]}
             ]})).await;
         }
-        Action::Confirm | Action::WrongReceipt | Action::Disconnect => {
+        Action::Steer | Action::TurnEnded | Action::MissingTurnId | Action::WrongTurnReceipt |
+        Action::SteerRejected | Action::SteerDisconnect => {
+            let turns = receive(&mut ws, "thread/turns/list").await;
+            assert_eq!(turns["params"], json!({
+                "threadId":"open","limit":1,"itemsView":"full","deferImages":true
+            }));
+            let turn = match action {
+                Action::TurnEnded => json!({"id":"current","status":"completed"}),
+                Action::MissingTurnId => json!({"status":"inProgress"}),
+                _ => json!({"id":"current","status":"inProgress"}),
+            };
+            reply(&mut ws, &turns, json!({"data":[turn]})).await;
+            if !matches!(action, Action::TurnEnded | Action::MissingTurnId) {
+                let steer = receive(&mut ws, "turn/steer").await;
+                let key = steer["params"]["clientUserMessageId"].as_str().unwrap();
+                assert!(!key.is_empty());
+                assert_eq!(steer["params"], json!({
+                    "threadId":"open","expectedTurnId":"current","clientUserMessageId":key,
+                    "input":[{"type":"text","text":"send this once","text_elements":[]}]
+                }));
+                match action {
+                    Action::SteerDisconnect => return,
+                    Action::SteerRejected => send(&mut ws, json!({"jsonrpc":"2.0","id":steer["id"],
+                        "error":{"code":-32602,"message":"Turn changed"}})).await,
+                    Action::WrongTurnReceipt => reply(&mut ws, &steer, json!({"turnId":"other"})).await,
+                    _ => reply(&mut ws, &steer, json!({"turnId":"current"})).await,
+                }
+            }
+        }
+        Action::Confirm | Action::QueueActive | Action::WrongReceipt | Action::Disconnect => {
             let queue = receive(&mut ws, "thread/queue/add").await;
             let params = &queue["params"];
             assert_eq!(params["threadId"], "open");
@@ -131,7 +191,7 @@ async fn serve(listener: &UnixListener, cwd: &Path, action: Action) {
                 // The server may have accepted the text before losing the connection.
                 return;
             }
-            let receipt = if matches!(action, Action::Confirm) { key } else { "another-message" };
+            let receipt = if matches!(action, Action::WrongReceipt) { "another-message" } else { key };
             reply(&mut ws, &queue, json!({"queuedSubmission":{
                 "clientUserMessageId":receipt
             }})).await;
@@ -153,14 +213,62 @@ async fn discovery_and_read_show_only_the_selected_top_level_conversation() {
         "id":"open","title":"Current chat","folder":fixture.project,"status":"idle"
     }]));
     assert!(list.get("lines").is_none());
+    assert!(list.get("pending").is_none());
     req.id = Some("open".into());
     req.instance = Some(list["instance"].as_str().unwrap().into());
     let view = fixture.run(&req, &fixture.project, Action::Read).await.unwrap();
+    assert_eq!(view["pending"], json!(["pending\nfirst","**second**"]));
     assert_eq!(view["lines"], json!([
         {"role":"agent","text":"first"},
         {"role":"user","text":"second\nquestion"},
         {"role":"agent","text":"answer"}
     ]));
+    let legacy = fixture.run(&req, &fixture.project, Action::ReadLegacy).await.unwrap();
+    assert_eq!(legacy["pending"], json!([]));
+    assert_eq!(legacy["lines"], view["lines"]);
+}
+
+#[test]
+fn delivery_defaults_to_queue_and_rejects_unknown_modes() {
+    let mut data = json!({"harness":"codex","folder":"/test","text":"hello"});
+    let parse = |data: &Value| serde_json::from_value::<Request>(data.clone());
+    assert!(matches!(parse(&data).unwrap().delivery, Delivery::Queue));
+    data["delivery"] = json!("queue");
+    assert!(matches!(parse(&data).unwrap().delivery, Delivery::Queue));
+    data["delivery"] = json!("auto");
+    assert!(matches!(parse(&data).unwrap().delivery, Delivery::Auto));
+    data["delivery"] = json!("unknown");
+    assert!(parse(&data).is_err());
+}
+
+#[tokio::test]
+async fn auto_steers_only_an_active_turn_and_queue_still_queues() {
+    let fixture = Fixture::new();
+    let mut req = fixture.request(Some("send this once"));
+    let queued = fixture.run(&req, &fixture.project, Action::QueueActive).await.unwrap();
+    assert_eq!(queued, json!({"queued":true}));
+    req.delivery = Delivery::Auto;
+    let idle = fixture.run(&req, &fixture.project, Action::Confirm).await.unwrap();
+    assert_eq!(idle, json!({"queued":true}));
+    let active = fixture.run(&req, &fixture.project, Action::Steer).await.unwrap();
+    assert_eq!(active, json!({"steered":true}));
+}
+
+#[tokio::test]
+async fn steering_never_retries_or_queues_after_a_failed_precondition_or_receipt() {
+    let fixture = Fixture::new();
+    let mut req = fixture.request(Some("send this once"));
+    req.delivery = Delivery::Auto;
+    for (action, error) in [
+        (Action::TurnEnded, NO_TURN),
+        (Action::MissingTurnId, NO_TURN),
+        (Action::WrongTurnReceipt, STEER_UNCERTAIN),
+        (Action::SteerRejected, STEER_UNCERTAIN),
+        (Action::SteerDisconnect, STEER_UNCERTAIN),
+    ] {
+        assert_eq!(fixture.run(&req, &fixture.project, action).await.unwrap_err(), error);
+        assert!(timeout(Duration::from_millis(50), fixture.listener.accept()).await.is_err());
+    }
 }
 
 #[tokio::test]
@@ -208,4 +316,12 @@ fn transcript_bounds_keep_recent_messages_and_whole_unicode_characters() {
     assert_eq!(result.len(), 64);
     assert_eq!(result[0]["text"], "7");
     assert_eq!(result[63]["text"], "é".repeat(8192));
+
+    let queue: Vec<Value> = (0..70)
+        .map(|n| json!({"input":[{"type":"text","text":format!("{n}{}", "é".repeat(8193))}]}))
+        .collect();
+    let queued = pending(&json!({"data":queue}));
+    assert_eq!(queued.len(), 64);
+    assert_eq!(queued[0], format!("0{}", "é".repeat(8191)));
+    assert!(queued[63].starts_with("63"));
 }

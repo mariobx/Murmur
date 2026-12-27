@@ -2195,7 +2195,7 @@ pub fn show_swarm_fullscreen(
                 match &hit {
                     HitTarget::Core(key) => {
                         state.auto_fit = false;
-                        let sel = SwarmSelection::Core(key.clone());
+                        let sel = SwarmSelection::Core(if state.mode == SwarmMode::Live { state.chat.clicked_core(key, live) } else { key.clone() });
                         state.selection = Some(sel.clone());
                         state.focus_entity(&sel);
                     }
@@ -2306,6 +2306,7 @@ pub fn show_swarm_fullscreen(
             && !drag.moved
         {
             let new_sel = match drag.target {
+                HitTarget::Core(key) if state.mode == SwarmMode::Live => Some(SwarmSelection::Core(state.chat.clicked_core(&key, live))),
                 HitTarget::Core(key) => Some(SwarmSelection::Core(key)),
                 HitTarget::Pod(id) => Some(SwarmSelection::Pod(id)),
                 HitTarget::Petal(id) => Some(SwarmSelection::Petal(id)),

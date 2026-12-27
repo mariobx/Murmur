@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod codex_projects;
 mod schedules;
+
+pub(crate) use codex_projects::CodexProjects;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1213,11 +1216,34 @@ pub async fn kimi_hook(
 /// `POST /api/v1/hooks/codex`
 pub async fn codex_hook(
     State(state): State<Arc<DaemonState>>,
-    Json(payload): Json<Value>,
+    Json(mut payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
+    if let Ok(mut projects) = state.codex_projects.lock() {
+        projects.scope(&mut payload);
+    }
     capture_vendor_task_orb(&state, "Codex", "codex-sub-", &payload, now_ms);
     let mut events = normalize_codex_hook(&payload, now_ms);
+    // A worker can resume after its completed run expired. Never attach a
+    // late token or completion to the most recently active unrelated project.
+    if let Some(SwarmEvent::Token { request_id, .. } | SwarmEvent::Complete { request_id, .. }) = events.first()
+        && state.touch_external_subagent(&format!("codex:{request_id}"), now_ms).is_none()
+    {
+        if payload_event_name(&payload).eq_ignore_ascii_case("PreToolUse")
+            && non_empty_str(payload.get("agent_id")).is_some()
+        {
+            let start = json!({
+                "hook_event_name":"SubagentStart", "session_id":payload["session_id"],
+                "agent_id":payload["agent_id"], "agent_type":payload["agent_type"],
+                "model":payload["model"], "workspacePaths":payload["workspacePaths"]
+            });
+            let mut dispatch = normalize_codex_hook(&start, now_ms);
+            record_vendor_hook_traces(&state, "Codex", "openai", "Codex", "codex-sub-", &start, &mut dispatch, now_ms);
+            record_events_and_sync_external_subagents(&state, "codex", dispatch, now_ms);
+        } else {
+            events.clear();
+        }
+    }
     record_vendor_hook_traces(
         &state,
         "Codex",
@@ -3617,6 +3643,55 @@ mod tests {
         let tasks = state.list_all_tasks();
         let survivor = tasks.iter().find(|t| t.state == TaskOrbState::Armed).unwrap();
         assert_eq!(survivor.workspace.as_deref(), Some("/two/project"));
+    }
+
+    #[tokio::test]
+    async fn codex_child_tools_keep_their_parent_across_followups() {
+        let state = test_state();
+        let project = std::env::temp_dir().join("original");
+        let other = std::env::temp_dir().join("other");
+        for hook in [
+            json!({"hook_event_name":"BeforeSubmitPrompt","session_id":"root","cwd":project}),
+            json!({"hook_event_name":"SubagentStart","session_id":"root","agent_id":"worker","cwd":other}),
+            json!({"hook_event_name":"SubagentStop","session_id":"root","agent_id":"worker","cwd":other}),
+            json!({"hook_event_name":"BeforeSubmitPrompt","session_id":"second","cwd":other}),
+            json!({"hook_event_name":"PreToolUse","session_id":"worker","cwd":other,"tool_name":"Read","tool_use_id":"id"}),
+        ] {
+            let _ = codex_hook(State(state.clone()), Json(hook)).await;
+        }
+        let snapshot = state.swarm_snapshot();
+        assert_eq!(snapshot.orchestrators.len(), 2);
+        assert!(snapshot.orchestrators.iter().all(|o| !o.active_sessions.iter().any(|id| id == "worker")));
+        let run = snapshot.runs.iter().find(|r| r.request_id == "codex-sub-worker").unwrap();
+        assert_eq!(run.orchestrator, "Codex · original");
+        assert!(!run.phase.is_terminal());
+        assert!(run.tool_preview.contains("Read"));
+        let late = json!({"hook_event_name":"SubagentStop", "session_id":"second", "agent_id":"missing", "cwd":other});
+        let _ = codex_hook(State(state.clone()), Json(late)).await;
+        assert!(!state.swarm_snapshot().runs.iter().any(|r| r.request_id == "codex-sub-missing"));
+    }
+
+    #[tokio::test]
+    async fn codex_tool_worktree_does_not_create_a_second_orchestrator() {
+        let state = test_state();
+        let project = std::env::temp_dir().join("project");
+        let worktree = std::env::temp_dir().join("worktree");
+        for event in ["BeforeSubmitPrompt", "PreToolUse", "PostToolUse", "Stop"] {
+            let hook = json!({
+                "hook_event_name":event, "session_id":"parent", "tool_name":"Bash",
+                "cwd":if event == "BeforeSubmitPrompt" { &project } else { &worktree },
+                "tool_input":{"command":"cargo check"}, "tool_use_id":"test-tool"
+            });
+            let _ = codex_hook(State(state.clone()), Json(hook)).await;
+        }
+        let snapshot = state.swarm_snapshot();
+        assert_eq!(snapshot.orchestrators.len(), 1);
+        let owner = &snapshot.orchestrators[0];
+        assert_eq!(owner.name, "Codex · project");
+        assert_eq!(owner.workspace_path.as_deref(), project.to_str());
+        let other = json!({"event":"BeforeSubmitPrompt","session_id":"other","cwd":worktree});
+        let _ = codex_hook(State(state.clone()), Json(other)).await;
+        assert_eq!(state.swarm_snapshot().orchestrators.len(), 2);
     }
 
     #[tokio::test]
