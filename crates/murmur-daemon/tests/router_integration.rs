@@ -6347,6 +6347,82 @@ esac
     assert!(err && result["error"].as_str().unwrap().contains("timed out"), "{result}");
 }
 
+#[tokio::test]
+async fn delegate_parallel_keeps_named_accounts_separate_on_the_same_endpoint_and_model() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let env_file = dir.path().join("secrets.env");
+    fs::write(
+        &env_file,
+        "MURMUR_TEST_ACCOUNT_A=fixture-a\nMURMUR_TEST_ACCOUNT_B=fixture-b\n",
+    )
+    .expect("write test keys");
+
+    let model = Router::new()
+        .route("/v1/models", get(|| async { Json(json!({ "data": [{ "id": "coder" }] })) }))
+        .route(
+            "/v1/chat/completions",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                let auth = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok());
+                let prompt = body["messages"][0]["content"].as_str();
+                let content = match (body["model"].as_str(), auth, prompt) {
+                    (Some("coder"), Some("Bearer fixture-a"), Some("Review")) => "Reviewed",
+                    (Some("coder"), Some("Bearer fixture-b"), Some("Test")) => "Tested",
+                    _ => return Err(StatusCode::BAD_REQUEST),
+                };
+                Ok(Json(json!({
+                    "choices": [{ "message": { "role": "assistant", "content": content } }]
+                })))
+            }),
+        );
+    let (model_url, model_handle) = spawn_axum(model).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind daemon");
+    let addr = listener.local_addr().expect("local addr");
+    let mut state = build_test_daemon(
+        closed_local_url(),
+        closed_local_url(),
+        closed_local_url(),
+        env_file,
+    );
+    Arc::get_mut(&mut state).expect("sole owner").config.port = addr.port();
+    for (name, key) in [
+        ("account-a", "MURMUR_TEST_ACCOUNT_A"),
+        ("account-b", "MURMUR_TEST_ACCOUNT_B"),
+    ] {
+        state.upsert_remote_node(RemoteNode {
+            name: name.to_owned(),
+            url: format!("{model_url}/v1"),
+            ephemeral: true,
+            api_key_env: Some(key.to_owned()),
+            protocol: RemoteProtocol::OpenAi,
+        });
+    }
+    let app = build_router(state);
+    let daemon = tokio::spawn(async move { axum::serve(listener, app).await });
+    let (status, body) = call_mcp_tool(
+        &reqwest::Client::new(),
+        &format!("http://{addr}"),
+        None,
+        "delegate_parallel",
+        json!({ "tasks": [
+            { "model": "account-b/coder", "prompt": "Test" },
+            { "model": "account-a/coder", "prompt": "Review" }
+        ] }),
+    )
+    .await;
+    daemon.abort();
+    model_handle.abort();
+
+    assert_eq!(status, StatusCode::OK);
+    let text = body["result"]["content"][0]["text"].as_str().expect("MCP text");
+    let batch: Value = serde_json::from_str(text).expect("batch result");
+    assert_eq!(batch["succeeded"], 2, "{batch}");
+    assert_eq!(batch["results"][0]["model"], "account-b/coder");
+    assert_eq!(batch["results"][0]["content"], "Tested");
+    assert_eq!(batch["results"][1]["model"], "account-a/coder");
+    assert_eq!(batch["results"][1]["content"], "Reviewed");
+}
+
 /// The model's first answer is wrong. It corrects it once it sees the failed check.
 #[tokio::test]
 async fn delegate_checks_the_answer_and_retries() {

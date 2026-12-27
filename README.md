@@ -108,6 +108,23 @@ Step 3 keeps it running in the background. Without the setup wizard, add your GP
 
 Use the in-app **Connect** wizard (Step 3) for 1-click copy snippets or explicit **Preview & Apply (with `.murmur.bak` backup)** auto-configuration.
 
+### Use two API accounts with the same model
+
+In **Providers**, add a connection for each account. Give each one a unique
+name and its own API key environment variable. The URL and model can match.
+For example, with connections named `work` and `personal`, an MCP client can
+send these arguments to `delegate_parallel` if both accounts offer `coder`.
+
+```json
+{"tasks":[
+  {"model":"work/coder","prompt":"Suggest a test for an empty list."},
+  {"model":"personal/coder","prompt":"Suggest a test for a one-item list."}
+]}
+```
+
+The prefix chooses the API connection. It does not switch the login used by
+an installed coding agent. Keep API keys out of prompts and tool arguments.
+
 ### Delegate to a local coding agent
 
 From a loopback MCP client, use `antigravity-cli/default`, `codex-cli/default` or `claude-cli/default` in
