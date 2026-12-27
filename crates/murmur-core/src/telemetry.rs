@@ -372,10 +372,6 @@ fn read_memory(proc_root: &Path) -> HashMap<String, u64> {
 
 /// Reads the output of `sysctl -n hw.memsize` and `vm_stat`.
 fn parse_macos_memory(total: &str, vm_stat: &str) -> HashMap<String, u64> {
-    let mut map = HashMap::new();
-    if let Ok(total) = total.trim().parse() {
-        map.insert("MemTotal".to_string(), total);
-    }
     let page_size = vm_stat
         .split_once("page size of ")
         .and_then(|(_, rest)| rest.split_whitespace().next()?.parse::<u64>().ok());
@@ -384,16 +380,25 @@ fn parse_macos_memory(total: &str, vm_stat: &str) -> HashMap<String, u64> {
         let pages: u64 = line.trim().trim_end_matches('.').parse().ok()?;
         Some(pages.saturating_mul(page_size?))
     };
-    if let (Some(free), Some(inactive)) = (bytes("Pages free"), bytes("Pages inactive")) {
-        // Speculative pages were read ahead and can be dropped at any time.
-        let free = free.saturating_add(bytes("Pages speculative").unwrap_or(0));
-        map.insert("MemFree".to_string(), free);
-        map.insert("MemAvailable".to_string(), free.saturating_add(inactive));
-    }
-    if let Some(cached) = bytes("File-backed pages") {
-        map.insert("Cached".to_string(), cached);
-    }
-    map
+    let total = total.trim().parse::<u64>().ok();
+    // Speculative pages were read ahead and can be dropped at any time.
+    let free = bytes("Pages free").map(|free| free + bytes("Pages speculative").unwrap_or(0));
+    // What Activity Monitor calls "Memory Used": apps, the system and compressed memory. Inactive
+    // pages do not count as available, because many of them belong to apps.
+    let used = ["Anonymous pages", "Pages wired down", "Pages occupied by compressor"]
+        .into_iter()
+        .map(bytes)
+        .sum::<Option<u64>>();
+    let available = total.zip(used).map(|(total, used)| total.saturating_sub(used));
+    [
+        ("MemTotal", total),
+        ("MemFree", free),
+        ("MemAvailable", available),
+        ("Cached", bytes("File-backed pages")),
+    ]
+    .into_iter()
+    .filter_map(|(name, bytes)| Some((name.to_string(), bytes?)))
+    .collect()
 }
 
 fn parse_cpu_totals(proc_root: &Path) -> Option<CpuTotals> {
@@ -1252,23 +1257,27 @@ mod tests {
 
     #[test]
     fn macos_memory_is_read_from_its_tools() {
+        // From a Mac with 32 GiB.
         let vm_stat = "Mach Virtual Memory Statistics: (page size of 16384 bytes)
-Pages free:                               100000.
-Pages active:                             500000.
-Pages inactive:                           300000.
-Pages speculative:                         20000.
-Pages wired down:                         150000.
-\"Translation faults\":                 987654321.
-File-backed pages:                        250000.
+Pages free:                                   132846.
+Pages active:                                 754614.
+Pages inactive:                               640818.
+Pages speculative:                            113510.
+Pages wired down:                             219335.
+\"Translation faults\":                     2837670486.
+File-backed pages:                            564656.
+Anonymous pages:                              944286.
+Pages stored in compressor:                   977960.
+Pages occupied by compressor:                 180798.
 ";
-        let memory = parse_macos_memory("17179869184\n", vm_stat);
+        let memory = parse_macos_memory("34359738368\n", vm_stat);
         let expected = [
-            ("MemTotal", 17_179_869_184),
-            ("MemFree", 120_000 * 16384),
-            ("MemAvailable", 420_000 * 16384),
-            ("Cached", 250_000 * 16384),
+            ("MemTotal", 2_097_152),
+            ("MemFree", 132_846 + 113_510),
+            ("MemAvailable", 752_733), // 11.5 GiB
+            ("Cached", 564_656),
         ];
-        assert_eq!(memory, expected.map(|(name, bytes)| (name.to_string(), bytes)).into());
+        assert_eq!(memory, expected.map(|(name, pages)| (name.to_string(), pages * 16384)).into());
         assert!(parse_macos_memory("", "").is_empty());
     }
 
