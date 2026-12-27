@@ -32,8 +32,8 @@ pub enum AgentCommand {
     SignOut,
     /// Turn agent control on or off. Turning it off ends every agent.
     Switch(bool),
-    /// Fetch the saved chats of a folder.
-    ListChats { folder: String },
+    /// Fetch the saved chats of one harness in a folder.
+    ListChats { folder: String, harness: Option<String> },
     /// Start an agent, or continue the saved chat with this id.
     Start { folder: String, chat: Option<String>, harness: Option<String> },
     /// Follow this agent's conversation. Only one is followed at a time, because browsers allow
@@ -96,10 +96,11 @@ pub struct AgentsState {
     pub lost: bool,
 }
 
-/// The saved chats of one folder. The list is empty until it has arrived.
+/// The saved chats of one harness in one folder. The list is empty until it has arrived.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SavedChats {
     pub folder: String,
+    pub harness: Option<String>,
     pub loading: bool,
     pub list: Vec<SavedChat>,
 }
@@ -499,15 +500,20 @@ impl Session {
                 self.update(|agents| agents.switching = None);
                 switched
             }
-            AgentCommand::ListChats { folder } => {
-                let loading = SavedChats { folder: folder.clone(), loading: true, list: Vec::new() };
+            AgentCommand::ListChats { folder, harness } => {
+                let loading = SavedChats {
+                    folder: folder.clone(), harness: harness.clone(), loading: true, list: Vec::new(),
+                };
                 self.update(|agents| agents.chats = Some(loading));
-                let query = reqwest::Url::parse_with_params("http://x", [("folder", &folder)]);
+                let query = [("folder", Some(&folder)), ("harness", harness.as_ref())];
+                let query = query.into_iter().filter_map(|(name, value)| Some((name, value?)));
+                let query = reqwest::Url::parse_with_params("http://x", query);
                 let query = query.map(|url| url.query().unwrap_or_default().to_string()).unwrap_or_default();
                 let mut listed = self.call(Method::GET, &format!("/chats?{query}"), None).await;
                 self.update(|agents| {
-                    // Another folder may have been asked for since.
-                    if let Some(chats) = agents.chats.as_mut().filter(|chats| chats.folder == folder) {
+                    // Something else may have been asked for since.
+                    let asked = |chats: &&mut SavedChats| chats.folder == folder && chats.harness == harness;
+                    if let Some(chats) = agents.chats.as_mut().filter(asked) {
                         chats.loading = false;
                         match &mut listed {
                             Ok(reply) => {

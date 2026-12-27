@@ -513,7 +513,10 @@ fn draw_start(
                 });
             }
             if swarm_hud_button(ui, "Saved chats", None, 98.0, ready, false) {
-                *command = Some(AgentCommand::ListChats { folder: chat.folder.trim().to_string() });
+                *command = Some(AgentCommand::ListChats {
+                    folder: chat.folder.trim().to_string(),
+                    harness: chat.harness.clone(),
+                });
             }
             if live.agents.uses_token
                 && swarm_hud_button(ui, "Forget token", None, 104.0, true, false)
@@ -524,10 +527,11 @@ fn draw_start(
     });
 }
 
-/// The saved chats of the folder in the field, to continue one of them.
+/// The chosen harness's saved chats of the folder in the field, to continue one of them.
 fn draw_saved_chats(ui: &mut Ui, chat: &ChatState, live: &LiveDataState, command: &mut Option<AgentCommand>) {
     let folder = chat.folder.trim();
-    let Some(chats) = live.agents.chats.as_ref().filter(|chats| chats.folder == folder) else { return };
+    let shown = |chats: &&crate::agents::SavedChats| chats.folder == folder && chats.harness == chat.harness;
+    let Some(chats) = live.agents.chats.as_ref().filter(shown) else { return };
     ui.space(8.0);
     if chats.loading || chats.list.is_empty() {
         let text = if chats.loading { "Looking for saved chats…" } else { "No saved chats in this folder." };
@@ -847,16 +851,19 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_chat_is_continued_only_from_its_own_folder() {
+    fn a_saved_chat_is_continued_only_with_its_own_folder_and_harness() {
         use crate::agents::{SavedChat, SavedChats};
         let mut screen = Screen::new();
         let saved = SavedChat { id: "old".into(), title: "Blue".into(), age: Some(7200) };
-        let chats = SavedChats { folder: "/home/me/site".into(), loading: false, list: vec![saved] };
+        let harness = Some("claude-code".to_string());
+        let chats = SavedChats {
+            folder: "/home/me/site".into(), harness: harness.clone(), loading: false, list: vec![saved],
+        };
         screen.live.agents.chats = Some(chats);
         let open = SwarmAction::Agent(AgentCommand::Start {
             folder: "/home/me/site".into(),
             chat: Some("old".into()),
-            harness: None,
+            harness: harness.clone(),
         });
         let click_all = |screen: &mut Screen| {
             screen.wait();
@@ -871,8 +878,12 @@ mod tests {
         let continues = |action: &SwarmAction| {
             matches!(action, SwarmAction::Agent(AgentCommand::Start { chat: Some(_), .. }))
         };
+        screen.state.chat.harness = harness.clone();
         assert!(!click_all(&mut screen).iter().any(continues));
         screen.state.chat.folder = "/home/me/site".into();
+        screen.state.chat.harness = Some("hermes".into());
+        assert!(!click_all(&mut screen).iter().any(continues));
+        screen.state.chat.harness = harness;
         assert!(click_all(&mut screen).contains(&open));
         screen.live.agents.starting = true;
         assert!(!click_all(&mut screen).contains(&open));

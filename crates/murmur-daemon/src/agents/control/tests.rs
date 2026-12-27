@@ -314,6 +314,8 @@ async fn a_saved_chat_is_listed_and_opened_once() {
     let folder = daemon.folder.path().display();
     let (status, list) = daemon.call(Method::GET, &format!("/chats?folder={folder}"), Value::Null).await;
     assert_eq!((status, &list["chats"][0]["title"]), (StatusCode::OK, &json!("Blue")));
+    let (status, reply) = daemon.call(Method::GET, &format!("/chats?folder={folder}&harness=none"), Value::Null).await;
+    assert_eq!((status, &reply["error"]), (StatusCode::BAD_GATEWAY, &json!("unknown harness id: none")));
     let (status, _) = daemon.call(Method::GET, "/chats?folder=nowhere", Value::Null).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
