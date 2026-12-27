@@ -309,6 +309,8 @@ pub struct AppConfig {
     /// Let the app start coding agents and talk to them. Also needs a token, created with
     /// `murmurd --new-agent-token`.
     pub agent_control: bool,
+    /// Optional custom ACP adapter command (e.g. `my-adapter --acp`) for harnesses not built in.
+    pub custom_acp_command: Option<String>,
     pub backends: BackendConfig,
     pub models_dir: Option<PathBuf>,
     pub secrets_env_path: PathBuf,
@@ -335,6 +337,7 @@ impl Default for AppConfig {
             allowed_origins: Vec::new(),
             web_ui: false,
             agent_control: false,
+            custom_acp_command: None,
             backends: BackendConfig::default(),
             models_dir: None,
             secrets_env_path,

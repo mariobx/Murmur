@@ -624,6 +624,10 @@ impl SwarmGraph {
     }
 
     pub(super) fn sync_tasks(&mut self, tasks: &[ScheduledTaskRecord]) {
+        let live_ids: std::collections::HashSet<&str> =
+            tasks.iter().map(|t| t.id.as_str()).collect();
+        self.task_orbs
+            .retain(|id, orb| !orb.task.ephemeral_oneshot || live_ids.contains(id.as_str()));
         for task in tasks {
             // Do not materialize already-finished ephemeral one-shot commands on GUI open;
             // only update ones already visible on the live canvas or actively running/armed.

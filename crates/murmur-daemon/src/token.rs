@@ -65,6 +65,17 @@ impl AgentToken {
         self.0.as_ref().is_some_and(|stored| *stored == hash(token))
     }
 
+    /// Re-reads the token hash file from disk before checking, so rotating with
+    /// `murmurd --new-agent-token` takes effect without restarting `murmurd`.
+    pub fn check_hot(&self, path: &Path, headers: &HeaderMap) -> Result<(), Response> {
+        let fresh = Self::load(path);
+        if fresh.0.is_some() {
+            fresh.check(headers)
+        } else {
+            self.check(headers)
+        }
+    }
+
     /// Refuses a request unless it has exactly one `Authorization: Bearer <token>` header and the
     /// token is right.
     pub fn check(&self, headers: &HeaderMap) -> Result<(), Response> {

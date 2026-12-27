@@ -103,6 +103,9 @@ pub(super) fn draw_chat(
     live: &LiveDataState,
 ) -> Option<AgentCommand> {
     let mut command = None;
+    if live.agents.access == Access::Out && live.agents.error.is_none() {
+        return Some(AgentCommand::SignIn(murmur_core::SecretString::new(String::new())));
+    }
     if live.agents.access != Access::In {
         draw_sign_in(ui, chat, live, &mut command);
         return command;
@@ -234,6 +237,53 @@ fn draw_agent_picker(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataState) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_folder(initial: &str) -> Option<String> {
+    let start = if !initial.is_empty() && std::path::Path::new(initial).is_dir() {
+        initial
+    } else {
+        "."
+    };
+    #[cfg(target_os = "linux")]
+    {
+        for (bin, args) in [
+            ("kdialog", vec!["--getexistingdirectory", start]),
+            ("zenity", vec!["--file-selection", "--directory", "--filename", start]),
+        ] {
+            if let Ok(output) = std::process::Command::new(bin).args(args).output()
+                && output.status.success()
+            {
+                let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !picked.is_empty() {
+                    return Some(picked);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "POSIX path of (choose folder default location POSIX file \"{}\")",
+            start.replace('"', "\\\"")
+        );
+        let output = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (!picked.is_empty()).then_some(picked)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = start;
+        None
+    }
+}
+
 fn draw_start(
     ui: &mut Ui,
     chat: &mut ChatState,
@@ -241,7 +291,7 @@ fn draw_start(
     command: &mut Option<AgentCommand>,
 ) {
     draw_recessed_card(ui, |ui| {
-        eyebrow(ui, "START CLAUDE CODE", TEXT_MUTED);
+        eyebrow(ui, "START AGENT", TEXT_MUTED);
         ui.styled_text(
             "It works in this folder and asks before it changes anything.",
             small(11.0),
@@ -249,8 +299,29 @@ fn draw_start(
         );
         ui.space(8.0);
         let width = ui.available_width();
-        let field = TextEdit::new(&mut chat.folder).hint("Full path of a folder").width(width);
-        chat.typing |= ui.add(field).focused;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let browse_w = 72.0;
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
+                let field = TextEdit::new(&mut chat.folder)
+                    .hint("Full path of a folder")
+                    .width((width - browse_w - 6.0).max(80.0));
+                chat.typing |= ui.add(field).focused;
+                if swarm_hud_button(ui, "Browse", None, browse_w, true, false)
+                    && let Some(picked) = pick_folder(chat.folder.trim())
+                {
+                    chat.folder = picked;
+                }
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let field = TextEdit::new(&mut chat.folder)
+                .hint("Full path of a folder")
+                .width(width);
+            chat.typing |= ui.add(field).focused;
+        }
         ui.space(8.0);
         let label = if live.agents.starting { "Starting…" } else { "Start" };
         let ready = !live.agents.starting && !chat.folder.trim().is_empty();

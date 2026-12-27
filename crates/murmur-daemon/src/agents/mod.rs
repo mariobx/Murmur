@@ -36,6 +36,7 @@ use allow::Allowance;
 
 mod allow;
 pub mod control;
+pub mod harnesses;
 mod report;
 #[cfg(test)]
 mod tests;
