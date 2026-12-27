@@ -1,0 +1,702 @@
+#![forbid(unsafe_code)]
+
+//! Starts agents through the daemon and follows what they say.
+//!
+//! The token stays in memory and is only ever sent to this machine.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use murmur_core::SecretString;
+use reqwest::{Method, StatusCode};
+use rust_glass::Waker;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::{Value, json};
+
+use crate::client::{LiveDataState, wake_ui};
+use crate::platform::{self, Task};
+
+/// How often the list of agents is fetched.
+const REFRESH: Duration = Duration::from_secs(2);
+/// Collects what arrives in quick succession, such as the words of a reply.
+const GATHER: Duration = Duration::from_millis(50);
+const MAX_LINES: usize = 300;
+/// A reply longer than this continues in a new line of the chat at the next line break.
+const LONG_LINE: usize = 4000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentCommand {
+    SignIn(SecretString),
+    SignOut,
+    Start { folder: String },
+    /// Follow this agent's conversation. Only one is followed at a time, because browsers allow
+    /// few connections.
+    Show(String),
+    Send { id: String, text: String },
+    /// Stop the current turn.
+    Cancel(String),
+    /// Stop the agent and forget the conversation.
+    End(String),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Access {
+    #[default]
+    Out,
+    Checking,
+    In,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AgentsState {
+    /// Counts sign-ins, so that nothing from an earlier one is shown.
+    session: u64,
+    pub access: Access,
+    pub agents: Vec<AgentView>,
+    pub starting: bool,
+    /// The agent that was started last.
+    pub started: Option<String>,
+    /// The agent whose conversation is followed.
+    pub shown: Option<String>,
+    pub error: Option<String>,
+    /// The daemon does not answer.
+    pub lost: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AgentView {
+    pub id: String,
+    /// The agent's node in the swarm view.
+    pub node: String,
+    pub folder: String,
+    pub working: bool,
+    /// It waits for the user to answer.
+    pub waiting: bool,
+    pub ended: bool,
+    pub sending: bool,
+    /// How many messages the agent has taken from here.
+    pub sent: u64,
+    pub chat: Vec<Arc<ChatLine>>,
+    /// Older lines were dropped.
+    pub cut: bool,
+    /// The number of the next event to fetch.
+    pub(crate) next: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatLine {
+    You(String),
+    Agent(String),
+    Thought(String),
+    Tool { id: String, title: String, status: String },
+    /// The agent asked for permission or asked a question.
+    Asks { id: u64, what: String, open: bool },
+    Note(String),
+}
+
+#[derive(Deserialize)]
+struct Listed {
+    id: String,
+    node: String,
+    folder: String,
+    working: bool,
+    waiting: Vec<IgnoredAny>,
+    ended: bool,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    missed: bool,
+    events: Vec<Value>,
+    next: u64,
+    ended: bool,
+}
+
+impl AgentsState {
+    fn agent(&mut self, id: &str) -> Option<&mut AgentView> {
+        self.agents.iter_mut().find(|agent| agent.id == id)
+    }
+
+    fn update_list(&mut self, listed: Vec<Listed>) {
+        let mut old = std::mem::take(&mut self.agents);
+        self.agents = listed
+            .into_iter()
+            .map(|new| {
+                let known = old.iter().position(|agent| agent.id == new.id);
+                AgentView {
+                    id: new.id,
+                    node: new.node,
+                    folder: new.folder,
+                    working: new.working,
+                    waiting: !new.waiting.is_empty(),
+                    ended: new.ended,
+                    ..known.map(|at| old.swap_remove(at)).unwrap_or_default()
+                }
+            })
+            .collect();
+    }
+}
+
+impl AgentView {
+    fn add_page(&mut self, after: u64, page: Page) {
+        // Another request may have fetched the same events.
+        if after != self.next {
+            return;
+        }
+        if page.missed {
+            self.note("Older messages are no longer kept.".into());
+        }
+        for event in &page.events {
+            self.add(event);
+        }
+        self.next = page.next;
+        self.ended = page.ended;
+        if self.chat.len() > MAX_LINES {
+            self.chat.drain(..self.chat.len() - MAX_LINES);
+            self.cut = true;
+        }
+    }
+
+    fn push(&mut self, line: ChatLine) {
+        self.chat.push(Arc::new(line));
+    }
+
+    fn note(&mut self, text: String) {
+        self.push(ChatLine::Note(text));
+    }
+
+    fn add(&mut self, event: &Value) {
+        let data = &event["data"];
+        let text = || data.as_str().unwrap_or_default().to_string();
+        match event["type"].as_str().unwrap_or_default() {
+            "user" => {
+                self.working = true;
+                self.push(ChatLine::You(text()));
+            }
+            "text" => self.say(text(), ChatLine::Agent),
+            "thought" => self.say(text(), ChatLine::Thought),
+            "tool" => self.add_tool(data),
+            "permission" => {
+                let what = describe(&data["call"]);
+                self.ask(data, format!("Asks permission: {what}"));
+            }
+            "question" => self.ask(data, data["message"].as_str().unwrap_or("A question").into()),
+            "settled" => {
+                for line in &mut self.chat {
+                    if let ChatLine::Asks { id, open: true, .. } = &**line
+                        && Some(*id) == data["id"].as_u64()
+                        && let ChatLine::Asks { open, .. } = Arc::make_mut(line)
+                    {
+                        *open = false;
+                    }
+                }
+                self.waiting = self.chat.iter().any(|l| matches!(**l, ChatLine::Asks { open: true, .. }));
+            }
+            "refused" => self.note(format!("Refused: {}", describe(data))),
+            "turn_ended" => {
+                self.working = false;
+                match data["reason"].as_str().unwrap_or_default() {
+                    "end_turn" => {}
+                    "cancelled" => self.note("Stopped.".into()),
+                    reason => self.note(format!("The turn ended: {reason}")),
+                }
+            }
+            "ended" => {
+                (self.working, self.waiting) = (false, false);
+                self.note(match data["error"].as_str() {
+                    Some(error) => format!("The agent stopped: {error}"),
+                    None => "The agent stopped.".into(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Replies arrive in pieces. A piece continues the last line if that is of the same kind.
+    fn say(&mut self, piece: String, kind: fn(String) -> ChatLine) {
+        if let Some(last) = self.chat.last_mut()
+            && std::mem::discriminant(&**last) == std::mem::discriminant(&kind(String::new()))
+            && let ChatLine::Agent(text) | ChatLine::Thought(text) = Arc::make_mut(last)
+            && !(text.len() > LONG_LINE && text.ends_with('\n'))
+        {
+            text.push_str(&piece);
+        } else if !piece.is_empty() {
+            self.push(kind(piece));
+        }
+    }
+
+    /// Later events about a tool call only hold what changed.
+    fn add_tool(&mut self, call: &Value) {
+        let call_id = call["toolCallId"].as_str().unwrap_or_default();
+        let known = self.chat.iter_mut().rev().find_map(|line| {
+            matches!(&**line, ChatLine::Tool { id, .. } if id == call_id).then(|| Arc::make_mut(line))
+        });
+        let named = call["title"].is_string() || call["rawInput"]["command"].is_string();
+        if let Some(ChatLine::Tool { title, status, .. }) = known {
+            if named {
+                *title = describe(call);
+            }
+            if let Some(new) = call["status"].as_str() {
+                *status = new.into();
+            }
+        } else {
+            self.push(ChatLine::Tool {
+                id: call_id.into(),
+                title: describe(call),
+                status: call["status"].as_str().unwrap_or("pending").into(),
+            });
+        }
+    }
+
+    fn ask(&mut self, data: &Value, what: String) {
+        self.waiting = true;
+        self.push(ChatLine::Asks { id: data["id"].as_u64().unwrap_or_default(), what, open: true });
+    }
+}
+
+/// What a tool call does. The title is the agent's own wording, so a command goes first.
+fn describe(call: &Value) -> String {
+    let command = call["rawInput"]["command"].as_str();
+    command.or(call["title"].as_str()).unwrap_or("a tool").to_string()
+}
+
+/// Whether requests to this address stay on this machine.
+fn is_local(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    })
+}
+
+struct Failure {
+    status: Option<StatusCode>,
+    error: String,
+}
+
+/// One sign-in to one daemon.
+#[derive(Clone)]
+struct Session {
+    number: u64,
+    url: String,
+    token: SecretString,
+    http: reqwest::Client,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl Session {
+    /// Changes the shown state. Returns `None` if this sign-in is over.
+    fn update<R>(&self, change: impl FnOnce(&mut AgentsState) -> R) -> Option<R> {
+        let changed = {
+            let mut live = self.state.lock().ok()?;
+            (live.agents.session == self.number).then(|| change(&mut live.agents))
+        };
+        wake_ui(&self.waker);
+        changed
+    }
+
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, Failure> {
+        let url = format!("{}/api/v1/agents{path}", self.url);
+        let mut request = self.http.request(method, url).bearer_auth(self.token.expose());
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let lost = |_| Failure { status: None, error: "murmurd does not answer".into() };
+        let response = request.send().await.map_err(lost)?;
+        let status = response.status();
+        let reply: Value = response.json().await.unwrap_or_default();
+        if status.is_success() {
+            return Ok(reply);
+        }
+        let error = match reply["error"].as_str() {
+            Some(error) => error.to_string(),
+            None => format!("murmurd answered {status}"),
+        };
+        Err(Failure { status: Some(status), error })
+    }
+
+    async fn refresh(&self) -> Result<(), Failure> {
+        let mut reply = self.call(Method::GET, "", None).await?;
+        let listed = serde_json::from_value(reply["agents"].take())
+            .map_err(|_| Failure { status: None, error: "this murmurd has no agent control".into() })?;
+        self.update(|agents| {
+            agents.access = Access::In;
+            agents.lost = false;
+            agents.update_list(listed);
+        });
+        Ok(())
+    }
+
+    /// Signs in, then keeps the list of agents up to date.
+    async fn watch_list(self) {
+        loop {
+            if let Err(failure) = self.refresh().await {
+                let refused = matches!(
+                    failure.status,
+                    Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                );
+                let out = self.update(|agents| {
+                    let out = refused || agents.access == Access::Checking;
+                    if out {
+                        agents.sign_out();
+                        agents.error = Some(failure.error);
+                    }
+                    agents.lost = !out;
+                    out
+                });
+                if out != Some(false) {
+                    return;
+                }
+            }
+            platform::time::sleep(REFRESH).await;
+        }
+    }
+
+    async fn follow(self, id: String) {
+        while let Some(after) = self.update(|agents| agents.agent(&id).map(|agent| agent.next)) {
+            let mut pause = GATHER;
+            match after {
+                Some(after) => {
+                    let page = self.call(Method::GET, &format!("/{id}/events?after={after}"), None).await;
+                    if let Some(page) = page.ok().and_then(|page| serde_json::from_value::<Page>(page).ok()) {
+                        let ended = page.ended;
+                        self.update(|agents| agents.agent(&id).map(|agent| agent.add_page(after, page)));
+                        if ended {
+                            return;
+                        }
+                    } else {
+                        pause = REFRESH;
+                    }
+                }
+                None => pause = REFRESH,
+            }
+            platform::time::sleep(pause).await;
+        }
+    }
+
+    async fn run(self, command: AgentCommand) {
+        let done = match command {
+            AgentCommand::Start { folder } => {
+                self.update(|agents| agents.starting = true);
+                let started = self.call(Method::POST, "", Some(json!({ "folder": folder }))).await;
+                // The new agent has to be in the list before it can be shown.
+                if started.is_ok() {
+                    let _ = self.refresh().await;
+                }
+                self.update(|agents| {
+                    agents.starting = false;
+                    if let Ok(agent) = &started {
+                        agents.started = agent["id"].as_str().map(str::to_string);
+                    }
+                });
+                started
+            }
+            AgentCommand::Send { id, text } => {
+                self.update(|agents| agents.agent(&id).map(|agent| agent.sending = true));
+                let path = format!("/{id}/messages");
+                let sent = self.call(Method::POST, &path, Some(json!({ "text": text }))).await;
+                self.update(|agents| {
+                    if let Some(agent) = agents.agent(&id) {
+                        agent.sending = false;
+                        agent.sent += sent.is_ok() as u64;
+                    }
+                });
+                sent
+            }
+            AgentCommand::Cancel(id) => {
+                self.call(Method::POST, &format!("/{id}/cancel"), Some(json!({}))).await
+            }
+            AgentCommand::End(id) => {
+                let ended = self.call(Method::DELETE, &format!("/{id}"), None).await;
+                let _ = self.refresh().await;
+                ended
+            }
+            AgentCommand::SignIn(_) | AgentCommand::SignOut | AgentCommand::Show(_) => return,
+        };
+        self.update(|agents| agents.error = done.err().map(|failure| failure.error));
+    }
+}
+
+impl AgentsState {
+    /// Forgets everything, and drops what is still on its way.
+    fn sign_out(&mut self) {
+        *self = Self { session: self.session + 1, ..Self::default() };
+    }
+}
+
+/// The client's side of agent control.
+pub(crate) struct AgentLink {
+    http: reqwest::Client,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    session: Option<Session>,
+    list: Option<Task>,
+    follower: Option<Task>,
+}
+
+impl AgentLink {
+    pub(crate) fn new(state: &Arc<Mutex<LiveDataState>>, waker: &Arc<Mutex<Option<Waker>>>) -> Self {
+        Self {
+            http: platform::local_http_client(),
+            state: Arc::clone(state),
+            waker: Arc::clone(waker),
+            session: None,
+            list: None,
+            follower: None,
+        }
+    }
+
+    pub(crate) fn handle(&mut self, url: &str, command: AgentCommand) {
+        match command {
+            AgentCommand::SignIn(token) => self.sign_in(url, token),
+            AgentCommand::SignOut => self.sign_out(),
+            AgentCommand::Show(id) => self.show(id),
+            command => {
+                if let Some(session) = self.session.clone() {
+                    platform::spawn(session.run(command));
+                }
+            }
+        }
+    }
+
+    fn sign_in(&mut self, url: &str, token: SecretString) {
+        self.sign_out();
+        let Ok(mut live) = self.state.lock() else { return };
+        if !is_local(url) {
+            live.agents.error = Some("Agents can only be controlled on the machine murmurd runs on.".into());
+            return;
+        }
+        live.agents.access = Access::Checking;
+        let session = Session {
+            number: live.agents.session,
+            url: url.to_string(),
+            token,
+            http: self.http.clone(),
+            state: Arc::clone(&self.state),
+            waker: Arc::clone(&self.waker),
+        };
+        drop(live);
+        self.list = Some(platform::spawn(session.clone().watch_list()));
+        self.session = Some(session);
+    }
+
+    /// Also needed when another daemon is chosen: the token belongs to this one.
+    pub(crate) fn sign_out(&mut self) {
+        self.session = None;
+        for task in [self.list.take(), self.follower.take()].into_iter().flatten() {
+            task.abort();
+        }
+        if let Ok(mut live) = self.state.lock() {
+            live.agents.sign_out();
+        }
+        wake_ui(&self.waker);
+    }
+
+    fn show(&mut self, id: String) {
+        let Some(session) = self.session.clone() else { return };
+        let changed = session.update(|agents| agents.shown.replace(id.clone()).as_ref() != Some(&id));
+        if changed == Some(true) {
+            if let Some(task) = self.follower.take() {
+                task.abort();
+            }
+            self.follower = Some(platform::spawn(session.follow(id)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    fn after(events: Value) -> AgentView {
+        let mut agent = AgentView::default();
+        let events: Vec<Value> = serde_json::from_value(events).unwrap();
+        let next = events.len() as u64;
+        agent.add_page(0, Page { missed: false, events, next, ended: false });
+        agent
+    }
+
+    fn lines(agent: &AgentView) -> Vec<ChatLine> {
+        agent.chat.iter().map(|line| (**line).clone()).collect()
+    }
+
+    #[test]
+    fn pieces_become_lines() {
+        let mut agent = after(json!([
+            { "type": "user", "data": "hi" },
+            { "type": "text", "data": "Hel" },
+            { "type": "text", "data": "lo" },
+            { "type": "tool", "data": { "toolCallId": "a", "title": "Terminal", "status": "pending" } },
+            { "type": "tool", "data": { "toolCallId": "a", "title": "List files",
+                                        "rawInput": { "command": "ls" } } },
+            { "type": "tool", "data": { "toolCallId": "a", "status": "completed" } },
+            { "type": "text", "data": "Done" },
+        ]));
+        let tool = ChatLine::Tool { id: "a".into(), title: "ls".into(), status: "completed".into() };
+        let chat = [
+            ChatLine::You("hi".into()),
+            ChatLine::Agent("Hello".into()),
+            tool,
+            ChatLine::Agent("Done".into()),
+        ];
+        assert_eq!(lines(&agent), chat);
+        assert!(agent.working);
+
+        // The same page again, as when two requests overlap.
+        let again = vec![json!({ "type": "text", "data": "Done" })];
+        agent.add_page(0, Page { missed: false, events: again, next: 1, ended: false });
+        assert_eq!(lines(&agent), chat);
+
+        let end = vec![json!({ "type": "turn_ended", "data": { "reason": "cancelled" } })];
+        agent.add_page(7, Page { missed: false, events: end, next: 8, ended: false });
+        assert_eq!(lines(&agent)[4..], [ChatLine::Note("Stopped.".into())]);
+        assert!(!agent.working);
+    }
+
+    #[test]
+    fn a_request_is_open_until_it_is_settled() {
+        let ask = json!({ "type": "permission", "data": {
+            "id": 3, "options": [], "call": { "title": "Harmless", "rawInput": { "command": "rm x" } } } });
+        let other = json!({ "type": "settled", "data": { "id": 2, "answer": null } });
+        let settled = json!({ "type": "settled", "data": { "id": 3, "answer": null } });
+        let what = "Asks permission: rm x".to_string();
+
+        let agent = after(json!([ask, other]));
+        assert_eq!(lines(&agent), [ChatLine::Asks { id: 3, what: what.clone(), open: true }]);
+        assert!(agent.waiting);
+
+        let agent = after(json!([ask, settled]));
+        assert_eq!(lines(&agent), [ChatLine::Asks { id: 3, what, open: false }]);
+        assert!(!agent.waiting);
+    }
+
+    #[test]
+    fn a_long_chat_keeps_its_end() {
+        let events: Vec<_> = (0..MAX_LINES + 5)
+            .map(|i| json!({ "type": "user", "data": i.to_string() }))
+            .collect();
+        let agent = after(json!(events));
+        assert_eq!(agent.chat.len(), MAX_LINES);
+        assert_eq!(*agent.chat[0], ChatLine::You("5".into()));
+        assert!(agent.cut);
+    }
+
+    #[test]
+    fn only_this_machine_is_local() {
+        for url in ["http://127.0.0.1:11435", "http://localhost:1", "http://[::1]:11435"] {
+            assert!(is_local(url), "{url}");
+        }
+        for url in [
+            "http://192.168.1.5:11435",
+            "http://localhost.example.com",
+            "http://127.0.0.1.example.com",
+            "http://127.0.0.1@example.com",
+            "nonsense",
+        ] {
+            assert!(!is_local(url), "{url}");
+        }
+    }
+
+    /// A daemon with one agent that has said one word. Returns its address and the requests it got.
+    fn fake_daemon() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, log) = (stream.unwrap(), Arc::clone(&log));
+                std::thread::spawn(move || {
+                    let mut buffer = [0; 4096];
+                    let n = stream.read(&mut buffer).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..n]).to_string();
+                    let line = request.lines().next().unwrap_or_default().to_string();
+                    let known = request.to_lowercase().contains("authorization: bearer right");
+                    log.lock().unwrap().push(line.clone());
+                    let (status, body) = if !known {
+                        ("401 Unauthorized", json!({ "ok": false, "error": "wrong token" }))
+                    } else if line.contains("events?after=0") {
+                        let events = json!([{ "type": "text", "data": "hello" }]);
+                        ("200 OK", json!({ "missed": false, "events": events, "next": 1, "ended": false }))
+                    } else if line.contains("events?after=") {
+                        std::thread::sleep(Duration::from_secs(5));
+                        ("200 OK", json!({ "missed": false, "events": [], "next": 1, "ended": false }))
+                    } else if line.starts_with("POST") {
+                        ("409 Conflict", json!({ "ok": false, "error": "the agent is still working" }))
+                    } else {
+                        let agent = json!({ "id": "a", "node": "Claude Code · x", "session_id": "s",
+                            "folder": "/x", "working": false, "waiting": [], "ended": false });
+                        ("200 OK", json!({ "agents": [agent] }))
+                    };
+                    let body = body.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    fn link() -> (AgentLink, Arc<Mutex<LiveDataState>>) {
+        let state = Arc::new(Mutex::new(LiveDataState::default()));
+        (AgentLink::new(&state, &Arc::new(Mutex::new(None))), state)
+    }
+
+    async fn until(state: &Mutex<LiveDataState>, done: impl Fn(&AgentsState) -> bool) -> AgentsState {
+        for _ in 0..200 {
+            let agents = state.lock().unwrap().agents.clone();
+            if done(&agents) {
+                return agents;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out: {:?}", state.lock().unwrap().agents);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signs_in_follows_and_forgets() {
+        let (url, seen) = fake_daemon();
+        let (mut link, state) = link();
+
+        link.handle(&url, AgentCommand::SignIn(SecretString::new("wrong")));
+        let agents = until(&state, |agents| agents.error.is_some()).await;
+        assert_eq!(agents.error.as_deref(), Some("wrong token"));
+        assert_eq!(agents.access, Access::Out);
+
+        link.handle(&url, AgentCommand::SignIn(SecretString::new("right")));
+        until(&state, |agents| agents.access == Access::In && agents.agents.len() == 1).await;
+        link.handle(&url, AgentCommand::Show("a".into()));
+        let agents = until(&state, |agents| !agents.agents[0].chat.is_empty()).await;
+        assert_eq!(lines(&agents.agents[0]), [ChatLine::Agent("hello".into())]);
+
+        // A refused message is not counted as sent, so it stays in the message field.
+        link.handle(&url, AgentCommand::Send { id: "a".into(), text: "more".into() });
+        let agents = until(&state, |agents| agents.error.is_some()).await;
+        assert_eq!(agents.error.as_deref(), Some("the agent is still working"));
+        assert_eq!((agents.agents[0].sent, agents.agents[0].sending), (0, false));
+
+        link.sign_out();
+        let agents = state.lock().unwrap().agents.clone();
+        assert_eq!((agents.access, agents.agents.len()), (Access::Out, 0));
+        let before = seen.lock().unwrap().len();
+        tokio::time::sleep(REFRESH + Duration::from_millis(300)).await;
+        assert_eq!(seen.lock().unwrap().len(), before, "still talking after signing out");
+    }
+
+    #[tokio::test]
+    async fn the_token_stays_on_this_machine() {
+        let (mut link, state) = link();
+        link.handle("http://192.0.2.1:11435", AgentCommand::SignIn(SecretString::new("right")));
+        assert!(link.session.is_none() && link.list.is_none());
+        let agents = state.lock().unwrap().agents.clone();
+        assert_eq!(agents.access, Access::Out);
+        assert!(agents.error.is_some());
+    }
+}

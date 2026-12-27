@@ -25,6 +25,7 @@ use rust_glass::Waker;
 use tokio::sync::mpsc;
 use web_time::Instant;
 
+use crate::agents::{AgentCommand, AgentLink, AgentsState};
 use crate::platform::{self, Message};
 
 const MAX_PEEK_CHARS: usize = 8000;
@@ -132,6 +133,8 @@ pub struct LiveDataState {
     pub tasks_global_paused: bool,
     /// Latest message returned by a task mutation action.
     pub task_action_msg: Option<String>,
+    /// Agents started from Murmur, and their conversations.
+    pub agents: AgentsState,
 }
 
 impl Default for LiveDataState {
@@ -188,6 +191,7 @@ impl Default for LiveDataState {
             scheduled_tasks: Vec::new(),
             tasks_global_paused: false,
             task_action_msg: None,
+            agents: AgentsState::default(),
         }
     }
 }
@@ -268,6 +272,7 @@ pub enum ClientCommand {
     },
     CreateTask(ScheduleTaskRequest),
     SetTasksGlobalPaused(bool),
+    Agent(AgentCommand),
     RefreshNow,
     Shutdown,
 }
@@ -386,7 +391,7 @@ impl Drop for DaemonClientHandle {
     }
 }
 
-fn wake_ui(waker: &Arc<Mutex<Option<Waker>>>) {
+pub(crate) fn wake_ui(waker: &Arc<Mutex<Option<Waker>>>) {
     if let Ok(guard) = waker.lock()
         && let Some(ref w) = *guard
     {
@@ -2444,6 +2449,7 @@ async fn worker_loop(
         waker: Arc::clone(&waker),
     };
     let mut peer_mgr = PeerAggregatorManager::default();
+    let mut agents = AgentLink::new(&state, &waker);
 
     let mut base_url = normalize_base_url(&initial_node.base_url);
     let mut window = "15m".to_string();
@@ -2525,6 +2531,7 @@ async fn worker_loop(
                                 Some(ClientCommand::SwitchNode { name, base_url: next_url }) => {
                                     primary_epoch.fetch_add(1, Ordering::AcqRel);
                                     peer_mgr.stop_all();
+                                    agents.sign_out();
                                     base_url = normalize_base_url(&next_url);
                                     reset_for_node(
                                         &state,
@@ -2851,6 +2858,7 @@ async fn worker_loop(
                                         Arc::clone(&waker),
                                     ));
                                 }
+                                Some(ClientCommand::Agent(command)) => agents.handle(&base_url, command),
                                 Some(ClientCommand::RefreshNow) => {
                                     fetch_initial_data(&http, &base_url, &window, &state, &waker).await;
                                     peer_mgr.sync_from_state(&base_url, current_epoch, &swarm_ctx);
@@ -2882,6 +2890,7 @@ async fn worker_loop(
                     Some(ClientCommand::SwitchNode { name, base_url: next_url }) => {
                         primary_epoch.fetch_add(1, Ordering::AcqRel);
                         peer_mgr.stop_all();
+                        agents.sign_out();
                         base_url = normalize_base_url(&next_url);
                         reset_for_node(
                             &state,
@@ -2895,6 +2904,7 @@ async fn worker_loop(
                     Some(ClientCommand::FetchHistory(next_win)) => {
                         window = next_win;
                     }
+                    Some(ClientCommand::Agent(command)) => agents.handle(&base_url, command),
                     Some(ClientCommand::RefreshNow) => {
                         backoff_secs = 1;
                     }

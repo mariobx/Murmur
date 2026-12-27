@@ -23,6 +23,7 @@ pub struct SwarmCanvasState {
     pub(super) hovered_dock_node: Option<String>,
     pub(super) drag: Option<DragSession>,
     pub(super) inspector_stream_filter: InspectorStreamFilter,
+    pub(super) chat: ChatState,
 
     pub auto_fit: bool,
     pub(super) auto_focus: bool,
@@ -52,6 +53,7 @@ impl Default for SwarmCanvasState {
             hovered_dock_node: None,
             drag: None,
             inspector_stream_filter: InspectorStreamFilter::Split,
+            chat: ChatState::default(),
             auto_fit: true,
             auto_focus: false,
             pending_fit_all: false,
@@ -2004,9 +2006,11 @@ pub fn show_swarm_fullscreen(
     );
 
     let mut action = SwarmAction::None;
-    let no_mods = !ctx.input.modifiers.ctrl && !ctx.input.modifiers.alt && !ctx.input.modifiers.command;
+    // While a text field has the keyboard, letters belong to it.
+    let typing = std::mem::take(&mut state.chat.typing);
+    let no_mods = !typing && !ctx.input.modifiers.ctrl && !ctx.input.modifiers.alt && !ctx.input.modifiers.command;
 
-    if ctx.input.take_key(Key::Escape) {
+    if !typing && ctx.input.take_key(Key::Escape) {
         if state.selection.is_some() {
             state.selection = None;
             ctx.request_repaint();

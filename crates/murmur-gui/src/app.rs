@@ -407,6 +407,9 @@ impl App for MurmurApp {
                 SwarmAction::SetTasksGlobalPaused(paused) => {
                     pending_cmds.push(ClientCommand::SetTasksGlobalPaused(paused));
                 }
+                SwarmAction::Agent(command) => {
+                    pending_cmds.push(ClientCommand::Agent(command));
+                }
             }
         } else {
             let scroll_id = match self.selected_tab {

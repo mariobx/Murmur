@@ -17,6 +17,8 @@ pub enum SwarmAction {
     TaskAction { task_id: String, action: String },
     /// User toggled global pause/resume for all scheduled tasks.
     SetTasksGlobalPaused(bool),
+    /// User started, messaged or stopped an agent in the Chat view of a Core.
+    Agent(crate::agents::AgentCommand),
 }
 
 /// Matches a Swarm Core's optional workspace name against live `orch_policies`
