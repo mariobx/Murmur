@@ -264,6 +264,16 @@ impl Agents {
         Err((StatusCode::BAD_REQUEST, format!("{} is not the full path of a folder", folder.display())))
     }
 
+    /// How to start the harness with this id, or the first installed one.
+    fn launch_for(&self, harness: Option<&str>, config: &AppConfig) -> Result<Launch, String> {
+        match harness {
+            Some(_) => {
+                harnesses::build_launch(harness, config.custom_acp_command.as_deref(), &config.secrets_env_path)
+            }
+            None => (self.launch)(config),
+        }
+    }
+
     async fn start(
         &self,
         state: &Arc<DaemonState>,
@@ -283,15 +293,7 @@ impl Agents {
         let id = format!("{:016x}", u64::from_be_bytes(id));
 
         let folder = folder.canonicalize().map_err(|e| failed(e.to_string()))?;
-        let launch = match harness.as_deref() {
-            Some(harness_id) => harnesses::build_launch(
-                Some(harness_id),
-                state.config.custom_acp_command.as_deref(),
-                &state.config.secrets_env_path,
-            ),
-            None => (self.launch)(&state.config),
-        }
-        .map_err(failed)?;
+        let launch = self.launch_for(harness.as_deref(), &state.config).map_err(failed)?;
         let name = launch.name;
         let (agent, events) = Agent::start(launch, &folder, chat.clone()).await.map_err(failed)?;
         let entry = Arc::new(Entry {
@@ -471,17 +473,19 @@ async fn start(State(state): State<Arc<DaemonState>>, Json(request): Json<StartR
 #[derive(Deserialize)]
 struct ChatsQuery {
     folder: PathBuf,
+    /// Whose chats, as in [`StartRequest`].
+    harness: Option<String>,
 }
 
 /// Lists the saved chats of a folder.
 async fn chats(
     State(state): State<Arc<DaemonState>>,
-    Query(ChatsQuery { folder }): Query<ChatsQuery>,
+    Query(ChatsQuery { folder, harness }): Query<ChatsQuery>,
 ) -> Response {
     if let Err(refusal) = Agents::check_folder(&folder) {
         return refuse(refusal);
     }
-    let listed = match (state.agents.launch)(&state.config) {
+    let listed = match state.agents.launch_for(harness.as_deref(), &state.config) {
         Ok(launch) => saved_chats(launch, &folder).await,
         Err(error) => Err(error),
     };
