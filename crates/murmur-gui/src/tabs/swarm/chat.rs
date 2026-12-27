@@ -142,7 +142,10 @@ pub(super) fn draw_chat(
                 command = command.or(Some(AgentCommand::Show(agent.id.clone())));
             }
         }
-        None => draw_start(ui, chat, live, &mut command),
+        None => {
+            draw_start(ui, chat, live, &mut command);
+            draw_saved_chats(ui, chat, live, &mut command);
+        }
     }
     command
 }
@@ -254,13 +257,65 @@ fn draw_start(
         ui.horizontal(|ui| {
             ui.spacing = 6.0;
             if swarm_hud_button(ui, label, None, 84.0, ready, ready) {
-                *command = Some(AgentCommand::Start { folder: chat.folder.trim().to_string() });
+                *command = Some(AgentCommand::Start { folder: chat.folder.trim().to_string(), chat: None });
+            }
+            if swarm_hud_button(ui, "Saved chats", None, 98.0, ready, false) {
+                *command = Some(AgentCommand::ListChats { folder: chat.folder.trim().to_string() });
             }
             if swarm_hud_button(ui, "Forget token", None, 104.0, true, false) {
                 *command = Some(AgentCommand::SignOut);
             }
         });
     });
+}
+
+/// The saved chats of the folder in the field, to continue one of them.
+fn draw_saved_chats(ui: &mut Ui, chat: &ChatState, live: &LiveDataState, command: &mut Option<AgentCommand>) {
+    let folder = chat.folder.trim();
+    let Some(chats) = live.agents.chats.as_ref().filter(|chats| chats.folder == folder) else { return };
+    ui.space(8.0);
+    if chats.loading || chats.list.is_empty() {
+        let text = if chats.loading { "Looking for saved chats…" } else { "No saved chats in this folder." };
+        ui.styled_text(text, small(11.0), TEXT_MUTED);
+        return;
+    }
+    ui.styled_text(
+        "Close a chat everywhere else before you continue it here. Two open copies don't see each \
+         other's messages.",
+        small(11.0),
+        TEXT_SECONDARY,
+    );
+    ui.space(6.0);
+    let height = ui.available_height().max(80.0);
+    ScrollArea::new().id("swarm_saved_chats").height(height).fade(10.0, 10.0).show(ui, |ui| {
+        for saved in &chats.list {
+            draw_recessed_card(ui, |ui| {
+                let (when, color) = last_active(saved.age);
+                eyebrow(ui, &when, color);
+                let title = if saved.title.trim().is_empty() { "Untitled" } else { saved.title.trim() };
+                ui.styled_text(&crate::requests::plain(&truncate_chars(title, 90)), small(11.5), TEXT_PRIMARY);
+                ui.space(6.0);
+                let ready = !live.agents.starting;
+                if swarm_hud_button(ui, "Continue", None, 80.0, ready, false) {
+                    let (folder, chat) = (folder.to_string(), Some(saved.id.clone()));
+                    *command = Some(AgentCommand::Start { folder, chat });
+                }
+            });
+            ui.space(6.0);
+        }
+    });
+}
+
+/// A chat that changed just now is probably still open somewhere.
+fn last_active(age: Option<u64>) -> (String, Color) {
+    let count = |n: u64, unit: &str| format!("{n} {unit}{} AGO", if n == 1 { "" } else { "S" });
+    match age.map(|age| age / 60) {
+        None => ("SAVED".into(), TEXT_MUTED),
+        Some(0..5) => ("ACTIVE JUST NOW, MAYBE STILL OPEN".into(), SEMANTIC_AMBER),
+        Some(minutes @ 5..60) => (count(minutes, "MINUTE"), TEXT_MUTED),
+        Some(minutes @ 60..1440) => (count(minutes / 60, "HOUR"), TEXT_MUTED),
+        Some(minutes) => (count(minutes / 1440, "DAY"), TEXT_MUTED),
+    }
 }
 
 fn agent_status(agent: &AgentView) -> (&'static str, Color) {
@@ -530,6 +585,40 @@ mod tests {
         screen.frame(&[]);
         screen.frame(&[Event::Key(Key::Char('f'))]);
         assert!(!screen.state.auto_fit);
+    }
+
+    #[test]
+    fn a_saved_chat_is_continued_only_from_its_own_folder() {
+        use crate::agents::{SavedChat, SavedChats};
+        let mut screen = Screen::new();
+        let saved = SavedChat { id: "old".into(), title: "Blue".into(), age: Some(7200) };
+        let chats = SavedChats { folder: "/home/me/site".into(), loading: false, list: vec![saved] };
+        screen.live.agents.chats = Some(chats);
+        let open = SwarmAction::Agent(AgentCommand::Start {
+            folder: "/home/me/site".into(), chat: Some("old".into()),
+        });
+        let click_all = |screen: &mut Screen| {
+            screen.wait();
+            let clicks = (440..700).step_by(8).map(|y| {
+                screen.frame(&[Event::PointerMoved(vec2(900.0, y as f32))]);
+                screen.frame(&[Event::PointerDown]);
+                screen.frame(&[Event::PointerUp])
+            });
+            clicks.collect::<Vec<_>>()
+        };
+        screen.state.chat.folder = "/home/me/other".into();
+        let continues = |action: &SwarmAction| {
+            matches!(action, SwarmAction::Agent(AgentCommand::Start { chat: Some(_), .. }))
+        };
+        assert!(!click_all(&mut screen).iter().any(continues));
+        screen.state.chat.folder = "/home/me/site".into();
+        assert!(click_all(&mut screen).contains(&open));
+        screen.live.agents.starting = true;
+        assert!(!click_all(&mut screen).contains(&open));
+
+        assert_eq!(last_active(Some(7200)).0, "2 HOURS AGO");
+        assert_eq!(last_active(Some(86400)).0, "1 DAY AGO");
+        assert_eq!(last_active(Some(30)).1, SEMANTIC_AMBER);
     }
 
     #[test]

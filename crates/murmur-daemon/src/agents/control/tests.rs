@@ -11,7 +11,11 @@ send() { echo "{\"jsonrpc\":\"2.0\",$1}"; }
 while read -r l; do
   id=$(echo "$l" | sed 's/.*"id":\("*[^",}]*"*\).*/\1/')
   case "$l" in
-    *'"initialize"'*) send "\"id\":$id,\"result\":{\"protocolVersion\":1}" ;;
+    *'"initialize"'*) send "\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{}}}}" ;;
+    *'"session/list"'*) send "\"id\":$id,\"result\":{\"sessions\":[{\"sessionId\":\"old-1\",\"cwd\":\"/\",\"title\":\"Blue\"}]}" ;;
+    *'"session/load"'*)
+      send "\"method\":\"session/update\",\"params\":{\"sessionId\":\"old-1\",\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"earlier\"}}}"
+      send "\"id\":$id,\"result\":{}" ;;
     *'"session/new"'*) send "\"id\":$id,\"result\":{\"sessionId\":\"s1\"}" ;;
     *'"session/cancel"'*) send "\"id\":$turn,\"result\":{\"stopReason\":\"cancelled\"}" ;;
     *'"optionId"'*)
@@ -305,6 +309,34 @@ async fn an_allowed_command_runs_until_it_is_taken_back() {
 }
 
 #[tokio::test]
+async fn a_saved_chat_is_listed_and_opened_once() {
+    let daemon = daemon(true, true).await;
+    let folder = daemon.folder.path().display();
+    let (status, list) = daemon.call(Method::GET, &format!("/chats?folder={folder}"), Value::Null).await;
+    assert_eq!((status, &list["chats"][0]["title"]), (StatusCode::OK, &json!("Blue")));
+    let (status, _) = daemon.call(Method::GET, "/chats?folder=nowhere", Value::Null).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let open = async |chat: &str| {
+        daemon.call(Method::POST, "", json!({ "folder": daemon.folder.path(), "chat": chat })).await
+    };
+    for bad in ["", "../old-1", "old 1"] {
+        assert_eq!(open(bad).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let (first, second) = tokio::join!(open("old-1"), open("old-1"));
+    let agent = if first.0 == StatusCode::OK { &first.1 } else { &second.1 };
+    let mut answers = [first.0, second.0];
+    answers.sort();
+    assert_eq!(answers, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(open("old-1").await.0, StatusCode::CONFLICT);
+
+    let (events, _) = daemon.read(agent["id"].as_str().unwrap(), 0, "continued").await;
+    assert_eq!(events[0], json!({ "type": "earlier", "data": { "from_user": true, "text": "earlier" } }));
+    assert!(daemon.spans().await.is_empty(), "earlier messages are not new work");
+    daemon.state.agents.stop_all().await;
+}
+
+#[tokio::test]
 async fn each_tool_call_is_traced_once() {
     for hooked in [false, true] {
         let daemon = daemon(true, true).await;
@@ -358,7 +390,7 @@ async fn it_is_off_without_the_setting_or_a_token() {
             (Method::POST, ""), (Method::DELETE, "/x"), (Method::GET, "/x/events"), (Method::POST, "/x/messages"),
             (Method::POST, "/x/cancel"),
             (Method::POST, "/x/permissions/1"), (Method::POST, "/x/questions/1"),
-            (Method::DELETE, "/x/allowed/1"),
+            (Method::DELETE, "/x/allowed/1"), (Method::GET, "/chats?folder=/"),
         ] {
             let (status, _) = daemon.call(method, path, json!({ "folder": "/", "text": "" })).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{setting} {token} {path}");
@@ -434,7 +466,7 @@ async fn every_route_needs_the_token() {
         (Method::PUT, "/control"), (Method::GET, ""), (Method::POST, ""), (Method::DELETE, "/x"), (Method::GET, "/x/events"),
         (Method::POST, "/x/messages"), (Method::POST, "/x/cancel"),
         (Method::POST, "/x/permissions/1"), (Method::POST, "/x/questions/1"),
-        (Method::DELETE, "/x/allowed/1"),
+        (Method::DELETE, "/x/allowed/1"), (Method::GET, "/chats?folder=/"),
     ] {
         for token in [None, Some("wrong")] {
             let mut request = daemon.client.request(method.clone(), format!("{}{path}", daemon.url));

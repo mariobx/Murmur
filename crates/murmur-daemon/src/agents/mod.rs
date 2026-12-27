@@ -5,7 +5,7 @@
 //! Nothing is approved here. Every permission request goes to the caller and waits until
 //! [`Agent::answer_permission`] is called with its id, or until the turn or the agent ends.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,7 +18,8 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ContentBlock, CreateElicitationRequest,
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities,
     ElicitationContentValue, ElicitationFormCapabilities, ElicitationMode, InitializeRequest,
-    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
     SessionNotification, SessionUpdate, SetSessionModeRequest, TextContent,
 };
@@ -40,6 +41,8 @@ mod report;
 mod tests;
 
 const START_LIMIT: Duration = Duration::from_secs(60);
+/// How many messages of a continued chat are shown.
+const MAX_EARLIER: usize = 200;
 /// How long an agent gets to stop by itself, and again after SIGTERM.
 const STOP_LIMIT: Duration = Duration::from_secs(3);
 
@@ -99,6 +102,10 @@ pub enum AgentEvent {
     User(String),
     Text(String),
     Thought(String),
+    /// A message from before the chat was continued here.
+    Earlier { from_user: bool, text: String },
+    /// The earlier messages are complete.
+    Continued,
     /// A tool call that started or changed, as the agent sent it.
     Tool(Value),
     /// The agent waits for [`Agent::answer_permission`]. `call` is the whole request, including
@@ -118,6 +125,15 @@ pub enum AgentEvent {
     TurnEnded { reason: String },
     /// The agent stopped. Always the last event.
     Ended { error: Option<String> },
+}
+
+/// A chat the agent has saved.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SavedChat {
+    pub id: String,
+    pub title: String,
+    /// Seconds since it last changed.
+    pub age: Option<u64>,
 }
 
 /// Something the user allowed for the rest of the conversation.
@@ -165,6 +181,8 @@ struct Shared {
     /// The user stopped the turn, so everything asks again until the next message.
     stopped: AtomicBool,
     folder: PathBuf,
+    /// Messages of the chat that is being loaded, or `None` when none is.
+    earlier: Mutex<Option<VecDeque<(bool, String)>>>,
     /// The tool of each call. Requests do not name it. `None` if a subagent made the call.
     tools: Mutex<HashMap<String, Option<String>>>,
     allowed: Mutex<Vec<Allowed>>,
@@ -238,7 +256,30 @@ impl Shared {
         std::mem::replace(&mut *lock(&self.mode), mode)
     }
 
+    /// Collects the messages while a saved chat is loaded. Its tool calls are left out: they were
+    /// answered long ago. So is the mode the chat was in, because `open_session` sets it afterwards.
+    /// Returns whether a chat is being loaded.
+    fn collect_earlier(&self, update: &SessionUpdate) -> bool {
+        let mut earlier = lock(&self.earlier);
+        let Some(messages) = &mut *earlier else { return false };
+        let (from_user, chunk) = match update {
+            SessionUpdate::UserMessageChunk(chunk) => (true, chunk),
+            SessionUpdate::AgentMessageChunk(chunk) => (false, chunk),
+            _ => return true,
+        };
+        if let ContentBlock::Text(text) = &chunk.content {
+            messages.push_back((from_user, text.text.clone()));
+            if messages.len() > MAX_EARLIER {
+                messages.pop_front();
+            }
+        }
+        true
+    }
+
     fn update(&self, update: SessionUpdate) {
+        if self.collect_earlier(&update) {
+            return;
+        }
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let ContentBlock::Text(text) = chunk.content {
@@ -281,34 +322,22 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// Starts an agent in `folder` and waits until it is ready for a prompt.
-    pub async fn start(launch: Launch, folder: &Path) -> Result<(Self, Events), String> {
+    /// Starts an agent in `folder` and waits until it is ready for a prompt. `chat` is the id of a
+    /// saved chat to continue.
+    pub async fn start(
+        launch: Launch,
+        folder: &Path,
+        chat: Option<String>,
+    ) -> Result<(Self, Events), String> {
         let folder = folder.canonicalize().map_err(|e| format!("{}: {e}", folder.display()))?;
-        let mut command = Command::new(&launch.program);
-        command.args(&launch.args).current_dir(&folder);
-        for name in &launch.env_remove {
-            command.env_remove(name);
-        }
-        command
-            .envs(launch.env.iter().cloned())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
-        let mut child =
-            command.spawn().map_err(|e| format!("cannot start {}: {e}", launch.program.display()))?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err("the agent has no input or output".into());
-        };
-        let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
-        Self::connect(&launch, folder, transport, Some(Process::new(child))).await
+        let (transport, process) = Process::start(&launch, &folder)?;
+        Self::connect(&launch, folder, chat, transport, Some(process)).await
     }
 
     async fn connect(
         launch: &Launch,
         folder: PathBuf,
+        chat: Option<String>,
         transport: impl ConnectTo<Client> + 'static,
         process: Option<Process>,
     ) -> Result<(Self, Events), String> {
@@ -321,6 +350,7 @@ impl Agent {
             in_turn: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             folder: folder.clone(),
+            earlier: Mutex::default(),
             tools: Mutex::default(),
             allowed: Mutex::default(),
             pending: Mutex::default(),
@@ -328,7 +358,11 @@ impl Agent {
             ask_mode: launch.ask_mode.clone(),
             mode: Mutex::default(),
         });
-        let session = NewSessionRequest::new(folder).meta(launch.session_meta.clone());
+        let meta = launch.session_meta.clone();
+        let session = match chat {
+            Some(chat) => Opening::Saved(LoadSessionRequest::new(chat, folder).meta(meta)),
+            None => Opening::New(NewSessionRequest::new(folder).meta(meta)),
+        };
         let talk = converse(Arc::clone(&shared), session, transport, order_queue, ready);
         let task = tokio::spawn(run(Arc::clone(&shared), talk, process));
 
@@ -455,7 +489,7 @@ async fn run(
 
 async fn converse(
     shared: Arc<Shared>,
-    session: NewSessionRequest,
+    session: Opening,
     transport: impl ConnectTo<Client> + 'static,
     mut orders: mpsc::UnboundedReceiver<Order>,
     ready: oneshot::Sender<String>,
@@ -557,16 +591,71 @@ async fn converse(
         .map_err(|e| e.to_string())
 }
 
+enum Opening {
+    New(NewSessionRequest),
+    Saved(LoadSessionRequest),
+}
+
+/// The chats the agent has saved for this folder, newest first.
+pub async fn saved_chats(launch: Launch, folder: &Path) -> Result<Vec<SavedChat>, String> {
+    let folder = folder.canonicalize().map_err(|e| format!("{}: {e}", folder.display()))?;
+    let (transport, process) = Process::start(&launch, &folder)?;
+    let listed = timeout(START_LIMIT, list_chats(transport, folder)).await;
+    process.stop().await;
+    listed.map_err(|_| "the agent took too long to answer".to_string())?
+}
+
+async fn list_chats(
+    transport: impl ConnectTo<Client> + 'static,
+    folder: PathBuf,
+) -> Result<Vec<SavedChat>, String> {
+    Client
+        .v1()
+        .name("murmur")
+        .connect_with(transport, async move |agent| {
+            let able = agent.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
+            let able = able.agent_capabilities;
+            if !able.load_session || able.session_capabilities.list.is_none() {
+                return Err(failure("this agent can't continue saved chats".into()));
+            }
+            let list = agent.send_request(ListSessionsRequest::new().cwd(folder)).block_task().await?;
+            let now = chrono::Utc::now();
+            Ok(list.sessions.into_iter().map(|chat| SavedChat {
+                id: chat.session_id.to_string(),
+                title: chat.title.unwrap_or_default(),
+                age: chat.updated_at.and_then(|at| {
+                    let at = chrono::DateTime::parse_from_rfc3339(&at).ok()?;
+                    Some((now - at.to_utc()).num_seconds().max(0) as u64)
+                }),
+            }).collect())
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
 async fn open_session(
     shared: &Shared,
     agent: &ConnectionTo<agent_client_protocol::Agent>,
-    session: NewSessionRequest,
+    session: Opening,
 ) -> Result<SessionId, Error> {
     let capabilities = ClientCapabilities::new()
         .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
     let hello = InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities);
-    agent.send_request(hello).block_task().await?;
-    let session = agent.send_request(session).block_task().await?.session_id;
+    let able = agent.send_request(hello).block_task().await?.agent_capabilities;
+    let continued = matches!(session, Opening::Saved(_));
+    let session = match session {
+        Opening::New(session) => agent.send_request(session).block_task().await?.session_id,
+        Opening::Saved(_) if !able.load_session => {
+            return Err(failure("this agent can't continue saved chats".into()));
+        }
+        Opening::Saved(chat) => {
+            *lock(&shared.earlier) = Some(VecDeque::new());
+            let id = chat.session_id.clone();
+            agent.send_request(chat).block_task().await?;
+            id
+        }
+    };
+    let earlier = lock(&shared.earlier).take();
     if let Some(ask) = &shared.ask_mode {
         shared.set_mode(None);
         agent.send_request(SetSessionModeRequest::new(session.clone(), ask.clone())).block_task().await?;
@@ -574,6 +663,12 @@ async fn open_session(
         if let Some(mode) = shared.set_mode(None).filter(|mode| mode != ask) {
             return Err(failure(format!("the agent chose mode {mode:?} instead of {ask:?}")));
         }
+    }
+    for (from_user, text) in earlier.into_iter().flatten() {
+        shared.emit(AgentEvent::Earlier { from_user, text });
+    }
+    if continued {
+        shared.emit(AgentEvent::Continued);
     }
     Ok(session)
 }
@@ -642,6 +737,32 @@ struct Process {
 }
 
 impl Process {
+    /// Starts the agent's program in `folder`.
+    fn start(
+        launch: &Launch,
+        folder: &Path,
+    ) -> Result<(impl ConnectTo<Client> + 'static, Self), String> {
+        let mut command = Command::new(&launch.program);
+        command.args(&launch.args).current_dir(folder);
+        for name in &launch.env_remove {
+            command.env_remove(name);
+        }
+        command
+            .envs(launch.env.iter().cloned())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child =
+            command.spawn().map_err(|e| format!("cannot start {}: {e}", launch.program.display()))?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err("the agent has no input or output".into());
+        };
+        Ok((ByteStreams::new(stdin.compat_write(), stdout.compat()), Self::new(child)))
+    }
+
     fn new(child: Child) -> Self {
         Self {
             #[cfg(unix)]

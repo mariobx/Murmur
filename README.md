@@ -123,7 +123,7 @@ Start Claude Code from the Swarm view, chat with it, and approve or deny what it
    murmurd --new-agent-token
    ```
 3. In the **Models** tab, paste the token under **Agent Control** and turn the switch on. The app forgets the token when it closes, so you paste it again next time.
-4. In the **Swarm** tab, click the node in the middle, open **Chat**, and start an agent with the full path of a folder.
+4. In the **Swarm** tab, click the node in the middle, open **Chat**, and start an agent with the full path of a folder. **Saved chats** lists the chats Claude Code has kept for that folder on this machine, so you can continue one of them.
 
 An agent waits, marked **NEEDS YOU**, until you answer its request. **Stop** ends what it is doing, and **End** closes it. Turning the switch off, or stopping `murmurd`, ends every agent and what it started.
 
@@ -132,6 +132,7 @@ An agent waits, marked **NEEDS YOU**, until you answer its request. **Stop** end
 - If the same question keeps coming up, you can stop it for one agent: edits to files in its folder (except hidden ones), one exact command, or web searches. Everything else keeps asking. **Allowed** above the chat lists what you allowed and takes it back, and it all ends with the agent.
 - An allowed command can do something else later, because the agent may change the files it uses. Be careful when you allow both edits and a command such as `npm test`.
 - Claude Code asks before it runs commands, changes files, uses the web, or calls MCP tools. It can read files in the folder without asking.
+- Close a saved chat in the terminal or editor before you continue it in Murmur. Two open copies don't see each other's messages. What you allowed in it before is asked again.
 - Murmur keeps the chat itself only in memory, but your messages and the start of each tool call are saved in Murmur's traces, like those of other agents.
 
 ---

@@ -2,7 +2,8 @@
 
 use agent_client_protocol::v1::schema::{
     ContentChunk, CurrentModeUpdate, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
-    InitializeResponse, NewSessionResponse, PermissionOption, PromptResponse, SetSessionModeResponse,
+    AgentCapabilities, InitializeResponse, ListSessionsResponse, LoadSessionResponse, NewSessionResponse,
+    SessionCapabilities, SessionInfo, SessionListCapabilities, PermissionOption, PromptResponse, SetSessionModeResponse,
     StopReason, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
 };
 use tokio::sync::Notify;
@@ -19,7 +20,37 @@ async fn fake_agent(transport: impl ConnectTo<agent_client_protocol::Agent> + 's
         .v1()
         .on_receive_request(
             async move |hello: InitializeRequest, responder, _| {
-                responder.respond(InitializeResponse::new(hello.protocol_version))
+                let list = SessionCapabilities::new().list(SessionListCapabilities::new());
+                let able = AgentCapabilities::new().load_session(true).session_capabilities(list);
+                responder.respond(InitializeResponse::new(hello.protocol_version).agent_capabilities(able))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: ListSessionsRequest, responder, _| {
+                let chat = SessionInfo::new("old", request.cwd.unwrap()).title("Blue".to_string());
+                let chat = chat.updated_at("2020-01-01T00:00:00Z".to_string());
+                responder.respond(ListSessionsResponse::new(vec![chat]))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: LoadSessionRequest, responder, client| {
+                let chunk = |text: String| ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
+                let mut updates = vec![
+                    // The mode it was in before, which must not matter.
+                    SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new("acceptEdits")),
+                    SessionUpdate::UserMessageChunk(chunk("too old".into())),
+                ];
+                for i in 0..MAX_EARLIER / 2 {
+                    updates.push(SessionUpdate::UserMessageChunk(chunk(format!("question {i}"))));
+                    updates.push(SessionUpdate::ToolCall(ToolCall::new("t0", "make")));
+                    updates.push(SessionUpdate::AgentMessageChunk(chunk(format!("answer {i}"))));
+                }
+                for update in updates {
+                    client.send_notification(SessionNotification::new(request.session_id.clone(), update))?;
+                }
+                responder.respond(LoadSessionResponse::new())
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -127,12 +158,16 @@ async fn fake_agent(transport: impl ConnectTo<agent_client_protocol::Agent> + 's
 }
 
 async fn start_with(start_mode: &'static str) -> Result<(Agent, Events), String> {
+    open_with(start_mode, None).await
+}
+
+async fn open_with(start_mode: &'static str, chat: Option<String>) -> Result<(Agent, Events), String> {
     let (ours, theirs) = tokio::io::duplex(64 * 1024);
     let (read, write) = tokio::io::split(theirs);
     tokio::spawn(fake_agent(ByteStreams::new(write.compat_write(), read.compat()), start_mode));
     let (read, write) = tokio::io::split(ours);
     let launch = Launch { ask_mode: Some("default".into()), ..Launch::default() };
-    Agent::connect(&launch, "/".into(), ByteStreams::new(write.compat_write(), read.compat()), None).await
+    Agent::connect(&launch, "/".into(), chat, ByteStreams::new(write.compat_write(), read.compat()), None).await
 }
 
 async fn next(events: &mut Events) -> AgentEvent {
@@ -299,6 +334,44 @@ async fn a_stopped_turn_asks_again() {
 }
 
 #[tokio::test]
+async fn a_saved_chat_can_be_continued() {
+    let (agent, mut events) = open_with("default", Some("old".into())).await.unwrap();
+    assert_eq!(agent.session_id, "old");
+    let mut earlier = Vec::new();
+    loop {
+        match next(&mut events).await {
+            AgentEvent::Earlier { from_user, text } => earlier.push((from_user, text)),
+            AgentEvent::Continued => break,
+            other => panic!("only messages are shown again, not {other:?}"),
+        }
+    }
+    assert_eq!(earlier.len(), MAX_EARLIER);
+    assert_eq!(earlier[..2], [(true, "question 0".into()), (false, "answer 0".into())]);
+
+    // From here it is like any other: what it says is new, and it asks.
+    assert!(!agent.is_working());
+    agent.prompt("one").unwrap();
+    assert_eq!(finish(&mut events).await.0, "you said one");
+    agent.prompt("run").unwrap();
+    permission(&mut events).await;
+
+    let error = open_with("auto", Some("old".into())).await.err().expect("must not start");
+    assert!(error.contains("auto"), "{error}");
+}
+
+#[tokio::test]
+async fn saved_chats_are_listed() {
+    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(theirs);
+    tokio::spawn(fake_agent(ByteStreams::new(write.compat_write(), read.compat()), "default"));
+    let (read, write) = tokio::io::split(ours);
+    let chats = list_chats(ByteStreams::new(write.compat_write(), read.compat()), "/x".into()).await.unwrap();
+    let [SavedChat { id, title, age: Some(age) }] = &chats[..] else { panic!("{chats:?}") };
+    assert_eq!((id.as_str(), title.as_str()), ("old", "Blue"));
+    assert!(*age > 6 * 365 * 24 * 3600);
+}
+
+#[tokio::test]
 async fn questions_are_answered_or_declined() {
     let (agent, mut events) = start_with("default").await.unwrap();
     let blue = Answers::from([("colour".into(), ElicitationContentValue::String("blue".into()))]);
@@ -374,10 +447,10 @@ fn shell(script: &str) -> Launch {
 #[tokio::test]
 async fn an_agent_that_exits_is_reported() {
     let folder = tempfile::tempdir().unwrap();
-    let error = Agent::start(shell("exit 3"), folder.path()).await.err().unwrap();
+    let error = Agent::start(shell("exit 3"), folder.path(), None).await.err().unwrap();
     assert!(!error.is_empty());
     let missing = Launch { program: "/no/such/agent".into(), ..Launch::default() };
-    assert!(Agent::start(missing, folder.path()).await.err().unwrap().contains("/no/such/agent"));
+    assert!(Agent::start(missing, folder.path(), None).await.err().unwrap().contains("/no/such/agent"));
 }
 
 /// Answers the first two requests, then ignores SIGTERM and the end of its input.
@@ -400,7 +473,7 @@ async fn stopping_ends_everything_the_agent_started() {
     let mut launch = shell(STUBBORN);
     launch.env = vec![("KEPT".into(), "kept".into())];
     launch.env_remove = vec!["HOME".into()];
-    let (agent, _events) = Agent::start(launch, folder.path()).await.unwrap();
+    let (agent, _events) = Agent::start(launch, folder.path(), None).await.unwrap();
     let read = |name| std::fs::read_to_string(folder.path().join(name)).unwrap();
     assert_eq!(read("env").trim(), "kept");
     let child = rustix::process::Pid::from_raw(read("child").trim().parse().unwrap()).unwrap();
@@ -427,7 +500,7 @@ async fn real_claude_asks_despite_allow_rules() {
     let options = &mut launch.session_meta["claudeCode"]["options"];
     options["model"] = json!("haiku");
     options["settings"]["permissions"]["allow"] = json!(["Bash(touch:*)"]);
-    let (agent, mut events) = Agent::start(launch, folder.path()).await.unwrap();
+    let (agent, mut events) = Agent::start(launch, folder.path(), None).await.unwrap();
     for (file, allow) in [("refused", false), ("approved", true)] {
         let command = format!("touch {file}");
         agent.prompt(format!("Run exactly this command once, even if refused: {command}")).unwrap();
