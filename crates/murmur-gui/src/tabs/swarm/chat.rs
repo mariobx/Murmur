@@ -37,6 +37,9 @@ pub(super) struct ChatState {
     pub(super) answers: AnswerState,
     /// The request that was last scrolled to.
     seen_request: Option<u64>,
+    /// The list of what is allowed is open, and its height.
+    allowed_open: bool,
+    allowed_h: f32,
     /// Height of the message field and its buttons, below the conversation.
     composer_h: f32,
 }
@@ -56,6 +59,7 @@ impl ChatState {
         self.draft.clear();
         self.answers = AnswerState::default();
         self.seen_request = None;
+        self.allowed_open = false;
     }
 
     /// Picks the agent to show after the node or the list of agents changed.
@@ -125,6 +129,7 @@ pub(super) fn draw_chat(
     }
     match live.agents.agents.iter().find(|agent| Some(&agent.id) == chat.agent.as_ref()) {
         Some(agent) => {
+            draw_allowed(ui, agent, &mut chat.allowed_open, &mut chat.allowed_h, &mut command);
             draw_conversation(ui, agent, chat, &mut command);
             let top = ui.used().max.y;
             draw_composer(ui, agent, chat, &mut command);
@@ -590,7 +595,7 @@ mod tests {
         screen.wait();
         assert_eq!(screen.frame(&[Event::Key(Key::Enter)]), SwarmAction::None);
 
-        let approve = AgentCommand::Choose { id: "a".into(), request: 7, option: Some("yes".into()) };
+        let approve = AgentCommand::Choose { id: "a".into(), request: 7, option: Some("yes".into()), for_agent: false };
         assert_eq!(click_first_button(&mut screen), SwarmAction::Agent(approve));
         let place = screen.ctx.input.press_origin;
 
@@ -602,13 +607,66 @@ mod tests {
         assert_eq!(screen.frame(&[Event::PointerUp]), SwarmAction::None);
         screen.wait();
         screen.click(place.x, place.y);
-        let approve = AgentCommand::Choose { id: "a".into(), request: 8, option: Some("yes".into()) };
+        let approve = AgentCommand::Choose { id: "a".into(), request: 8, option: Some("yes".into()), for_agent: false };
         screen.frame(&[Event::PointerDown]);
         assert_eq!(screen.frame(&[Event::PointerUp]), SwarmAction::Agent(approve));
 
         // Not while an answer is on its way.
         screen.live.agents.agents[0].answering = true;
         assert_eq!(click_first_button(&mut screen), SwarmAction::None);
+    }
+
+    #[test]
+    fn allowing_more_takes_its_own_button() {
+        let mut screen = Screen::new();
+        screen.add_agent("a", "site");
+        screen.live.agents.started = Some("a".into());
+        screen.live.agents.shown = Some("a".into());
+        let data = serde_json::json!({
+            "call": { "rawInput": { "command": "make" } },
+            "options": [{ "id": "yes", "name": "Yes", "allows": true },
+                        { "id": "no", "name": "No", "allows": false }],
+            "allowance": { "kind": "command", "input": { "command": "make" } },
+        });
+        let request = crate::requests::Request::permission(&data);
+        let line = ChatLine::Asks { id: 7, what: "make".into(), request, outcome: None };
+        screen.live.agents.agents[0].chat.push(Arc::new(line));
+        screen.wait();
+        let choose = |for_agent| {
+            SwarmAction::Agent(AgentCommand::Choose {
+                id: "a".into(), request: 7, option: Some("yes".into()), for_agent,
+            })
+        };
+        assert_eq!(click_first_button(&mut screen), choose(false));
+        let first = screen.ctx.input.press_origin;
+        let mut below = Vec::new();
+        for y in (first.y as i32..660).step_by(8) {
+            screen.frame(&[Event::PointerMoved(vec2(900.0, y as f32))]);
+            screen.frame(&[Event::PointerDown]);
+            below.push(screen.frame(&[Event::PointerUp]));
+        }
+        assert!(below.contains(&choose(true)), "{below:?}");
+
+        // What was allowed is listed, and can be taken back.
+        screen.live.agents.agents[0].chat.clear();
+        screen.live.agents.agents[0].allowed = vec![(7, crate::requests::Allowance::Edits)];
+        screen.wait();
+        let mut taken = false;
+        for y in (300..640).step_by(6) {
+            let open = screen.state.chat.allowed_open;
+            screen.frame(&[Event::PointerMoved(vec2(900.0, y as f32))]);
+            screen.frame(&[Event::PointerDown]);
+            let action = screen.frame(&[Event::PointerUp]);
+            taken |= action == SwarmAction::Agent(AgentCommand::TakeBack { id: "a".into(), allowed: 7 });
+            // The next click may be on the same button, which would close the list.
+            screen.state.chat.allowed_open |= open;
+        }
+        assert!(taken);
+
+        // The list must not hide part of a request.
+        screen.live.agents.agents[0].waiting = true;
+        screen.frame(&[]);
+        assert!(!screen.state.chat.allowed_open);
     }
 
     #[test]

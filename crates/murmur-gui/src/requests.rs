@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
     /// `parts` hold everything the call would do.
-    Permission { parts: Vec<Part>, options: Vec<Choice> },
+    Permission { parts: Vec<Part>, options: Vec<Choice>, allowance: Option<Allowance> },
     Question { message: String, fields: Vec<Field> },
 }
 
@@ -35,6 +35,48 @@ pub struct Choice {
     pub id: String,
     pub name: String,
     pub allows: bool,
+}
+
+/// What the user can allow for the rest of the conversation instead of only once.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Allowance {
+    Edits,
+    Command(String),
+    WebSearches,
+}
+
+impl Allowance {
+    /// `None` if this version does not know it, because the user could not tell what it covers.
+    pub(crate) fn read(data: &Value) -> Option<Self> {
+        match data["kind"].as_str()? {
+            "edits" => Some(Self::Edits),
+            "command" => Some(Self::Command(plain(data["input"]["command"].as_str()?))),
+            "web_searches" => Some(Self::WebSearches),
+            _ => None,
+        }
+    }
+
+    pub fn button(&self) -> &'static str {
+        match self {
+            Self::Edits => "Allow edits for this agent",
+            Self::Command(_) => "Allow this exact command",
+            Self::WebSearches => "Allow web searches for this agent",
+        }
+    }
+
+    pub fn warning(&self) -> &'static str {
+        match self {
+            Self::Edits => {
+                "To stop asking about edits to files in its folder, except hidden ones. An edit can \
+                 change what an allowed command does."
+            }
+            Self::Command(_) => {
+                "To stop asking about this command, even if the files it uses have changed or the \
+                 agent is in another folder."
+            }
+            Self::WebSearches => "To stop asking about web searches. They can include text from your files.",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,7 +120,11 @@ impl Request {
             name: plain(&string(&option["name"])),
             allows: option["allows"] == true,
         });
-        Self::Permission { parts: parts(&data["call"]), options: options.collect() }
+        Self::Permission {
+            parts: parts(&data["call"]),
+            options: options.collect(),
+            allowance: Allowance::read(&data["allowance"]),
+        }
     }
 
     pub(crate) fn question(data: &Value) -> Self {
@@ -287,6 +333,17 @@ mod tests {
     #[test]
     fn hidden_characters_are_shown() {
         assert_eq!(plain("a\u{202e}b\u{200b}\u{1b}[8m\r\n\tc é 🚀"), "a\\u{202e}b\\u{200b}\\u{1b}[8m\\u{d}\n    c é 🚀");
+    }
+
+    #[test]
+    fn only_known_allowances_are_offered() {
+        let read = |data| Allowance::read(&data);
+        let command = json!({ "kind": "command", "input": { "command": "a\u{200b}b" } });
+        assert_eq!(read(command), Some(Allowance::Command("a\\u{200b}b".into())));
+        assert_eq!(read(json!({ "kind": "edits" })), Some(Allowance::Edits));
+        for unknown in [json!(null), json!({ "kind": "everything" }), json!({ "kind": "command" })] {
+            assert_eq!(read(unknown), None);
+        }
     }
 
     #[test]

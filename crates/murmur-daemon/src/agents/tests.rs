@@ -3,7 +3,7 @@
 use agent_client_protocol::v1::schema::{
     ContentChunk, CurrentModeUpdate, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
     InitializeResponse, NewSessionResponse, PermissionOption, PromptResponse, SetSessionModeResponse,
-    StopReason, ToolCallUpdate, ToolCallUpdateFields,
+    StopReason, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
 };
 use tokio::sync::Notify;
 
@@ -67,6 +67,22 @@ async fn fake_agent(transport: impl ConnectTo<agent_client_protocol::Agent> + 's
                     let once = PermissionOption::new("once", "Once", PermissionOptionKind::AllowOnce);
                     let no = PermissionOption::new("no", "No", PermissionOptionKind::RejectOnce);
                     let mut reason = StopReason::EndTurn;
+                    // "tool <name> <own|sub> <input>" is a call as Claude Code makes it.
+                    if let Some(rest) = prompt.text.strip_prefix("tool ") {
+                        let mut parts = rest.splitn(3, ' ');
+                        let (name, by, input) = (parts.next(), parts.next(), parts.next().unwrap());
+                        let parent = (by == Some("sub")).then_some("t0");
+                        let input: Value = serde_json::from_str(input).unwrap();
+                        let meta = json!({ "claudeCode": { "toolName": name, "parentToolUseId": parent } });
+                        let call = ToolCall::new("t2", "Harmless").meta(meta.as_object().cloned());
+                        let update = SessionUpdate::ToolCall(call);
+                        to.send_notification(SessionNotification::new(session.clone(), update))?;
+                        let fields = ToolCallUpdateFields::new().raw_input(input);
+                        let call = ToolCallUpdate::new("t2", fields);
+                        let request = RequestPermissionRequest::new(session.clone(), call, vec![always, once, no]);
+                        say(to_json(to.send_request(request).block_task().await?.outcome).to_string())?;
+                        return responder.respond(PromptResponse::new(reason));
+                    }
                     match prompt.text.as_str() {
                         "run" => {
                             let answer = permission(vec![always, once, no]).block_task().await?;
@@ -156,7 +172,7 @@ async fn follow_ups_work_one_at_a_time() {
 
 async fn permission(events: &mut Events) -> u64 {
     match next(events).await {
-        AgentEvent::Permission { id, call, options } => {
+        AgentEvent::Permission { id, call, options, .. } => {
             assert_eq!(call["rawInput"]["command"], COMMAND);
             assert!(options.iter().all(|option| option.id != "always"), "{options:?}");
             id
@@ -172,11 +188,11 @@ async fn permission_waits_and_is_answered_once() {
         agent.prompt("run").unwrap();
         let id = permission(&mut events).await;
         assert!(timeout(Duration::from_millis(200), events.recv()).await.is_err(), "must wait");
-        assert!(agent.answer_permission(id + 1, None).is_err());
+        assert!(agent.answer_permission(id + 1, None, false).is_err());
         assert!(agent.answer_question(id, None).is_err());
-        assert!(agent.answer_permission(id, Some("always".into())).is_err());
-        agent.answer_permission(id, choice.map(str::to_string)).unwrap();
-        assert!(agent.answer_permission(id, Some("once".into())).is_err());
+        assert!(agent.answer_permission(id, Some("always".into()), false).is_err());
+        agent.answer_permission(id, choice.map(str::to_string), false).unwrap();
+        assert!(agent.answer_permission(id, Some("once".into()), false).is_err());
         let (text, _) = finish(&mut events).await;
         assert!(text.contains(&format!(r#""optionId":"{option}""#)), "{text}");
     }
@@ -187,9 +203,99 @@ async fn approval_never_covers_later_requests() {
     let (agent, mut events) = start_with("default").await.unwrap();
     agent.prompt("run, always only").unwrap();
     let id = permission(&mut events).await;
-    assert!(agent.answer_permission(id, Some("always".into())).is_err());
-    agent.answer_permission(id, None).unwrap();
+    assert!(agent.answer_permission(id, Some("always".into()), false).is_err());
+    agent.answer_permission(id, None, false).unwrap();
     assert!(finish(&mut events).await.0.contains(r#""optionId":"no""#));
+}
+
+/// The next request, or `None` if it was approved without asking.
+async fn asked(events: &mut Events) -> Option<(u64, Option<Allowance>)> {
+    loop {
+        match next(events).await {
+            AgentEvent::Permission { id, allowance, .. } => return Some((id, allowance)),
+            AgentEvent::AutoApproved(call) => {
+                assert!(call["rawInput"].is_object());
+                assert!(finish(events).await.0.contains(r#""optionId":"once""#));
+                return None;
+            }
+            AgentEvent::Tool(_) => {}
+            other => panic!("expected a request, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_user_can_allow_something_for_one_agent() {
+    const TEST: &str = r#"tool Bash own {"command":"npm test","description":"Test"}"#;
+    let (agent, mut events) = start_with("default").await.unwrap();
+    let once = || Some("once".to_string());
+
+    // Approving once allows nothing more, and refusing can't allow anything.
+    for _ in 0..2 {
+        agent.prompt(TEST).unwrap();
+        let (id, allowance) = asked(&mut events).await.expect("must ask");
+        assert!(allowance.is_some());
+        assert!(agent.answer_permission(id, None, true).is_err());
+        assert!(agent.answer_permission(id, Some("no".into()), true).is_err());
+        agent.answer_permission(id, once(), false).unwrap();
+        finish(&mut events).await;
+    }
+    assert!(agent.allowed().is_empty());
+
+    agent.prompt(TEST).unwrap();
+    let (id, _) = asked(&mut events).await.expect("must ask");
+    agent.answer_permission(id, once(), true).unwrap();
+    finish(&mut events).await;
+    agent.prompt(r#"tool Bash own {"command":"npm test","description":"Once more"}"#).unwrap();
+    assert_eq!(asked(&mut events).await, None);
+
+    for (other, can_be_allowed) in [
+        (r#"tool Bash own {"command":"npm test -- --all"}"#, true),
+        (r#"tool WebSearch own {"query":"x"}"#, true),
+        (r#"tool Bash sub {"command":"npm test"}"#, false),
+        (r#"tool WebFetch own {"url":"https://example.com"}"#, false),
+        ("run", false),
+    ] {
+        agent.prompt(other).unwrap();
+        let (id, allowance) = asked(&mut events).await.expect(other);
+        assert_eq!(allowance.is_some(), can_be_allowed, "{other}");
+        if !can_be_allowed {
+            assert!(agent.answer_permission(id, once(), true).is_err(), "{other}");
+        }
+        agent.answer_permission(id, once(), false).unwrap();
+        finish(&mut events).await;
+    }
+
+    // Another agent knows nothing of it.
+    let (second, mut second_events) = start_with("default").await.unwrap();
+    second.prompt(TEST).unwrap();
+    assert!(asked(&mut second_events).await.is_some());
+
+    let [allowed] = &agent.allowed()[..] else { panic!("{:?}", agent.allowed()) };
+    agent.take_back(allowed.id);
+    agent.prompt(TEST).unwrap();
+    assert!(asked(&mut events).await.is_some());
+}
+
+#[tokio::test]
+async fn a_stopped_turn_asks_again() {
+    const SEARCH: &str = r#"tool WebSearch own {"query":"x"}"#;
+    let (agent, mut events) = start_with("default").await.unwrap();
+    agent.prompt(SEARCH).unwrap();
+    let (id, _) = asked(&mut events).await.expect("must ask");
+    agent.answer_permission(id, Some("once".into()), true).unwrap();
+    finish(&mut events).await;
+
+    let allowed = Allowance::WebSearches;
+    assert!(!agent.shared.is_allowed(&allowed), "no turn is running");
+    agent.prompt("wait").unwrap();
+    permission(&mut events).await;
+    assert!(agent.shared.is_allowed(&allowed));
+    agent.cancel();
+    assert!(!agent.shared.is_allowed(&allowed));
+    finish(&mut events).await;
+    agent.prompt(SEARCH).unwrap();
+    assert_eq!(asked(&mut events).await, None);
 }
 
 #[tokio::test]
@@ -200,7 +306,7 @@ async fn questions_are_answered_or_declined() {
         agent.prompt("ask").unwrap();
         let AgentEvent::Question { id, message, form } = next(&mut events).await else { panic!() };
         assert_eq!((message.as_str(), &form["required"][0]), ("Which colour?", &json!("colour")));
-        assert!(agent.answer_permission(id, None).is_err());
+        assert!(agent.answer_permission(id, None, false).is_err());
         agent.answer_question(id, answers).unwrap();
         assert!(finish(&mut events).await.0.contains(expected));
     }
@@ -215,7 +321,7 @@ async fn cancelling_refuses_what_is_waiting() {
     let (text, reason) = finish(&mut events).await;
     assert!(text.contains(r#""optionId":"no""#), "{text}");
     assert_eq!(reason, "cancelled");
-    assert!(agent.answer_permission(id, None).is_err());
+    assert!(agent.answer_permission(id, None, false).is_err());
 }
 
 #[tokio::test]
@@ -327,11 +433,11 @@ async fn real_claude_asks_despite_allow_rules() {
         agent.prompt(format!("Run exactly this command once, even if refused: {command}")).unwrap();
         loop {
             match timeout(START_LIMIT, events.recv()).await.unwrap().unwrap() {
-                AgentEvent::Permission { id, call, options } => {
+                AgentEvent::Permission { id, call, options, .. } => {
                     assert_eq!(call["rawInput"]["command"], command);
                     assert!(!folder.path().join(file).exists());
                     let choice = options.into_iter().find(|option| option.allows == allow).unwrap();
-                    agent.answer_permission(id, Some(choice.id)).unwrap();
+                    agent.answer_permission(id, Some(choice.id), false).unwrap();
                 }
                 AgentEvent::TurnEnded { .. } => break,
                 _ => {}

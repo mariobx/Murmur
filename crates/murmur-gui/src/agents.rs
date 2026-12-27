@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::client::{LiveDataState, wake_ui};
 use crate::platform::{self, Task};
-use crate::requests::{Request, plain};
+use crate::requests::{Allowance, Request, plain};
 
 /// How often the list of agents is fetched.
 const REFRESH: Duration = Duration::from_secs(2);
@@ -37,8 +37,11 @@ pub enum AgentCommand {
     /// few connections.
     Show(String),
     Send { id: String, text: String },
-    /// Answer a permission request with one of its options, or refuse it.
-    Choose { id: String, request: u64, option: Option<String> },
+    /// Answer a permission request with one of its options, or refuse it. `for_agent` also allows
+    /// what the request offered for the rest of the conversation.
+    Choose { id: String, request: u64, option: Option<String>, for_agent: bool },
+    /// Ask again about something that was allowed.
+    TakeBack { id: String, allowed: u64 },
     /// Answer a question, or skip it.
     Answer { id: String, request: u64, answers: Option<Value> },
     /// Stop the current turn.
@@ -90,6 +93,8 @@ pub struct AgentView {
     pub answering: bool,
     /// How many messages the agent has taken from here.
     pub sent: u64,
+    /// What the user allowed for the rest of the conversation, by id.
+    pub allowed: Vec<(u64, Allowance)>,
     pub chat: Vec<Arc<ChatLine>>,
     /// Older lines were dropped.
     pub cut: bool,
@@ -115,6 +120,8 @@ struct Listed {
     folder: String,
     working: bool,
     waiting: Vec<IgnoredAny>,
+    #[serde(default)]
+    allowed: Vec<Value>,
     ended: bool,
 }
 
@@ -136,6 +143,8 @@ impl AgentsState {
         self.agents = listed
             .into_iter()
             .map(|new| {
+                let allowed = new.allowed.iter();
+                let allowed = allowed.filter_map(|one| Some((one["id"].as_u64()?, Allowance::read(one)?)));
                 let known = old.iter().position(|agent| agent.id == new.id);
                 AgentView {
                     id: new.id,
@@ -143,6 +152,7 @@ impl AgentsState {
                     folder: new.folder,
                     working: new.working,
                     waiting: !new.waiting.is_empty(),
+                    allowed: allowed.collect(),
                     ended: new.ended,
                     ..known.map(|at| old.swap_remove(at)).unwrap_or_default()
                 }
@@ -204,6 +214,7 @@ impl AgentView {
                 self.settle(data["id"].as_u64(), &data["answer"]);
                 self.waiting = self.chat.iter().any(|line| line.is_open());
             }
+            "auto_approved" => self.note(format!("Allowed by you before: {}", describe(data))),
             "refused" => self.note(format!("Refused: {}", describe(data))),
             "turn_ended" => {
                 self.working = false;
@@ -459,8 +470,18 @@ impl Session {
                 });
                 sent
             }
-            AgentCommand::Choose { id, request, option } => {
-                self.answer(&id, format!("permissions/{request}"), json!({ "option": option })).await
+            AgentCommand::Choose { id, request, option, for_agent } => {
+                let answer = json!({ "option": option, "for_agent": for_agent });
+                let answered = self.answer(&id, format!("permissions/{request}"), answer).await;
+                if for_agent {
+                    let _ = self.refresh().await;
+                }
+                answered
+            }
+            AgentCommand::TakeBack { id, allowed } => {
+                let taken = self.call(Method::DELETE, &format!("/{id}/allowed/{allowed}"), None).await;
+                let _ = self.refresh().await;
+                taken
             }
             AgentCommand::Answer { id, request, answers } => {
                 self.answer(&id, format!("questions/{request}"), json!({ "answers": answers })).await
@@ -639,6 +660,18 @@ mod tests {
         yes["data"]["options"] = json!([{ "id": "yes", "name": "Yes", "allows": true }]);
         assert_eq!(outcome(&after(json!([yes, approved]))), Some("Approved"));
         assert_eq!(outcome(&after(json!([yes, settled]))), Some("Refused"));
+    }
+
+    #[test]
+    fn the_chat_shows_what_was_allowed() {
+        let agent = after(json!([{ "type": "auto_approved", "data": { "rawInput": { "command": "make" } } }]));
+        assert_eq!(lines(&agent), [ChatLine::Note("Allowed by you before: make".into())]);
+
+        let listed = json!([{ "id": "a", "node": "n", "folder": "/x", "working": false, "waiting": [],
+            "allowed": [{ "id": 4, "kind": "edits" }], "ended": false }]);
+        let mut agents = AgentsState::default();
+        agents.update_list(serde_json::from_value(listed).unwrap());
+        assert_eq!(agents.agents[0].allowed, [(4, Allowance::Edits)]);
     }
 
     #[test]

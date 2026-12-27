@@ -31,6 +31,9 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+use allow::Allowance;
+
+mod allow;
 pub mod control;
 mod report;
 #[cfg(test)]
@@ -100,8 +103,11 @@ pub enum AgentEvent {
     Tool(Value),
     /// The agent waits for [`Agent::answer_permission`]. `call` is the whole request, including
     /// the full command or edit. An agent may also ask a question this way, with one option per
-    /// answer, so the user must see the options.
-    Permission { id: u64, call: Value, options: Vec<Choice> },
+    /// answer, so the user must see the options. `allowance` is what the user can allow for the
+    /// rest of the conversation instead of only once.
+    Permission { id: u64, call: Value, options: Vec<Choice>, allowance: Option<Allowance> },
+    /// A request that was approved without asking, because the user had allowed it before.
+    AutoApproved(Value),
     /// The agent waits for [`Agent::answer_question`]. `form` is a JSON Schema.
     Question { id: u64, message: String, form: Value },
     /// A request was answered, or no longer needs an answer. `answer` is the id of the chosen
@@ -112,6 +118,14 @@ pub enum AgentEvent {
     TurnEnded { reason: String },
     /// The agent stopped. Always the last event.
     Ended { error: Option<String> },
+}
+
+/// Something the user allowed for the rest of the conversation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Allowed {
+    pub id: u64,
+    #[serde(flatten)]
+    pub what: Allowance,
 }
 
 /// One way to answer a permission request. It covers that request only: options that would also
@@ -127,7 +141,11 @@ pub type Answers = BTreeMap<String, ElicitationContentValue>;
 
 enum Pending {
     /// Takes the id of the chosen option, or `None` to refuse.
-    Permission { choices: Vec<String>, answer: Box<dyn FnOnce(Option<String>) + Send> },
+    Permission {
+        choices: Vec<Choice>,
+        allowance: Option<Allowance>,
+        answer: Box<dyn FnOnce(Option<String>) + Send>,
+    },
     Question(Box<dyn FnOnce(Option<Answers>) + Send>),
 }
 
@@ -144,6 +162,12 @@ struct Shared {
     /// Weak, so that dropping the [`Agent`] stops the agent.
     orders: mpsc::WeakUnboundedSender<Order>,
     in_turn: AtomicBool,
+    /// The user stopped the turn, so everything asks again until the next message.
+    stopped: AtomicBool,
+    folder: PathBuf,
+    /// The tool of each call. Requests do not name it. `None` if a subagent made the call.
+    tools: Mutex<HashMap<String, Option<String>>>,
+    allowed: Mutex<Vec<Allowed>>,
     pending: Mutex<HashMap<u64, Pending>>,
     next_id: AtomicU64,
     ask_mode: Option<String>,
@@ -176,6 +200,29 @@ impl Shared {
         self.emit(event(id));
     }
 
+    fn note_tool(&self, call: &Value) {
+        let claude = &call["_meta"]["claudeCode"];
+        if let (Some(id), Some(tool)) = (call["toolCallId"].as_str(), claude["toolName"].as_str()) {
+            let own = claude["parentToolUseId"].is_null().then(|| tool.to_string());
+            lock(&self.tools).insert(id.to_string(), own);
+        }
+    }
+
+    /// What the user could allow so that calls like this one need no answer.
+    fn allowance(&self, call: &Value) -> Option<Allowance> {
+        if !call["_meta"]["claudeCode"]["parentToolUseId"].is_null() {
+            return None;
+        }
+        let tool = lock(&self.tools).get(call["toolCallId"].as_str()?).cloned()??;
+        Allowance::covering(&tool, call, &self.folder)
+    }
+
+    fn is_allowed(&self, allowance: &Allowance) -> bool {
+        self.in_turn.load(Ordering::SeqCst)
+            && !self.stopped.load(Ordering::SeqCst)
+            && lock(&self.allowed).iter().any(|allowed| allowed.what == *allowance)
+    }
+
     fn refuse_all(&self) {
         let pending = std::mem::take(&mut *lock(&self.pending));
         for (id, request) in pending {
@@ -203,7 +250,11 @@ impl Shared {
                     self.emit(AgentEvent::Thought(text.text));
                 }
             }
-            SessionUpdate::ToolCall(call) => self.emit(AgentEvent::Tool(to_json(call))),
+            SessionUpdate::ToolCall(call) => {
+                let call = to_json(call);
+                self.note_tool(&call);
+                self.emit(AgentEvent::Tool(call));
+            }
             SessionUpdate::ToolCallUpdate(call) => self.emit(AgentEvent::Tool(to_json(call))),
             SessionUpdate::CurrentModeUpdate(update) => {
                 let mode = update.current_mode_id.to_string();
@@ -268,6 +319,10 @@ impl Agent {
             events,
             orders: orders.downgrade(),
             in_turn: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            folder: folder.clone(),
+            tools: Mutex::default(),
+            allowed: Mutex::default(),
             pending: Mutex::default(),
             next_id: AtomicU64::new(1),
             ask_mode: launch.ask_mode.clone(),
@@ -299,6 +354,7 @@ impl Agent {
         if self.shared.in_turn.swap(true, Ordering::SeqCst) {
             return Err("the agent is still working".into());
         }
+        self.shared.stopped.store(false, Ordering::SeqCst);
         let text = text.into();
         // Before the order, so that the answer comes after it.
         self.shared.emit(AgentEvent::User(text.clone()));
@@ -311,25 +367,47 @@ impl Agent {
 
     /// Stops the current turn and refuses what it is waiting for. The agent stays ready for another prompt.
     pub fn cancel(&self) {
+        self.shared.stopped.store(true, Ordering::SeqCst);
         let _ = self.orders.send(Order::Cancel);
     }
 
     /// Answers one permission request, once, with the id of one of its options. `None` refuses.
-    pub fn answer_permission(&self, id: u64, choice: Option<String>) -> Result<(), String> {
+    /// `for_agent` also allows what the request offered for the rest of the conversation.
+    pub fn answer_permission(&self, id: u64, choice: Option<String>, for_agent: bool) -> Result<(), String> {
         let mut pending = lock(&self.shared.pending);
         match pending.get(&id) {
-            Some(Pending::Permission { choices, .. }) => {
-                if choice.as_ref().is_some_and(|choice| !choices.contains(choice)) {
+            Some(Pending::Permission { choices, allowance, .. }) => {
+                let chosen = choices.iter().find(|known| Some(&known.id) == choice.as_ref());
+                if choice.is_some() && chosen.is_none() {
                     return Err("this permission request has no such option".into());
+                }
+                if for_agent && !(allowance.is_some() && chosen.is_some_and(|chosen| chosen.allows)) {
+                    return Err("this can only be approved once".into());
                 }
             }
             _ => return Err("this permission request is no longer waiting".into()),
         }
-        if let Some(Pending::Permission { answer, .. }) = pending.remove(&id) {
+        if let Some(Pending::Permission { answer, allowance, .. }) = pending.remove(&id) {
+            let mut allowed = lock(&self.shared.allowed);
+            if let Some(what) = allowance.filter(|_| for_agent)
+                && !allowed.iter().any(|known| known.what == what)
+            {
+                allowed.push(Allowed { id, what });
+            }
+            drop(allowed);
             self.shared.emit(AgentEvent::Settled { id, answer: to_json(&choice) });
             answer(choice);
         }
         Ok(())
+    }
+
+    pub fn allowed(&self) -> Vec<Allowed> {
+        lock(&self.shared.allowed).clone()
+    }
+
+    /// Asks again about something the user had allowed.
+    pub fn take_back(&self, id: u64) {
+        lock(&self.shared.allowed).retain(|allowed| allowed.id != id);
     }
 
     /// Answers one question, once. `None` declines it.
@@ -403,12 +481,21 @@ async fn converse(
                     return responder.respond(permission_answer(&request, None));
                 }
                 let options = choices(&request);
-                let choices = options.iter().map(|option| option.id.clone()).collect();
+                let mut approvals = options.iter().filter(|option| option.allows);
+                let approval = approvals.next().filter(|_| approvals.next().is_none());
+                let allowance = approval.and_then(|_| on_permission.allowance(&call));
+                if let (Some(approval), Some(allowance)) = (approval, &allowance)
+                    && on_permission.is_allowed(allowance)
+                {
+                    on_permission.emit(AgentEvent::AutoApproved(call));
+                    return responder.respond(permission_answer(&request, Some(approval.id.clone())));
+                }
+                let (choices, offered) = (options.clone(), allowance.clone());
                 let answer = Box::new(move |choice: Option<String>| {
                     let _ = responder.respond(permission_answer(&request, choice));
                 });
-                on_permission.wait_for(Pending::Permission { choices, answer }, |id| {
-                    AgentEvent::Permission { id, call, options }
+                on_permission.wait_for(Pending::Permission { choices, allowance: offered, answer }, |id| {
+                    AgentEvent::Permission { id, call, options, allowance }
                 });
                 Ok(())
             },
@@ -448,6 +535,7 @@ async fn converse(
                             };
                             shared.refuse_all();
                             shared.in_turn.store(false, Ordering::SeqCst);
+                            lock(&shared.tools).clear();
                             shared.emit(AgentEvent::TurnEnded { reason });
                             Ok(())
                         })?;
@@ -496,6 +584,7 @@ async fn end_turn(
     agent: &ConnectionTo<agent_client_protocol::Agent>,
     session: &SessionId,
 ) {
+    shared.stopped.store(true, Ordering::SeqCst);
     if !shared.in_turn.load(Ordering::SeqCst)
         || agent.send_notification(CancelNotification::new(session.clone())).is_err()
     {
