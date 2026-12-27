@@ -231,7 +231,7 @@ pub(super) fn draw_chat(
     live: &LiveDataState,
 ) -> Option<AgentCommand> {
     let mut command = None;
-    if live.agents.access == Access::Out && live.agents.error.is_none() {
+    if live.agents.can_sign_in() {
         return Some(AgentCommand::SignIn(murmur_core::SecretString::new(String::new())));
     }
     if live.agents.access != Access::In {
@@ -307,20 +307,15 @@ fn draw_sign_in(
         draw_error(ui, error);
     }
     draw_recessed_card(ui, |ui| {
-        eyebrow(ui, "AGENT TOKEN", TEXT_MUTED);
-        ui.styled_text(
-            "Run murmurd --new-agent-token on this machine and paste the token here. \
-             Murmur forgets it when it closes.",
-            small(11.0),
-            TEXT_SECONDARY,
-        );
+        eyebrow(ui, "AGENT KEY", TEXT_MUTED);
+        ui.styled_text(crate::agents::KEY_HELP, small(11.0), TEXT_SECONDARY);
         ui.space(8.0);
         let width = ui.available_width();
-        let field = TextEdit::new(&mut chat.token).hint("Token").width(width).password();
+        let field = TextEdit::new(&mut chat.token).hint("Key").width(width).password();
         chat.typing |= ui.add(field).focused;
         ui.space(8.0);
         let checking = live.agents.access == Access::Checking;
-        let label = if checking { "Checking…" } else { "Use token" };
+        let label = if checking { "Checking…" } else { "Use key" };
         let ready = !checking && !chat.token.trim().is_empty();
         if swarm_hud_button(ui, label, None, 92.0, ready, ready) {
             let token = std::mem::take(&mut chat.token);
@@ -519,7 +514,7 @@ fn draw_start(
                 });
             }
             if live.agents.uses_token
-                && swarm_hud_button(ui, "Forget token", None, 104.0, true, false)
+                && swarm_hud_button(ui, "Forget key", None, 104.0, true, false)
             {
                 *command = Some(AgentCommand::SignOut);
             }

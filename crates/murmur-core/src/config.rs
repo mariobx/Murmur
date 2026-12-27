@@ -380,6 +380,11 @@ impl AppConfig {
             .join("config.toml")
     }
 
+    /// The key that programs on this machine need for agent control. `murmurd` creates it.
+    pub fn agent_key_path() -> PathBuf {
+        Self::default_config_path().with_file_name("agent-local.key")
+    }
+
     pub fn normalize(&mut self) {
         self.host = self.host.trim().to_string();
         self.backends.ollama_url = trim_trailing_slashes(&self.backends.ollama_url);

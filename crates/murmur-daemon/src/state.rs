@@ -1888,6 +1888,12 @@ impl DaemonState {
         self
     }
 
+    /// The key that programs on this machine need for agent control.
+    pub fn with_local_key(mut self, key: &str) -> Self {
+        self.agents.local = crate::token::AgentToken::of(key);
+        self
+    }
+
     /// Returns a view of the daemon config incorporating live runtime mutations
     /// (added/removed BYOK or custom remote nodes and onboarding completion state).
     pub fn effective_config(&self) -> AppConfig {

@@ -1970,7 +1970,7 @@ fn find_coding_eval<'a>(
     })
 }
 
-/// The switch for agent control. It needs the token, so that no other program can turn it on.
+/// The switch for agent control. It needs the key, so that no other program can turn it on.
 fn draw_agent_control_card(
     ui: &mut Ui,
     token: &mut TokenField,
@@ -1981,6 +1981,10 @@ fn draw_agent_control_card(
         ui.space(4.0);
         ui.styled_text(text, TextStyle::new(11.0), color);
     };
+    if agents.can_sign_in() {
+        let known = SecretString::new(String::new());
+        pending_cmds.push(ClientCommand::Agent(AgentCommand::SignIn(known)));
+    }
     rfc_section(ui, "Agent Control", |ui| {
         if agents.access == Access::In {
             let on = agents.switching.unwrap_or(agents.on);
@@ -2007,16 +2011,14 @@ fn draw_agent_control_card(
                 n => caption(ui, &format!("Turning this off ends the {n} agents that are running."), DOT_WARN),
             }
         } else {
-            let about = "To turn this on or off, run murmurd --new-agent-token on this machine, restart murmurd \
-                         and paste the token here. Murmur forgets it when it closes.";
-            caption(ui, about, TEXT_MUTED);
+            caption(ui, crate::agents::KEY_HELP, TEXT_MUTED);
             ui.space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing = 8.0;
                 let width = (ui.available_width() - 100.0).max(100.0);
-                ui.add(TextEdit::new(&mut token.0).hint("Agent token").width(width).password());
+                ui.add(TextEdit::new(&mut token.0).hint("Agent key").width(width).password());
                 let checking = agents.access == Access::Checking;
-                let label = if checking { "Checking…" } else { "Use token" };
+                let label = if checking { "Checking…" } else { "Use key" };
                 let ready = !checking && !token.0.trim().is_empty();
                 if rfc_action_button(ui, label, None, 92.0, ready, ready) {
                     let token = SecretString::new(std::mem::take(&mut token.0).trim());
@@ -2649,8 +2651,14 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_switch_needs_a_token() {
+    fn the_agent_switch_needs_the_key() {
         let mut agents = AgentsState::default();
+        let sent = click_agent_card(&mut TokenField::default(), &agents);
+        let tries_known_key = |command: &ClientCommand| {
+            matches!(command, ClientCommand::Agent(AgentCommand::SignIn(key)) if key.expose().is_empty())
+        };
+        assert!(!sent.is_empty() && sent.iter().all(tries_known_key));
+        agents.needs_key = true;
         assert!(click_agent_card(&mut TokenField::default(), &agents).is_empty());
 
         let mut token = TokenField(" secret ".into());

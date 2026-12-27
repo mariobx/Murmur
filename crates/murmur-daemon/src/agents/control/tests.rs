@@ -49,6 +49,8 @@ fn echo(_: &AppConfig) -> Result<Launch, String> {
     Ok(Launch { name: "Claude Code", program: "sh".into(), args: vec!["-c".into(), ECHO.into()], ..Launch::default() })
 }
 
+const KEY: &str = "local key";
+
 struct Daemon {
     url: String,
     token: String,
@@ -68,7 +70,8 @@ async fn daemon(agent_control: bool, with_token: bool) -> Daemon {
     };
     let store = TelemetryStore::open_in_memory().unwrap();
     let mut state = DaemonState::new(config, store, TelemetryCollector::new())
-        .with_config_path(folder.path().join("config.toml"));
+        .with_config_path(folder.path().join("config.toml"))
+        .with_local_key(KEY);
     if with_token {
         state = state.with_agent_token(AgentToken::load(&path));
     }
@@ -85,7 +88,7 @@ async fn daemon(agent_control: bool, with_token: bool) -> Daemon {
 impl Daemon {
     async fn call(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
         let request = self.client.request(method, format!("{}{path}", self.url));
-        let answer = request.bearer_auth(&self.token).json(&body).send().await.unwrap();
+        let answer = request.bearer_auth(KEY).json(&body).send().await.unwrap();
         (answer.status(), answer.json().await.unwrap())
     }
 
@@ -460,9 +463,8 @@ async fn an_agent_that_is_starting_does_not_outlive_the_switch() {
 }
 
 #[tokio::test]
-async fn every_route_needs_the_token() {
+async fn every_route_needs_the_token_or_the_local_key() {
     let daemon = daemon(true, true).await;
-    // Loopback requests no longer require a token; remote callers do.
     let pretend_remote = axum::middleware::from_fn(move |mut request: Request, next: Next| {
         request.extensions_mut().insert(ConnectInfo("192.168.1.5:5000".parse::<SocketAddr>().unwrap()));
         next.run(request)
@@ -477,13 +479,17 @@ async fn every_route_needs_the_token() {
         (Method::POST, "/x/permissions/1"), (Method::POST, "/x/questions/1"),
         (Method::DELETE, "/x/allowed/1"), (Method::GET, "/chats?folder=/"),
     ] {
-        for token in [None, Some("wrong")] {
-            let mut request = daemon.client.request(method.clone(), format!("{remote_url}{path}"));
+        for (url, token) in [
+            (&daemon.url, None), (&daemon.url, Some("wrong")),
+            // The local key is no use on another machine.
+            (&remote_url, None), (&remote_url, Some("wrong")), (&remote_url, Some(KEY)),
+        ] {
+            let mut request = daemon.client.request(method.clone(), format!("{url}{path}"));
             if let Some(token) = token {
                 request = request.bearer_auth(token);
             }
             let status = request.send().await.unwrap().status();
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {url}{path} {token:?}");
         }
     }
 }
@@ -520,7 +526,7 @@ async fn only_murmurs_own_page_may_ask() {
 #[tokio::test]
 async fn other_machines_need_the_token() {
     let daemon = daemon(true, true).await;
-    for (peer, without) in [
+    for (peer, with_key) in [
         (Some("127.0.0.1:5000"), StatusCode::OK),
         (Some("192.168.1.5:5000"), StatusCode::UNAUTHORIZED),
         (None, StatusCode::UNAUTHORIZED),
@@ -537,8 +543,8 @@ async fn other_machines_need_the_token() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api/v1/agents", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let answer = daemon.client.get(&url).send().await.unwrap();
-        assert_eq!(answer.status(), without, "{peer:?}");
+        let answer = daemon.client.get(&url).bearer_auth(KEY).send().await.unwrap();
+        assert_eq!(answer.status(), with_key, "{peer:?}");
         let answer = daemon.client.get(&url).bearer_auth(&daemon.token).send().await.unwrap();
         assert_eq!(answer.status(), StatusCode::OK, "{peer:?}");
     }

@@ -49,6 +49,8 @@ fn claude_code(config: &AppConfig) -> Result<Launch, String> {
 /// The agents started from here.
 pub struct Agents {
     pub(crate) token: AgentToken,
+    /// Also accepted from this machine.
+    pub(crate) local: AgentToken,
     launch: fn(&AppConfig) -> Result<Launch, String>,
     running: Mutex<Running>,
     /// Held while the setting changes, so that the file and the daemon end up the same.
@@ -70,6 +72,7 @@ impl Default for Agents {
     fn default() -> Self {
         Self {
             token: AgentToken::default(),
+            local: AgentToken::default(),
             launch: claude_code,
             running: Mutex::default(),
             switching: Default::default(),
@@ -385,9 +388,15 @@ async fn guard(State(state): State<Arc<DaemonState>>, request: Request, next: Ne
         if let Err(error) = check_page(request.method(), request.headers()) {
             return forbidden(error);
         }
-        return next.run(request).await;
+        if state.agents.local.check(request.headers()).is_ok() {
+            return next.run(request).await;
+        }
     }
     if let Err(refusal) = state.agents.token.check_hot(request.headers()) {
+        if is_loopback {
+            let error = "this needs the key that murmurd --agent-key prints";
+            return refuse((StatusCode::UNAUTHORIZED, error.into()));
+        }
         return refusal;
     }
     next.run(request).await
