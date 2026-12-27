@@ -70,7 +70,7 @@ impl BrandIconKey {
             Self::Gemma => Some(Color::hex(0x60A5FA)),
             Self::Colab => Some(Color::hex(0xF9AB00)),
             Self::Vertex => Some(Color::hex(0x4285F4)),
-            Self::OpenAi => Some(Color::hex(0x10A37F)),
+            Self::OpenAi => Some(Color::WHITE),
             Self::Kimi => Some(Color::hex(0x2563EB)),
             Self::Nous => Some(Color::hex(0xF59E0B)),
             Self::OpenRouter => Some(Color::hex(0x6366F1)),

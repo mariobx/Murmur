@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use murmur_core::{BackendKind, MemoryFitStatus, SlotResidencyStatus};
+use murmur_core::{BackendKind, MemoryFitStatus, RemoteNodeStatus, SlotResidencyStatus};
 use rust_glass::prelude::*;
 use rust_glass::Painter;
 use std::rc::Rc;
@@ -326,6 +326,37 @@ pub fn draw_ambient_backdrop(ctx: &mut Context, preset: AccentPreset) {
             Color::white(0.07),
         );
     }
+}
+
+/// Ephemeral describes the kind of endpoint, never its current health.
+pub(crate) fn remote_health_color(node: &RemoteNodeStatus) -> Color {
+    match node.health_label() {
+        "Online" if node.models.is_empty() => DOT_WARN,
+        "Online" => DOT_OK,
+        "Unconfirmed" => DOT_WARN,
+        "Offline" => DOT_BAD,
+        _ => DOT_IDLE,
+    }
+}
+
+pub(crate) fn remote_probe_summary(node: &RemoteNodeStatus, now_ms: i64) -> String {
+    let last = node.last_success_label(now_ms);
+    match node.consecutive_failures {
+        0 => last,
+        1 => format!("{last} · 1 failed check"),
+        n => format!("{last} · {n} failed checks"),
+    }
+}
+
+/// Describe the last probe without exposing URLs or upstream error bodies.
+pub(crate) fn remote_probe_tip(node: &RemoteNodeStatus) -> String {
+    let mut status = format!("{} · {}", node.name, node.health_label());
+    if node.online {
+        let n = node.models.len();
+        status.push_str(&format!(" · {n} model{}", if n == 1 { "" } else { "s" }));
+    }
+    let summary = remote_probe_summary(node, chrono::Utc::now().timestamp_millis());
+    format!("{status}\n{summary}")
 }
 
 pub fn fit_status_color(status: MemoryFitStatus) -> Color {

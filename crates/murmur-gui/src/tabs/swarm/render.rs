@@ -58,7 +58,7 @@ pub(super) fn draw_oled_dot_grid(
     }
 
     let core_screen = camera.world_to_screen(Vec2::ZERO, viewport_center);
-    let breathe = 0.5 + 0.5 * (time * 1.4).sin();
+    let breathe = if has_active { 0.5 + 0.5 * (time * 1.4).sin() } else { 0.0 };
     let aura_r = (140.0 + breathe * 18.0) * camera.zoom;
     let aura_col = if has_active {
         phase_primary_color(SwarmPhase::Streaming, accent)
@@ -81,6 +81,21 @@ pub(super) fn draw_oled_dot_grid(
 // Pass 2: Braided Bi-Directional Conduits, Traveling Beams & Spark Tethers
 // ---------------------------------------------------------------------------
 
+/// Match the endpoint and its route, keeping terminal status and hardware colors legible.
+fn route_ink(brand: EndpointBrand, seed: u64, phase: SwarmPhase, node: Color, action: Color) -> Color {
+    match phase {
+        SwarmPhase::Error => brand.action_ink(DOT_BAD, seed, 0.15),
+        SwarmPhase::Done => brand.action_ink(DOT_OK, seed, 0.18),
+        _ if brand == EndpointBrand::OpenAi => {
+            brand.action_ink(action.lerp(Color::hex(0x10B987), 0.65), seed, 0.23)
+        }
+        _ => {
+            let amount = if brand.vendor_color().is_some() { 0.25 } else { 0.78 };
+            brand.action_ink(action.lerp(node, amount), seed, 0.40)
+        }
+    }
+}
+
 pub(super) fn draw_all_conduits(
     p: &mut Painter<'_>,
     wires: &[ComputedWireGeom],
@@ -101,13 +116,8 @@ pub(super) fn draw_all_conduits(
         let flash_err = anim.is_some_and(|a| a.flash_is_error);
 
         let phase_col = phase_primary_color(w.phase, accent);
-        let base_col = match w.phase {
-            SwarmPhase::Error => DOT_BAD,
-            SwarmPhase::Thinking => w.node_color.lerp(SEMANTIC_PURPLE, 0.42),
-            SwarmPhase::Done => w.node_color.lerp(DOT_OK, 0.40),
-            _ => w.node_color.lerp(phase_col, 0.16),
-        };
-        let wire_col = if flash > 0.01 {
+        let base_col = route_ink(w.brand, w.palette_seed, w.phase, w.node_color, phase_col);
+        let wire_col = if w.phase.is_terminal() && flash > 0.01 {
             let target = if flash_err { DOT_BAD } else { DOT_OK };
             base_col.lerp(target, (flash * 0.80).clamp(0.0, 1.0))
         } else {
@@ -135,12 +145,13 @@ pub(super) fn draw_all_conduits(
         let perp = vec2(-chord_dir.y, chord_dir.x);
         let braid_spread = (15.0 * zoom.clamp(0.55, 1.35)).max(8.0);
 
+        let progress = anim.map_or(0.0, |a| a.sweep.phase()) * TAU;
         let strand_controls = |s: usize| -> (Vec2, Vec2) {
             if strands <= 1 {
                 return (w.p1_screen, w.p2_screen);
             }
             let rel = s as f32 - (strands as f32 - 1.0) * 0.5;
-            let weave = (time * 1.9 + s as f32 * 1.15).sin() * 2.2 * zoom.clamp(0.6, 1.2);
+            let weave = (progress + s as f32 * 1.15).sin() * 2.2 * zoom.clamp(0.6, 1.2);
             let p1 = w.p1_screen + perp * (rel * braid_spread + weave);
             let p2 = w.p2_screen + perp * (rel * braid_spread * 0.88 - weave * 0.7);
             (p1, p2)
@@ -165,7 +176,10 @@ pub(super) fn draw_all_conduits(
                 *slot = cubic_bezier(w.p0_screen, p1_s, p2_s, w.p3_screen, t);
             }
 
-            let strand_col = if strands >= 2 {
+            let strand_col = if s > 0 && w.brand.vendor_color().is_some() {
+                let amount = if w.phase.is_terminal() { 0.10 } else { 0.46 };
+                w.brand.action_ink(wire_col, w.palette_seed.wrapping_add(s as u64), amount)
+            } else if strands >= 2 {
                 match s % 4 {
                     0 => wire_col,
                     1 => wire_col.lerp(Color::WHITE, 0.22),
@@ -185,10 +199,10 @@ pub(super) fn draw_all_conduits(
                 let seg_t = idx as f32 / BEZIER_SEGMENTS as f32;
                 let shimmer = if w.phase == SwarmPhase::Thinking {
                     0.72 + 0.38
-                        * ((seg_t * 10.5 - time * wave_speed + s as f32 * 1.4).sin() * 0.5 + 0.5)
+                        * ((seg_t * 10.5 - progress * wave_speed + s as f32 * 1.4).sin() * 0.5 + 0.5)
                 } else if strands >= 2 && !w.phase.is_terminal() {
                     0.78 + 0.28
-                        * ((seg_t * 9.0 - time * (wave_speed + 1.2) + s as f32 * 1.7).sin() * 0.5
+                        * ((seg_t * 9.0 - progress * (wave_speed + 1.2) + s as f32 * 1.7).sin() * 0.5
                             + 0.5)
                 } else {
                     1.0
@@ -234,7 +248,7 @@ pub(super) fn draw_all_conduits(
             let t = if retry { 1.0 - travel_t } else { flash };
             let at = cubic_bezier(w.p0_screen, w.p1_screen, w.p2_screen, w.p3_screen, t);
             let tint = if retry { SEMANTIC_AMBER } else if flash_err { DOT_BAD } else { DOT_OK };
-            let color = w.node_color.lerp(tint, 0.65);
+            let color = w.brand.action_ink(tint, w.palette_seed, 0.18);
             let dot = Rect::from_center_size(at, Vec2::splat(7.0 * thickness_scale));
             p.shadow(dot, Corner::Capsule, 12.0 * thickness_scale, color.alpha(0.85 * w.alpha));
             p.fill(dot, Corner::Capsule, color.lerp(Color::WHITE, 0.25).alpha(w.alpha));
@@ -271,19 +285,28 @@ pub(super) fn draw_all_conduits(
                 let pulse = 1.0 + 0.14 * (time * 6.5 + pt.phase_offset).sin();
                 let pr = pt.size * pulse * zoom.clamp(0.55, 1.45);
 
-                let p_col = if w.phase == SwarmPhase::Error {
-                    DOT_BAD
+                let action = if w.phase.is_terminal() {
+                    base_col
                 } else if pt.dir < 0.0 {
                     if w.phase == SwarmPhase::Thinking {
                         SWARM_THINK_INK.lerp(Color::WHITE, 0.30)
                     } else {
                         DOT_OK.lerp(Color::WHITE, 0.38)
                     }
-                } else if w.phase == SwarmPhase::Thinking {
-                    w.node_color.lerp(SWARM_THINK_INK, 0.38)
                 } else {
-                    w.node_color.lerp(Color::WHITE, 0.16)
+                    phase_col.lerp(w.node_color, 0.32)
                 };
+                // The oscillator offset is fixed at birth, unlike position or the
+                // particle's index in the shrinking list. Its trail keeps the same hue.
+                let seed = w.palette_seed.wrapping_add((pt.phase_offset * 10.0).round() as u64);
+                let amount = if w.phase.is_terminal() {
+                    0.06
+                } else if seed.is_multiple_of(3) {
+                    0.84
+                } else {
+                    0.44
+                };
+                let p_col = w.brand.action_ink(action, seed, amount);
 
                 let tail_span = (0.048 + pt.speed * 0.036).clamp(0.06, 0.23);
                 let mut prev = pos;
@@ -318,7 +341,7 @@ pub(super) fn draw_all_conduits(
                 p.fill(
                     Rect::from_center_size(pos, Vec2::splat(pr * 1.45)),
                     Corner::Capsule,
-                    p_col.lerp(Color::WHITE, 0.78).alpha(0.98 * edge_fade),
+                    p_col.lerp(Color::WHITE, 0.54).alpha(0.98 * edge_fade),
                 );
             }
         }
@@ -367,8 +390,9 @@ pub(super) fn draw_spark_tethers(
         let p2 = p3 + n1 * ctrl_len;
 
         let hot = (1.0 - sp.cooldown_elapsed / 1.4).clamp(0.0, 1.0);
-        let ink = graph.spark_color(&sp.anchor, sp.kind);
-        let col = ink.alpha((0.46 + hot * 0.36) * alpha);
+        let brand = graph.anchor_brand(&sp.anchor);
+        let pin = sp.kind.ink(brand, sp.order_idx, 0.78);
+        let ink = sp.kind.label_ink(brand);
         let mut prev = p0;
         for i in 1..=12 {
             let t = i as f32 / 12.0;
@@ -378,6 +402,8 @@ pub(super) fn draw_spark_tethers(
                 let zig = (t * 28.0 + hot * 19.0).sin() * (PI * t).sin();
                 next += vec2(-ray.y, ray.x) * (zig * hot * 5.5 * z);
             }
+            // Fade from the owning agent's rim color to the action at the pill.
+            let col = ink.lerp(pin, (1.0 - t).powi(2)).alpha((0.46 + hot * 0.36) * alpha);
             p.line(prev, next, ((1.25 + hot * 0.65) * z).clamp(0.8, 2.2), col);
             prev = next;
         }
@@ -390,8 +416,9 @@ pub(super) fn draw_spark_tethers(
                         let t = if sp.kind == SparkKind::Read { 1.0 - t } else { t };
                         let at = cubic_bezier(p0, p1, p2, p3, t);
                         let size = (4.8 - i as f32) * z;
+                        let dot = sp.kind.particle_ink(brand, sp.order_idx, i);
                         p.fill(Rect::from_center_size(at, Vec2::splat(size)), Corner::Capsule,
-                            ink.lerp(Color::WHITE, 0.48).alpha(alpha * (PI * t).sin().max(0.0)));
+                            dot.lerp(Color::WHITE, 0.26).alpha(alpha * (PI * t).sin().max(0.0)));
                     }
                 }
                 SparkKind::Skill | SparkKind::Compact | SparkKind::Permission
@@ -408,8 +435,9 @@ pub(super) fn draw_spark_tethers(
                             SparkKind::Compact => ((5.0 + hot * (14.0 + i as f32 * 7.0)) * z, 0.0, TAU),
                             _ => ((5.0 + age * (28.0 - i as f32 * 8.0)) * z, 0.0, TAU),
                         };
+                        let ring = sp.kind.particle_ink(brand, sp.order_idx, i);
                         p.arc(p0, radius, (1.6 * z).max(0.8), start, start + arc,
-                            ink.alpha(alpha * hot), ink.lerp(Color::WHITE, 0.38).alpha(alpha * hot));
+                            ring.alpha(alpha * hot), ring.lerp(Color::WHITE, 0.38).alpha(alpha * hot));
                     }
                 }
                 SparkKind::Tool => {}
@@ -420,9 +448,51 @@ pub(super) fn draw_spark_tethers(
         p.fill(
             Rect::from_center_size(p0, Vec2::splat(pin_r * 2.0)),
             Corner::Capsule,
-            ink.lerp(Color::WHITE, 0.25 + hot * 0.3).alpha(0.90 * alpha),
+            pin.lerp(Color::WHITE, 0.20 + hot * 0.22).alpha(0.90 * alpha),
         );
     }
+}
+
+/// The card, rim, countdown and traveling beads all use the actual task owner.
+/// Cap the brand contribution for success, failure and pause indicators.
+fn task_ink(
+    graph: &SwarmGraph,
+    orb: &TaskOrbNode,
+    cores: &[(String, Vec2, SwarmOrchestratorState)],
+    highlighted: bool,
+) -> impl Fn(u64, f32) -> Color {
+    let from_pod = |pod: &EndpointPod| (pod.brand, pod.color);
+    let (brand, owner) = match &orb.anchor {
+        TaskOrbAnchor::Core(key) => {
+            Some((infer_orchestrator_brand(key).0, graph.core_rim_color(key, cores)))
+        }
+        TaskOrbAnchor::Pod(id) => graph.pods.get(id).map(from_pod),
+        TaskOrbAnchor::Petal(id) => graph.runs.get(id).map(|run| {
+            graph.pods.get(&run.endpoint_id)
+                .filter(|p| p.node == run.node && p.model == run.model)
+                .map(from_pod)
+                .unwrap_or_else(|| {
+                    let brand = infer_endpoint_brand(&run.node, &run.model, run.backend, None, None);
+                    (brand, brand.vendor_color().unwrap_or(SEMANTIC_TEAL))
+                })
+        }),
+    }.unwrap_or((EndpointBrand::Generic, SEMANTIC_TEAL));
+    let (action, limit) = match orb.task.state {
+        TaskOrbState::Failed => (DOT_BAD, 0.15),
+        TaskOrbState::Done => (DOT_OK, 0.18),
+        TaskOrbState::Paused => (SEMANTIC_AMBER, 0.18),
+        TaskOrbState::Killed => (DOT_IDLE.lerp(owner, 0.20), 0.80),
+        TaskOrbState::Armed | TaskOrbState::Waiting if orb.heartbeat_t <= 0.05 => {
+            if highlighted {
+                (SEMANTIC_TEAL.lerp(owner, 0.25), 0.40)
+            } else {
+                (TEXT_SECONDARY.lerp(owner, 0.12), 0.18)
+            }
+        }
+        _ => (SEMANTIC_TEAL.lerp(owner, 0.14), 0.84),
+    };
+    let seed = orb.order_idx;
+    move |offset, amount: f32| brand.action_ink(action, seed.wrapping_add(offset), amount.min(limit))
 }
 
 /// Pass 2: Curved Bezier conduits with living heartbeat motion for glassed-out Task Orbs.
@@ -494,34 +564,8 @@ pub(super) fn draw_task_orb_conduits(
         let is_running = orb.task.state == TaskOrbState::Running;
         let is_pulsing = is_running || orb.heartbeat_t > 0.05;
 
-        let core_tint = match &orb.anchor {
-            TaskOrbAnchor::Core(ck) => graph.core_rim_color(ck, &cores),
-            TaskOrbAnchor::Pod(pid) => graph
-                .pods
-                .get(pid)
-                .map(|pd| pd.color)
-                .unwrap_or(SEMANTIC_TEAL),
-            TaskOrbAnchor::Petal(rid) => graph
-                .runs
-                .get(rid)
-                .map(|r| graph.lookup_node_color(&r.node, &r.model, r.backend))
-                .unwrap_or(SEMANTIC_TEAL),
-        };
-        let base_col = match orb.task.state {
-            TaskOrbState::Running => SEMANTIC_TEAL,
-            TaskOrbState::Done => DOT_OK,
-            TaskOrbState::Failed => DOT_BAD,
-            TaskOrbState::Paused => SEMANTIC_AMBER,
-            TaskOrbState::Killed => DOT_IDLE,
-            TaskOrbState::Armed | TaskOrbState::Waiting => {
-                if orb.heartbeat_t > 0.05 {
-                    SEMANTIC_TEAL.lerp(core_tint, 0.25)
-                } else {
-                    // Greyed-out frosted titanium-silver while sleeping, kissed with subtle Core tint
-                    Color::hex(0xA4B5C8).lerp(core_tint, 0.26)
-                }
-            }
-        };
+        let ink = task_ink(graph, orb, &cores, is_selected || is_hovered);
+        let base_col = ink(0, 0.36);
 
         let wire_alpha = if is_selected || is_hovered {
             0.92
@@ -563,7 +607,8 @@ pub(super) fn draw_task_orb_conduits(
             } else {
                 [(1.0 - orb.heartbeat_t).clamp(0.0, 1.0), beat_phase]
             };
-            for bt in active_ts {
+            for (index, bt) in active_ts.into_iter().enumerate() {
+                let bead = ink(1 + index as u64, 0.76);
                 let edge_fade = (bt * 7.0).min(1.0) * ((1.0 - bt) * 7.0).min(1.0);
                 if edge_fade <= 0.02 {
                     continue;
@@ -574,12 +619,12 @@ pub(super) fn draw_task_orb_conduits(
                     Rect::from_center_size(pt, Vec2::splat(pr * 2.5)),
                     Corner::Capsule,
                     pr * 3.2,
-                    base_col.alpha(0.80 * edge_fade * fade),
+                    bead.alpha(0.80 * edge_fade * fade),
                 );
                 p.fill(
                     Rect::from_center_size(pt, Vec2::splat(pr * 1.6)),
                     Corner::Capsule,
-                    base_col.lerp(Color::WHITE, 0.80).alpha(0.96 * edge_fade * fade),
+                    bead.lerp(Color::WHITE, 0.46).alpha(0.96 * edge_fade * fade),
                 );
             }
         } else if orb.task.state != TaskOrbState::Paused && orb.task.state != TaskOrbState::Killed {
@@ -666,7 +711,7 @@ pub(super) fn draw_flint_particles(
         );
         // Incandescent 4-point flint strike glint
         let arm = (11.0 * (1.0 - t * 0.55)) * z;
-        let glint = Color::hex(0xFFFBEB).alpha(0.95 * fade);
+        let glint = fl.color.lerp(Color::WHITE, 0.72).alpha(0.95 * fade);
         p.line(sc - vec2(arm, 0.0), sc + vec2(arm, 0.0), (1.8 * z).max(1.0), glint);
         p.line(sc - vec2(0.0, arm), sc + vec2(0.0, arm), (1.8 * z).max(1.0), glint);
         p.shadow(
@@ -702,7 +747,7 @@ pub(super) fn draw_flint_particles(
             let k = heat / 0.34;
             Color::hex(0xDC2626).lerp(Color::hex(0xF97316), k)
         };
-        let col = ember_col.lerp(fp.accent, 0.79);
+        let col = ember_col.lerp(fp.accent, 0.88);
         let w = (fp.size * z * (0.45 + 0.55 * heat)).clamp(0.9, 4.2);
 
         // Soft warm outer bloom streak
@@ -712,7 +757,7 @@ pub(super) fn draw_flint_particles(
             tail.lerp(head, 0.22),
             head,
             w,
-            col.lerp(Color::WHITE, (heat * 0.65).clamp(0.0, 0.85))
+            col.lerp(Color::WHITE, heat * 0.35)
                 .alpha(0.95 * heat),
         );
         // White-hot leading spark tip
@@ -720,7 +765,7 @@ pub(super) fn draw_flint_particles(
             p.fill(
                 Rect::from_center_size(head, Vec2::splat((w * 1.15).max(1.6))),
                 Corner::Capsule,
-                Color::hex(0xFFFBEB).alpha(0.96 * heat),
+                fp.accent.lerp(Color::WHITE, 0.76).alpha(0.96 * heat),
             );
         }
     }
@@ -794,7 +839,7 @@ pub(super) fn draw_center_core(
     let cores = graph.active_cores();
     let multi_core = cores.len() > 1;
     let online_nodes = count_online_nodes(live.snapshot.as_ref(), live.connected);
-    let breathe = 0.5 + 0.5 * (state.anim_time * 1.5).sin();
+
     let corner = Corner::Radius((42.0 * z).clamp(16.0, 56.0));
 
     for (core_idx, (core_key, core_pos, core_orch)) in cores.iter().enumerate() {
@@ -820,6 +865,23 @@ pub(super) fn draw_center_core(
         let (core_brand, _) = infer_orchestrator_brand(&core_orch.name);
         let core_rim_col = graph.core_rim_color(core_key, &cores);
         let core_brand_tex = brands.image_for(&core_orch.name, "", None, None);
+        let mut permission = false;
+        let mut response = 0.0_f32;
+        if state.mode == SwarmMode::Live && !live.agents.lost && live.connected {
+            for agent in &live.agents.agents {
+                if agent.ended || (!agent.permission_pending && agent.permission_answered.is_none())
+                    || SwarmGraph::normalize_orch_key(&agent.node) != *core_key
+                    || core_orch.workspace_path.as_ref().is_some_and(|path| *path != agent.folder)
+                {
+                    continue;
+                }
+                permission |= agent.permission_pending;
+                if !ui.ctx.theme.reduce_motion && let Some(at) = agent.permission_answered {
+                    response = response.max(1.0 - at.elapsed().as_secs_f32() / 0.52);
+                }
+            }
+            if response > 0.0 { ui.ctx.request_repaint(); }
+        }
 
         let mut active_shares: Vec<(Color, f32)> = Vec::new();
         let mut core_active_routes = 0usize;
@@ -852,7 +914,8 @@ pub(super) fn draw_center_core(
                     } else {
                         threads as f32 * 25.0
                     };
-                    active_shares.push((pod.color, weight.max(1.0)));
+                    let hue = pod.brand.action_ink(pod.color, fnv1a_index(&pod.id, 256) as u64, 0.52);
+                    active_shares.push((hue, weight.max(1.0)));
                 }
             }
         } else {
@@ -867,17 +930,21 @@ pub(super) fn draw_center_core(
                     } else {
                         threads as f32 * 25.0
                     };
-                    active_shares.push((pod.color, weight.max(1.0)));
+                    let hue = pod.brand.action_ink(pod.color, fnv1a_index(&pod.id, 256) as u64, 0.52);
+                    active_shares.push((hue, weight.max(1.0)));
                 }
             }
         }
 
-        let (status_text, status_col, is_active) = orchestrator_status_presentation(
-            if peer.is_some() { "idle" } else { &core_orch.status },
+        let (status_text, status_col, is_active) = graph.core_status(
+            core_key, &core_orch.status,
             core_active_routes,
             state.mode,
             state.replay.playing,
         );
+        let motion = !ui.ctx.theme.reduce_motion;
+        let breathe = if is_active && motion { 0.5 + 0.5 * (state.anim_time * 1.5).sin() } else { 0.0 };
+        let status_col = core_brand.action_ink(status_col, core_orch.updated_at_ms as u64, 0.19);
         let is_selected = matches!(&state.selection, Some(SwarmSelection::Core(k)) if k == core_key);
         let is_hovered = matches!(&state.hovered, HitTarget::Core(k) if k == core_key);
 
@@ -917,10 +984,10 @@ pub(super) fn draw_center_core(
             let is_antigravity_core = core_brand == EndpointBrand::Antigravity;
 
             if is_antigravity_core {
-                let wave_speed = if is_active || !active_shares.is_empty() {
+                let wave_speed = if is_active && motion {
                     0.85
                 } else {
-                    0.35
+                    0.0
                 };
                 let wave_phase = -FRAC_PI_2 + state.anim_time * wave_speed + core_idx as f32 * 0.9;
                 let wave_alpha = if is_active || is_selected {
@@ -1014,9 +1081,7 @@ pub(super) fn draw_center_core(
                 }
             }
 
-            if core_idx == 0
-                && let Some((pulse_t, pulse_col)) = graph.core_pulse
-            {
+            if let Some(&(pulse_t, pulse_col)) = graph.core_pulses.get(core_key) {
                 let t = pulse_t.clamp(0.0, 1.0);
                 let wave_r = ring_r + ease_out_cubic(t) * 34.0 * z;
                 let fade = (1.0 - t).powi(2);
@@ -1046,6 +1111,8 @@ pub(super) fn draw_center_core(
                 core_rim_col.lerp(TEXT_PRIMARY, 0.30).alpha(0.95)
             } else if is_hovered {
                 core_rim_col.lerp(TEXT_PRIMARY, 0.45).alpha(0.80)
+            } else if peer.is_some() && !is_active {
+                status_col.alpha(0.36 + breathe * 0.18)
             } else if multi_core {
                 core_rim_col.alpha(if is_active { 0.72 } else { 0.46 })
             } else if is_active {
@@ -1065,6 +1132,14 @@ pub(super) fn draw_center_core(
                 },
                 border_col,
             );
+            if permission || response > 0.0 {
+                let notch = Rect::from_center_size(vec2(c.x, core_rect.min.y),
+                    vec2((25.0 + 14.0 * response) * z, (4.0 * z).max(2.0)));
+                let ink = core_brand.action_ink(SEMANTIC_AMBER, 0, 0.13).lerp(Color::WHITE, response);
+                let alpha = if permission { 1.0 } else { response };
+                p.shadow(notch, Corner::Capsule, 10.0 * z, ink.alpha(0.52 * alpha));
+                p.fill(notch, Corner::Capsule, ink.alpha(alpha));
+            }
         }
 
         let inner_clip = core_rect.shrink((8.0 * z).max(4.0)).intersect(clip);
@@ -1154,6 +1229,8 @@ pub(super) fn draw_center_core(
                 if core_active_routes == 1 { "" } else { "s" },
                 format_compact_tps(core_tps)
             )
+        } else if status_text == "RECONNECTING" {
+            "Awaiting heartbeat".to_string()
         } else if peer.is_some() {
             "No active requests".to_string()
         } else if core_total_routes > 0 {
@@ -1422,14 +1499,14 @@ pub(super) fn draw_endpoint_pods(
         let tokens = run
             .map(|r| r.effective_completion_tokens().max(r.reasoning_tokens))
             .unwrap_or(0);
-        let node_col = pod.color;
-        let phase_col = phase_primary_color(phase, accent);
-        let arc_col = match phase {
-            SwarmPhase::Error => DOT_BAD,
-            SwarmPhase::Thinking => node_col.lerp(SEMANTIC_PURPLE, 0.45),
-            SwarmPhase::Done => DOT_OK.lerp(node_col, 0.25),
-            _ => node_col,
-        };
+        let action = phase_primary_color(phase, accent);
+        let node_col = route_ink(pod.brand, pod.order_idx, phase, pod.color, action);
+        let phase_col = pod.brand.action_ink(
+            action, pod.order_idx, if phase.is_terminal() { 0.14 } else { 0.28 },
+        );
+        let arc_col = pod.brand.action_ink(
+            node_col, pod.order_idx.wrapping_add(1), if phase.is_terminal() { 0.05 } else { 0.32 },
+        );
 
         let (footer_str, thermal_warn) =
             pod_micro_footer(&pod.node, pod.brand, live.snapshot.as_ref());
@@ -1451,9 +1528,18 @@ pub(super) fn draw_endpoint_pods(
             })
             .count();
 
+        // A shared endpoint can receive traffic from more than one core.
+        let source = pod.run_ids.iter()
+            .filter_map(|id| graph.runs.get(id))
+            .filter(|r| !r.is_petal && !r.phase.is_terminal())
+            .max_by_key(|r| r.last_activity).or(run);
+        let source_id = source.map_or(&pod.primary_run_id, |r| &r.request_id);
+        let sweep = graph.wire_anims.get(source_id).map(|a| a.sweep).unwrap_or_default();
+        let motion = !ui.ctx.theme.reduce_motion && !phase.is_terminal() && !thermal_warn;
         let entry_port = wires
             .iter()
-            .find(|w| w.request_id == pod.primary_run_id)
+            .find(|w| &w.request_id == source_id)
+            .or_else(|| wires.iter().find(|w| w.request_id == pod.primary_run_id))
             .map(|w| w.p3_screen)
             .unwrap_or_else(|| pod_rect.center());
 
@@ -1490,10 +1576,10 @@ pub(super) fn draw_endpoint_pods(
             p.glass(&g);
 
             let rim_tint = if thermal_warn { DOT_WARN } else { node_col };
-            let hi_tint = if thermal_warn {
-                DOT_WARN
+            let hi_tint = if thermal_warn || phase.is_terminal() {
+                rim_tint
             } else {
-                pod.brand.highlight_color(node_col)
+                pod.brand.highlight_color(node_col).lerp(node_col, 0.32)
             };
 
             // Subtle outer vendor halo so Kimi (cobalt black-blue), Claude (orange), and
@@ -1516,7 +1602,7 @@ pub(super) fn draw_endpoint_pods(
                 } else {
                     0.54
                 };
-                if !thermal_warn
+                if !thermal_warn && !phase.is_terminal()
                     && matches!(pod.brand, EndpointBrand::Gemini | EndpointBrand::Antigravity)
                 {
                     draw_google_wave_bar(
@@ -1525,7 +1611,7 @@ pub(super) fn draw_endpoint_pods(
                         pod_rect.max.x - bar_inset,
                         top_y,
                         bar_w,
-                        state.anim_time * 0.25,
+                        if motion { sweep.phase() } else { 0.0 },
                         bar_alpha,
                     );
                 } else {
@@ -1563,6 +1649,9 @@ pub(super) fn draw_endpoint_pods(
                 },
                 stroke_col,
             );
+            if motion {
+                sweep.draw(&mut p, pod_rect, (16.0 * z).clamp(8.0, 22.0), entry_port, pod.brand, node_col);
+            }
         }
 
         let pad = (10.0 * z).clamp(4.0, 14.0);
@@ -2018,27 +2107,19 @@ pub(super) fn draw_subagent_petals(
 
         let phase = run.map(|r| r.phase).unwrap_or(SwarmPhase::Done);
         let tps = run.map(SwarmRun::effective_tps).unwrap_or(0.0);
+        let wire = wires.iter().find(|w| w.is_ring2 && w.request_id == petal.request_id);
         let phase_col = phase_primary_color(phase, accent);
-        let parent_col = graph
-            .pods
-            .get(&petal.endpoint_id)
-            .map(|p| p.color)
-            .or_else(|| run.map(|r| graph.lookup_node_color(&r.node, &r.model, r.backend)))
-            .unwrap_or(phase_col);
-        let petal_accent = if phase == SwarmPhase::Error {
-            DOT_BAD
-        } else {
-            parent_col
-        };
+        let motion = !ui.ctx.theme.reduce_motion && !phase.is_terminal();
+        let petal_brand = wire.map_or(EndpointBrand::Generic, |w| w.brand);
+        let parent_col = wire.map_or(phase_col, |w| w.node_color);
+        let petal_accent = route_ink(petal_brand, petal.order_idx, phase, parent_col, phase_col);
 
         let is_selected =
             matches!(&state.selection, Some(SwarmSelection::Petal(id)) if id == &petal.request_id);
         let is_hovered =
             matches!(&state.hovered, HitTarget::Petal(id) if id == &petal.request_id);
 
-        let entry_port = wires
-            .iter()
-            .find(|w| w.request_id == petal.request_id)
+        let entry_port = wire
             .map(|w| w.p3_screen)
             .unwrap_or_else(|| petal_rect.center());
 
@@ -2052,15 +2133,15 @@ pub(super) fn draw_subagent_petals(
             0.14 + petal.flash_t * 0.32
         };
 
-        let petal_brand_early = run
-            .map(|r| infer_endpoint_brand(&r.node, &r.model, r.backend, None, None))
-            .or_else(|| graph.pods.get(&petal.endpoint_id).map(|p| p.brand))
-            .unwrap_or(EndpointBrand::Generic);
-        let petal_hi = petal_brand_early.highlight_color(petal_accent);
+        let petal_hi = petal_brand.action_ink(
+            petal_accent.lerp(Color::WHITE, 0.30),
+            petal.order_idx.wrapping_add(1),
+            if phase.is_terminal() { 0.08 } else { 0.46 },
+        );
         let mut petal_mat = card_mat;
         if !ui.ctx.theme.reduce_transparency {
-            let tint = petal_brand_early.card_glass_tint(petal_accent);
-            petal_mat.tint = Some(tint.alpha(if petal_brand_early == EndpointBrand::Kimi {
+            let tint = petal_brand.card_glass_tint(petal_accent);
+            petal_mat.tint = Some(tint.alpha(if petal_brand == EndpointBrand::Kimi {
                 0.86
             } else {
                 0.78
@@ -2123,6 +2204,9 @@ pub(super) fn draw_subagent_petals(
                 },
                 stroke_col,
             );
+            if motion && let Some(a) = graph.wire_anims.get(&petal.request_id) {
+                a.sweep.draw(&mut p, petal_rect, (13.0 * z).clamp(7.0, 18.0), entry_port, petal_brand, petal_accent);
+            }
         }
 
         let pad = (8.0 * z).clamp(4.0, 12.0);
@@ -2197,11 +2281,6 @@ pub(super) fn draw_subagent_petals(
         };
         let petal_cooldown_rem = (1.0 - petal.cooldown_elapsed / petal_exit_dur).clamp(0.0, 1.0);
 
-        let petal_brand = run
-            .map(|r| infer_endpoint_brand(&r.node, &r.model, r.backend, None, None))
-            .or_else(|| graph.pods.get(&petal.endpoint_id).map(|p| p.brand))
-            .unwrap_or(EndpointBrand::Generic);
-        let petal_brand_col = petal_brand.vendor_color().unwrap_or(petal_accent);
         let petal_mono_ch: String = run
             .map(|r| r.node.as_str())
             .unwrap_or(&petal.badge_label)
@@ -2232,7 +2311,7 @@ pub(super) fn draw_subagent_petals(
             petal_elapsed_s,
             petal_think_ratio,
             petal_cooldown_rem,
-            petal_brand_col,
+            petal_accent,
             None,
         );
 
@@ -2251,7 +2330,7 @@ pub(super) fn draw_subagent_petals(
             if phase == SwarmPhase::Error {
                 DOT_BAD
             } else {
-                petal_brand_col
+                petal_accent
             },
             petal_mono_lay.as_ref(),
         );
@@ -2278,7 +2357,7 @@ pub(super) fn draw_subagent_petals(
             p.text(
                 vec2(mx, row2_y),
                 m_lay,
-                petal_brand_col.lerp(TEXT_PRIMARY, 0.42),
+                petal_accent.lerp(TEXT_PRIMARY, 0.42),
             );
             mx += m_lay.size.x + 6.0 * z;
         }
@@ -2386,7 +2465,9 @@ pub(super) fn draw_tool_sparks(
 
         let is_selected = matches!(&state.selection, Some(SwarmSelection::Spark(id)) if id == &sp.id);
         let is_hovered = matches!(&state.hovered, HitTarget::Spark(id) if id == &sp.id);
-        let col = graph.spark_color(&sp.anchor, sp.kind);
+        let brand = graph.anchor_brand(&sp.anchor);
+        let col = sp.kind.label_ink(brand);
+        let dot = sp.kind.ink(brand, sp.order_idx, 0.78);
         let lay = ui.layout_text(&sp.label, &st);
 
         let mut mat = pill_mat;
@@ -2424,7 +2505,7 @@ pub(super) fn draw_tool_sparks(
         p.fill(
             Rect::from_center_size(vec2(dot_x, cy), Vec2::splat(dot_r * 2.0)),
             Corner::Capsule,
-            col,
+            dot,
         );
         let tx = dot_x + dot_r + 4.5;
         let lbl_clip = Rect {
@@ -2605,20 +2686,6 @@ pub(super) fn draw_task_orbs(
         let is_pulsing = is_running || orb.heartbeat_t > 0.05;
         let is_sleeping = orb.task.state.is_sleeping() && !is_pulsing;
 
-        let core_tint = match &orb.anchor {
-            TaskOrbAnchor::Core(ck) => graph.core_rim_color(ck, &cores),
-            TaskOrbAnchor::Pod(pid) => graph
-                .pods
-                .get(pid)
-                .map(|pd| pd.color)
-                .unwrap_or(SEMANTIC_TEAL),
-            TaskOrbAnchor::Petal(rid) => graph
-                .runs
-                .get(rid)
-                .map(|r| graph.lookup_node_color(&r.node, &r.model, r.backend))
-                .unwrap_or(SEMANTIC_TEAL),
-        };
-
         // Greyed-out frosted glass presence while sleeping; full crisp refraction on heartbeat/hover/select!
         let presence = if is_selected || is_hovered {
             0.96
@@ -2630,23 +2697,9 @@ pub(super) fn draw_task_orbs(
             0.90
         } * fade;
 
-        let accent_col = match orb.task.state {
-            TaskOrbState::Running => SEMANTIC_TEAL,
-            TaskOrbState::Done => DOT_OK,
-            TaskOrbState::Failed => DOT_BAD,
-            TaskOrbState::Paused => SEMANTIC_AMBER,
-            TaskOrbState::Killed => DOT_IDLE,
-            TaskOrbState::Armed | TaskOrbState::Waiting => {
-                if orb.heartbeat_t > 0.05 {
-                    SEMANTIC_TEAL
-                } else if is_selected || is_hovered {
-                    core_tint.lerp(SEMANTIC_TEAL, 0.45)
-                } else {
-                    TEXT_SECONDARY.lerp(core_tint, 0.18)
-                }
-            }
-        };
-        let hi_col = accent_col.lerp(Color::WHITE, if is_pulsing { 0.42 } else { 0.22 });
+        let ink = task_ink(graph, orb, &cores, is_selected || is_hovered);
+        let accent_col = ink(0, 0.36);
+        let hi_col = ink(1, 0.62).lerp(Color::WHITE, if is_pulsing { 0.32 } else { 0.22 });
 
         let is_shell_cmd = orb.task.action_kind == murmur_core::TaskActionKind::Shell
             && orb.task.trigger_kind == TaskTriggerKind::OneShot;
@@ -2754,14 +2807,13 @@ pub(super) fn draw_task_orbs(
 
             if orb.task.state == TaskOrbState::Killed {
                 let t = 1.0 - orb.fade_t;
-                let ink = core_tint.lerp(DOT_IDLE, 0.45);
                 for i in 0..22 {
                     let angle = TAU * i as f32 / 22.0;
                     let offset = vec2(angle.cos() * TASK_ORB_SIZE.x, angle.sin() * TASK_ORB_SIZE.y);
                     let drift = (0.52 + t * (0.18 + (i % 4) as f32 * 0.07)) * z;
                     let at = orb_rect.center() + offset * drift;
                     let radius = (4.0 - t * 3.0) * z;
-                    p.fill(Rect::from_center_size(at, Vec2::splat(radius)), Corner::Capsule, ink);
+                    p.fill(Rect::from_center_size(at, Vec2::splat(radius)), Corner::Capsule, ink(i as u64, 0.75));
                 }
             } else if is_pulsing {
                 let expand = (1.0 - orb.heartbeat_t) * 14.0 * z.clamp(0.6, 1.4);
@@ -2859,7 +2911,7 @@ pub(super) fn draw_task_orbs(
         } else {
             -FRAC_PI_2
         };
-        let arc_head_col = accent_col.lerp(Color::WHITE, if is_pulsing { 0.45 } else { 0.26 });
+        let arc_head_col = ink(3, 0.58).lerp(Color::WHITE, if is_pulsing { 0.38 } else { 0.26 });
         p.arc(
             ring_c,
             ring_r,
@@ -3080,11 +3132,9 @@ pub(super) fn draw_wire_pills(
         if packet_in_flight || wire_still_deploying {
             continue;
         }
-        let col = if w.phase == SwarmPhase::Error {
-            DOT_BAD
-        } else {
-            w.node_color.lerp(phase_primary_color(w.phase, accent), 0.25)
-        };
+        let col = route_ink(
+            w.brand, w.palette_seed, w.phase, w.node_color, phase_primary_color(w.phase, accent),
+        );
         let lay = ui.layout_text(&w.pill_label, &st);
         let id = ui.make_id(("swarm_wire_pill", &w.wire_key));
         let mut g = Glass::new(w.pill_rect, Corner::Capsule, pill_mat).presence(w.alpha);
@@ -3181,11 +3231,7 @@ pub(super) fn draw_traveling_prompt_capsules(
             continue;
         }
 
-        let col = if w.phase == SwarmPhase::Error {
-            DOT_BAD
-        } else {
-            w.node_color.lerp(SEMANTIC_TEAL, 0.22)
-        };
+        let col = route_ink(w.brand, w.palette_seed, w.phase, w.node_color, SEMANTIC_TEAL);
 
         {
             let mut p = ui.ctx.painter(ui.layer, clip);
@@ -3198,17 +3244,20 @@ pub(super) fn draw_traveling_prompt_capsules(
                 let fade = (1.0 - frac).powf(1.5);
                 let sample_t = (t - wake_span * frac).max(0.0);
                 let next = cubic_bezier(w.p0_screen, w.p1_screen, w.p2_screen, w.p3_screen, sample_t);
+                let wake = w.brand.action_ink(
+                    col, w.palette_seed.wrapping_add(i as u64), if w.phase.is_terminal() { 0.06 } else { 0.58 },
+                );
                 p.line(
                     prev,
                     next,
                     (6.8 * zoom.clamp(0.6, 1.3)) * (0.35 + fade * 0.85),
-                    col.alpha(0.32 * fade),
+                    wake.alpha(0.32 * fade),
                 );
                 p.line(
                     prev,
                     next,
                     (2.4 * zoom.clamp(0.6, 1.3)) * (0.25 + fade * 0.75),
-                    col.lerp(Color::WHITE, 0.65).alpha(0.82 * fade),
+                    wake.lerp(Color::WHITE, 0.36).alpha(0.82 * fade),
                 );
                 prev = next;
             }
@@ -3546,11 +3595,32 @@ pub(super) struct FleetDockEntry {
     pub(super) active_threads: usize,
     pub(super) live_tps: f64,
     pub(super) online: bool,
-    pub(super) ephemeral: bool,
+    standby: &'static str,
     pub(super) primary_pod_id: Option<String>,
     pub(super) primary_pod_pos: Option<Vec2>,
     pub(super) is_selected: bool,
     pub(super) order_idx: u64,
+}
+
+impl FleetDockEntry {
+    fn meta_text(&self) -> String {
+        match (self.active_threads, self.live_tps >= 1.0) {
+            (0, _) => self.standby.to_ascii_lowercase(),
+            (1, false) => "active".into(),
+            (1, true) => format_compact_tps(self.live_tps),
+            (n, false) => format!("{n}× live"),
+            (n, true) => format!("{n}× {}", format_compact_tps(self.live_tps)),
+        }
+    }
+
+    fn health_color(&self) -> Color {
+        match self.standby {
+            "Ready" => self.color,
+            "Offline" => DOT_BAD,
+            "Unconfirmed" | "No models" => DOT_WARN,
+            _ => DOT_IDLE,
+        }
+    }
 }
 
 pub(super) fn collect_fleet_dock_entries(
@@ -3563,22 +3633,33 @@ pub(super) fn collect_fleet_dock_entries(
         .map(|s| s.host.hostname.trim())
         .filter(|h| !h.is_empty());
 
+    let node_key = |node: &str| {
+        if snapshot.is_some_and(|snap| is_local_gpu_node(node.trim(), snap)) {
+            "local".to_string()
+        } else {
+            node.trim().to_ascii_lowercase()
+        }
+    };
     let selected_node_key: Option<String> = match selection {
         Some(SwarmSelection::Pod(ep_id)) => graph
             .pods
             .get(ep_id)
-            .map(|p| p.node.trim().to_ascii_lowercase()),
+            .map(|p| node_key(&p.node)),
         Some(SwarmSelection::Petal(req_id) | SwarmSelection::Wire(req_id)) => graph
             .runs
             .get(req_id)
-            .map(|r| r.node.trim().to_ascii_lowercase()),
+            .map(|r| node_key(&r.node)),
         _ => None,
     };
 
     // 1. Aggregate every live/recent EndpointPod on the canvas with its exact assigned Swarm color
     for pod in graph.pods.values() {
-        let key = pod.node.trim().to_ascii_lowercase();
-        let (threads, combined_tps, _) = graph.pod_endpoint_stats(pod);
+        let key = node_key(&pod.node);
+        // A nested child may use a different machine. Count its work on that machine only.
+        let (threads, combined_tps) = pod.run_ids.iter()
+            .filter_map(|id| graph.runs.get(id))
+            .filter(|run| !run.phase.is_terminal() && run.endpoint_id == pod.id)
+            .fold((0usize, 0.0), |(n, tps), run| (n + 1, tps + run.effective_tps()));
         let disp = if key == "local" {
             local_host
                 .map(|h| truncate_chars(&h.to_ascii_uppercase(), 9))
@@ -3592,8 +3673,9 @@ pub(super) fn collect_fleet_dock_entries(
             color: pod.color,
             active_threads: 0,
             live_tps: 0.0,
-            online: true,
-            ephemeral: false,
+            // A pod is an activity record. Only a probe establishes availability.
+            online: false,
+            standby: "Unknown",
             primary_pod_id: Some(pod.id.clone()),
             primary_pod_pos: Some(pod.pos),
             is_selected: selected_node_key.as_deref() == Some(key.as_str()),
@@ -3629,9 +3711,38 @@ pub(super) fn collect_fleet_dock_entries(
         chosen
     };
 
+    // A child attached directly to a parent on another machine may have no pod of its own.
+    for petal in graph.petals.values() {
+        let Some(run) = graph.runs.get(&petal.request_id) else { continue };
+        if run.phase.is_terminal() || graph.pods.get(&run.endpoint_id)
+            .is_some_and(|pod| pod.run_ids.contains(&petal.request_id))
+        {
+            continue;
+        }
+        let key = node_key(&run.node);
+        let entry = by_key.entry(key.clone()).or_insert_with(|| {
+            let brand = infer_endpoint_brand(&run.node, "", run.backend, None, local_host);
+            FleetDockEntry {
+                color: pick_distinct_standby(&key, brand, &mut used_hex),
+                display_name: truncate_chars(&run.node.trim().to_ascii_uppercase(), 9),
+                active_threads: 0,
+                live_tps: 0.0,
+                online: false,
+                standby: "Unknown",
+                primary_pod_id: None,
+                primary_pod_pos: None,
+                is_selected: selected_node_key.as_deref() == Some(key.as_str()),
+                order_idx: run.order_idx,
+                node_key: key,
+            }
+        });
+        entry.active_threads += 1;
+        entry.live_tps += run.effective_tps();
+    }
+
     if let Some(snap) = snapshot {
         let local_key = "local".to_string();
-        by_key.entry(local_key.clone()).or_insert_with(|| {
+        let local = by_key.entry(local_key.clone()).or_insert_with(|| {
             let disp = local_host
                 .map(|h| truncate_chars(&h.to_ascii_uppercase(), 9))
                 .unwrap_or_else(|| "LOCAL".to_string());
@@ -3642,8 +3753,8 @@ pub(super) fn collect_fleet_dock_entries(
                 color: col,
                 active_threads: 0,
                 live_tps: 0.0,
-                online: true,
-                ephemeral: false,
+                online: false,
+                standby: "Unknown",
                 primary_pod_id: None,
                 primary_pod_pos: None,
                 is_selected: false,
@@ -3651,41 +3762,50 @@ pub(super) fn collect_fleet_dock_entries(
             }
         });
 
+        (local.online, local.standby) = local_fleet_status(snap);
+
         for rn in &snap.remote_nodes {
             let key = rn.name.trim().to_ascii_lowercase();
             if key.is_empty() {
                 continue;
             }
-            if let Some(existing) = by_key.get_mut(&key) {
-                existing.online = existing.online || rn.online;
-                existing.ephemeral = rn.ephemeral;
-                continue;
-            }
-            let first_model = rn.models.first().map(String::as_str).unwrap_or("");
-            let brand = infer_endpoint_brand(
-                &rn.name,
-                first_model,
-                BackendKind::Remote,
-                Some(&rn.url),
-                local_host,
-            );
-            let col = pick_distinct_standby(&key, brand, &mut used_hex);
-            by_key.insert(
-                key.clone(),
+            let standby = if !rn.online {
+                rn.health_label()
+            } else if rn.models.is_empty() {
+                "No models"
+            } else {
+                "Ready"
+            };
+            let entry = by_key.entry(key.clone()).or_insert_with(|| {
+                let brand = infer_endpoint_brand(
+                    &rn.name,
+                    "",
+                    BackendKind::Remote,
+                    Some(&rn.url),
+                    local_host,
+                );
+                let color = pick_distinct_standby(&key, brand, &mut used_hex);
                 FleetDockEntry {
                     node_key: key,
                     display_name: truncate_chars(&rn.name.trim().to_ascii_uppercase(), 9),
-                    color: col,
+                    color,
                     active_threads: 0,
                     live_tps: 0.0,
                     online: rn.online,
-                    ephemeral: rn.ephemeral,
+                    standby,
                     primary_pod_id: None,
                     primary_pod_pos: None,
                     is_selected: false,
                     order_idx: u64::MAX,
-                },
-            );
+                }
+            });
+            entry.online = rn.online;
+            entry.standby = standby;
+            // A fresh dashboard can know about requests before their dispatch event arrives.
+            if rn.online && rn.active_requests as usize > entry.active_threads {
+                entry.active_threads = rn.active_requests as usize;
+                entry.live_tps = rn.decode_tps;
+            }
         }
     }
 
@@ -3715,6 +3835,14 @@ pub(super) fn collect_fleet_dock_entries(
             .then_with(|| a.display_name.cmp(&b.display_name))
     });
     list
+}
+
+/// One smooth pulse per observed recovery. Repaints never restart it.
+fn fleet_recovery_rim(age: Duration, reduce_motion: bool) -> Option<f32> {
+    if reduce_motion || age >= Duration::from_millis(700) {
+        return None;
+    }
+    Some((age.as_secs_f32() * std::f32::consts::PI / 0.7).sin())
 }
 
 pub(super) fn draw_live_fleet_dock(
@@ -3759,35 +3887,19 @@ pub(super) fn draw_live_fleet_dock(
     let avail_inner_w = (max_dock_w - dock_pad_x * 2.0).max(0.0);
     let overflow_badge_reserve = 38.0_f32;
 
-    for (idx, entry) in entries.into_iter().enumerate() {
-        let meta_text = if entry.active_threads > 1 && entry.live_tps >= 1.0 {
-            format!("{}× {}", entry.active_threads, format_compact_tps(entry.live_tps))
-        } else if entry.active_threads > 1 {
-            format!("{}× live", entry.active_threads)
-        } else if entry.active_threads == 1 && entry.live_tps >= 1.0 {
-            format_compact_tps(entry.live_tps)
-        } else if entry.active_threads == 1 {
-            "prefill".to_string()
-        } else if entry.primary_pod_id.is_some() {
-            "done".to_string()
-        } else if entry.online {
-            "ready".to_string()
-        } else if entry.ephemeral {
-            "idle".to_string()
-        } else {
-            "offline".to_string()
-        };
-        let pod_model = entry
+    for (idx, mut entry) in entries.into_iter().enumerate() {
+        // Loss of the dashboard stream cannot confirm a local engine outage.
+        if entry.node_key == "local" && live.snapshot.is_some() && !live.connected {
+            entry.online = false;
+            entry.standby = "Unconfirmed";
+        }
+        let meta_text = entry.meta_text();
+        let backend = entry
             .primary_pod_id
             .as_deref()
             .and_then(|pid| state.live_graph.pods.get(pid))
-            .map(|p| (p.model.as_str(), Some(p.backend)));
-        let brand_img = brands.image_for_provider(
-            &entry.node_key,
-            pod_model.map(|(m, _)| m).unwrap_or(""),
-            None,
-            pod_model.and_then(|(_, b)| b),
-        );
+            .map(|p| p.backend);
+        let brand_img = brands.image_for_provider(&entry.node_key, "", None, backend);
         let nw = ctx.text.layout(&entry.display_name, &name_st).size.x;
         let mw = ctx.text.layout(&meta_text, &meta_st).size.x;
         let logo_extra = if brand_img.is_some() { 15.0 } else { 0.0 };
@@ -3890,14 +4002,13 @@ pub(super) fn draw_live_fleet_dock(
                 let sel = chip.entry.is_selected;
                 let canvas_linked = canvas_hovered_node.as_deref()
                     == Some(chip.entry.node_key.as_str());
-                let persistent_down =
-                    !chip.entry.online && !chip.entry.ephemeral && chip.entry.primary_pod_id.is_none();
+                let down = chip.entry.standby == "Offline";
 
                 let fill_col = if sel || canvas_linked {
                     BG_BLACK.lerp(col, if sel { 0.24 } else { 0.20 }).alpha(0.90)
                 } else if active {
                     BG_BLACK.lerp(col, 0.14).alpha(0.84)
-                } else if persistent_down {
+                } else if down {
                     BG_BLACK.lerp(DOT_BAD, 0.10).alpha(0.76)
                 } else if resp.hovered && clickable {
                     BG_ELEVATED.alpha(0.88)
@@ -3910,10 +4021,10 @@ pub(super) fn draw_live_fleet_dock(
                     col.alpha(0.84)
                 } else if active {
                     col.alpha(if resp.hovered { 0.80 } else { 0.52 })
+                } else if down {
+                    DOT_BAD.alpha(0.52)
                 } else if chip.entry.primary_pod_id.is_some() {
                     col.alpha(if resp.hovered { 0.65 } else { 0.34 })
-                } else if persistent_down {
-                    DOT_BAD.alpha(0.52)
                 } else if chip.entry.online {
                     BORDER
                 } else {
@@ -3923,19 +4034,29 @@ pub(super) fn draw_live_fleet_dock(
                 let name_lay = ui.layout_text(&chip.entry.display_name, &name_st);
                 let meta_lay = ui.layout_text(&chip.meta_text, &meta_st);
 
+                let recovery = live.fleet_recovery.get(&chip.entry.node_key)
+                    .filter(|_| live.connected && chip.entry.online)
+                    .and_then(|started| fleet_recovery_rim(started.elapsed(), ui.ctx.theme.reduce_motion));
+                if recovery.is_some() {
+                    ui.ctx.request_repaint();
+                }
                 let mut p = ui.painter();
                 p.fill(r, Corner::Capsule, fill_col);
                 p.stroke(r, Corner::Capsule, if sel { 1.3 } else { 1.0 }, stroke_col);
+                if let Some(pulse) = recovery {
+                    p.stroke(
+                        r.expand(0.8 * pulse),
+                        Corner::Capsule,
+                        1.0 + pulse,
+                        DOT_OK.lerp(col, 0.26).alpha(0.90 * pulse),
+                    );
+                }
 
                 let dot_c = vec2(r.min.x + 11.0, r.center().y);
-                let dot_col = if active || chip.entry.primary_pod_id.is_some() {
-                    col
-                } else if persistent_down {
-                    DOT_BAD
-                } else if chip.entry.online {
-                    col.alpha(0.72)
+                let dot_col = if chip.entry.standby == "Ready" {
+                    col.alpha(if active { 1.0 } else { 0.72 })
                 } else {
-                    DOT_IDLE
+                    chip.entry.health_color()
                 };
                 if active {
                     p.fill(
@@ -3958,7 +4079,7 @@ pub(super) fn draw_live_fleet_dock(
                 }
                 let name_col = if active || sel {
                     col.lerp(TEXT_PRIMARY, 0.45)
-                } else if persistent_down || chip.entry.online || chip.entry.primary_pod_id.is_some()
+                } else if down || chip.entry.online || chip.entry.primary_pod_id.is_some()
                 {
                     TEXT_SECONDARY
                 } else {
@@ -3973,8 +4094,8 @@ pub(super) fn draw_live_fleet_dock(
                 let meta_x = name_x + name_lay.size.x + 6.0;
                 let meta_col = if active {
                     TEXT_PRIMARY
-                } else if persistent_down {
-                    DOT_BAD.lerp(TEXT_PRIMARY, 0.25)
+                } else if down || matches!(chip.entry.standby, "Unconfirmed" | "No models") {
+                    chip.entry.health_color().lerp(TEXT_PRIMARY, 0.25)
                 } else {
                     TEXT_MUTED
                 };
@@ -4045,15 +4166,16 @@ pub(super) fn build_swarm_hover_tooltip(
         let mut status_parts: Vec<String> = Vec::new();
         let mut model_detail: Option<String> = None;
 
-        if dock.node_key == "local" {
-            status_parts.push(if dock.active_threads > 0 {
-                format!("ACTIVE · {} thread{}", dock.active_threads, if dock.active_threads == 1 { "" } else { "s" })
-            } else {
-                "LOCAL · READY".to_string()
-            });
+        if dock.active_threads > 0 {
+            status_parts.push(format!(
+                "{} active thread{}", dock.active_threads, if dock.active_threads == 1 { "" } else { "s" }
+            ));
             if dock.live_tps >= 1.0 {
                 status_parts.push(format_compact_tps(dock.live_tps));
             }
+        }
+        if dock.node_key == "local" {
+            status_parts.push(format!("LOCAL · {}", dock.standby));
             if let Some(snap) = snapshot {
                 let mut hw: Vec<String> = Vec::new();
                 if let Some(t) = snap.hardware.gpu_temp_c {
@@ -4071,27 +4193,20 @@ pub(super) fn build_swarm_hover_tooltip(
                 }
             }
         } else if let Some(rn) = snapshot
-            .and_then(|s| s.remote_nodes.iter().find(|r| r.name.eq_ignore_ascii_case(&dock.node_key)))
+            .and_then(|s| s.remote_nodes.iter().find(|r| r.name.trim().eq_ignore_ascii_case(&dock.node_key)))
         {
             let kind = if rn.ephemeral { "EPHEMERAL" } else { "REMOTE" };
+            status_parts.push(format!("{kind} · {}", rn.health_label()));
             if rn.online {
-                let ping = if rn.latency_ms > 0.0 {
-                    format!("{:.0}ms", rn.latency_ms)
-                } else {
-                    "online".to_string()
-                };
+                if rn.latency_ms > 0.0 {
+                    status_parts.push(format!("{:.0}ms", rn.latency_ms));
+                }
                 status_parts.push(format!(
-                    "{kind} · {ping} · {} model{}",
-                    rn.models.len(),
-                    if rn.models.len() == 1 { "" } else { "s" }
+                    "{} model{}", rn.models.len(), if rn.models.len() == 1 { "" } else { "s" }
                 ));
-            } else {
-                status_parts.push(format!("{kind} · OFFLINE"));
             }
-            if dock.active_threads > 0 && dock.live_tps >= 1.0 {
-                status_parts.push(format_compact_tps(dock.live_tps));
-            }
-            if !rn.models.is_empty() {
+            status_parts.push(rn.last_success_label(chrono::Utc::now().timestamp_millis()));
+            if rn.online && !rn.models.is_empty() {
                 let preview: Vec<String> = rn
                     .models
                     .iter()
@@ -4106,31 +4221,15 @@ pub(super) fn build_swarm_hover_tooltip(
                 model_detail = Some(format!("{}{suffix}", preview.join(", ")));
             }
         } else {
-            status_parts.push(if dock.active_threads > 0 {
-                format!("{} active · {}", dock.active_threads, format_compact_tps(dock.live_tps))
-            } else {
-                "ENDPOINT".to_string()
-            });
+            status_parts.push("Health unknown".into());
         }
 
-        let persistent_down = !dock.online && !dock.ephemeral && dock.primary_pod_id.is_none();
-        let tip_col = if persistent_down {
-            DOT_BAD
-        } else if !dock.online && dock.ephemeral && dock.primary_pod_id.is_none() {
-            DOT_IDLE
-        } else {
-            dock.color
-        };
         return Some(SwarmTooltipContent {
-            color: tip_col,
+            color: dock.health_color(),
             tag: if dock.active_threads > 0 {
                 "LIVE NODE".to_string()
-            } else if dock.online {
-                "STANDBY".to_string()
-            } else if dock.ephemeral {
-                "EPHEMERAL IDLE".to_string()
             } else {
-                "OFFLINE".to_string()
+                dock.standby.to_ascii_uppercase()
             },
             title: dock.display_name.clone(),
             subtitle: status_parts.join(" · "),
@@ -4170,8 +4269,8 @@ pub(super) fn build_swarm_hover_tooltip(
                 let agg = graph.aggregate_metrics();
                 (agg.active_routes, agg.total_routes, agg.aggregate_tps)
             };
-            let (status_tag, status_col, is_active) = orchestrator_status_presentation(
-                if peer.is_some() { "idle" } else { &orch.status },
+            let (status_tag, status_col, is_active) = graph.core_status(
+                core_key, &orch.status,
                 core_active,
                 mode,
                 replay_playing,
@@ -4961,4 +5060,150 @@ pub(super) fn draw_replay_scrubber_bar(
     }
 
     action
+}
+
+#[test]
+fn branded_routes_and_tasks_preserve_terminal_status_across_all_palette_variants() {
+    let mut graph = SwarmGraph::default();
+    for (phase, state) in [
+        (SwarmPhase::Done, TaskOrbState::Done),
+        (SwarmPhase::Error, TaskOrbState::Failed),
+    ] {
+        graph.upsert_task_orb(ScheduledTaskRecord {
+            id: "check".into(),
+            orchestrator: "Antigravity".into(),
+            state,
+            updated_at_ms: 42,
+            ..Default::default()
+        }, false);
+        let cores = graph.active_cores();
+        let task = task_ink(&graph, &graph.task_orbs["check"], &cores, false);
+        for seed in 0..4 {
+            let route = route_ink(EndpointBrand::Antigravity, seed, phase, Color::WHITE, SEMANTIC_TEAL);
+            for color in [route, task(seed, 0.84)] {
+                if phase == SwarmPhase::Error {
+                    assert!(color.r > color.g && color.r > color.b);
+                } else {
+                    assert!(color.g > color.r && color.g > color.b);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fleet_health_tests {
+    use super::*;
+
+    fn entry(graph: &SwarmGraph, snap: &DashboardSnapshot, key: &str) -> FleetDockEntry {
+        collect_fleet_dock_entries(graph, Some(snap), None)
+            .into_iter()
+            .find(|e| e.node_key == key)
+            .unwrap()
+    }
+
+    #[test]
+    fn historical_pods_and_ephemeral_nodes_follow_the_latest_probe() {
+        let mut state = SwarmCanvasState::default();
+        state.seed_demo_burst();
+        let graph = &state.live_graph;
+        let mut snap = crate::app::build_demo_live_state().snapshot.unwrap();
+        let remote = &mut snap.remote_nodes[0];
+        remote.name = "Claude".into();
+        remote.url = "https://example.invalid".into();
+        remote.ephemeral = true;
+        remote.online = false;
+        remote.active_requests = 0;
+        remote.last_success_ms = Some(chrono::Utc::now().timestamp_millis() - 5000);
+        for (failures, expected) in [(0, "unknown"), (1, "unconfirmed"), (2, "offline")] {
+            snap.remote_nodes[0].consecutive_failures = failures;
+            let e = entry(graph, &snap, "claude");
+            assert!(e.primary_pod_id.is_some());
+            assert!(!e.online);
+            assert_eq!(e.meta_text(), expected);
+            let tip = build_swarm_hover_tooltip(
+                graph, &HitTarget::Background, None, Some(&snap), Some(&e),
+                AccentPreset::default(), SwarmMode::Live, false, true,
+            ).unwrap();
+            assert_eq!(tip.tag, expected.to_ascii_uppercase());
+            assert!(tip.subtitle.contains("Last success"));
+            assert!(tip.detail.is_none(), "no stale model list");
+            let (health, _) = lookup_node_health_summary("claude", EndpointBrand::Anthropic, Some(&snap), true);
+            assert_eq!(health, tip.tag);
+        }
+        let remote = &mut snap.remote_nodes[0];
+        remote.online = true;
+        remote.consecutive_failures = 0;
+        remote.models.clear();
+        assert_eq!(entry(graph, &snap, "claude").meta_text(), "no models");
+        snap.remote_nodes[0].models.push("one".into());
+        assert_eq!(entry(graph, &snap, "claude").meta_text(), "ready");
+    }
+
+    #[test]
+    fn a_local_dashboard_connection_is_not_an_inference_probe() {
+        let graph = SwarmGraph::default();
+        let mut snap = crate::app::build_demo_live_state().snapshot.unwrap();
+        snap.remote_nodes.clear();
+        snap.local_engines.clear();
+        snap.backends.values_mut().for_each(|b| b.online = false);
+        assert_eq!(count_online_nodes(None, true), 0);
+        assert_eq!(count_online_nodes(Some(&snap), true), 0);
+        assert_eq!(entry(&graph, &snap, "local").meta_text(), "offline");
+        let backend = snap.backends.values_mut().next().unwrap();
+        backend.online = true;
+        backend.models = 0;
+        assert_eq!(entry(&graph, &snap, "local").meta_text(), "no models");
+        assert_eq!(count_online_nodes(Some(&snap), true), 1);
+        assert_eq!(count_online_nodes(Some(&snap), false), 0);
+        snap.backends.clear();
+        assert_eq!(entry(&graph, &snap, "local").meta_text(), "unknown");
+    }
+
+    #[test]
+    fn active_work_is_visible_without_overriding_probe_health() {
+        let mut state = SwarmCanvasState::default();
+        state.seed_demo_burst();
+        let mut snap = crate::app::build_demo_live_state().snapshot.unwrap();
+        let rn = &mut snap.remote_nodes[0];
+        rn.name = "gpu-rig".into();
+        rn.online = false;
+        rn.consecutive_failures = 1;
+        let e = entry(&state.live_graph, &snap, "gpu-rig");
+        assert!(e.active_threads > 0);
+        assert!(!e.online);
+        assert_eq!(e.health_color(), DOT_WARN);
+        assert_ne!(e.meta_text(), "unconfirmed");
+    }
+
+    #[test]
+    fn nested_work_counts_on_the_child_machine_without_a_standalone_pod() {
+        let mut state = SwarmCanvasState::default();
+        state.seed_demo_burst();
+        let graph = &mut state.live_graph;
+        let snap = crate::app::build_demo_live_state().snapshot.unwrap();
+        let before = entry(graph, &snap, "local").active_threads;
+        let id = graph.petals.keys()
+            .find(|id| graph.runs[*id].node == "local" && !graph.runs[*id].phase.is_terminal())
+            .unwrap().clone();
+        let run = graph.runs.get_mut(&id).unwrap();
+        run.node = "child-worker".into();
+        run.endpoint_id = "child-worker-only".into();
+        graph.petals.get_mut(&id).unwrap().endpoint_id = run.endpoint_id.clone();
+        let child = entry(graph, &snap, "child-worker");
+        assert_eq!(child.active_threads, 1);
+        assert!(!child.online);
+        assert_eq!(entry(graph, &snap, "local").active_threads, before - 1);
+    }
+
+    #[test]
+    fn recovery_rim_pulses_once_and_respects_reduced_motion() {
+        let rim = |ms| fleet_recovery_rim(Duration::from_millis(ms), false);
+        assert_eq!(rim(0), Some(0.0));
+        assert!(rim(350).unwrap() > 0.99);
+        assert!(rim(699).unwrap() < 0.01);
+        assert_eq!(rim(700), None);
+        assert_eq!(rim(1050), None);
+        assert_eq!(fleet_recovery_rim(Duration::from_millis(350), true), None);
+    }
 }

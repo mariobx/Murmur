@@ -90,7 +90,16 @@ impl MurmurApp {
             reduce_motion: config.ui.reduce_motion,
         };
 
-        let client = DaemonClientHandle::spawn(nodes[0].clone());
+        // Never send this machine's local key to a node selected from the fleet.
+        #[cfg(not(target_arch = "wasm32"))]
+        let owner = nodes[0].base_url == format!("http://127.0.0.1:{}", config.port);
+        #[cfg(target_arch = "wasm32")]
+        let owner = web_sys::window().is_some_and(|w| {
+            let loc = w.location();
+            matches!(loc.hostname().as_deref(), Ok("localhost" | "127.0.0.1" | "[::1]"))
+                && loc.origin().ok().as_deref() == Some(nodes[0].base_url.trim_end_matches('/'))
+        });
+        let client = DaemonClientHandle::start(nodes[0].clone(), owner);
 
         Self {
             config,
@@ -915,6 +924,7 @@ impl App for MurmurApp {
                             && let Some(ref mut snap) = demo.snapshot
                         {
                             snap.remote_nodes.push(RemoteNodeStatus {
+                                checked_at_ms: None, last_success_ms: None, consecutive_failures: 0,
                                 name: name.clone(),
                                 url: self
                                     .config
@@ -1271,6 +1281,7 @@ pub(crate) fn build_demo_live_state() -> LiveDataState {
 
     let remote_nodes = vec![
         RemoteNodeStatus {
+            checked_at_ms: None, last_success_ms: None, consecutive_failures: 0,
             name: "gpu-tunnel".to_string(),
             url: "http://127.0.0.1:8000/v1".to_string(),
             ephemeral: true,
@@ -1283,6 +1294,7 @@ pub(crate) fn build_demo_live_state() -> LiveDataState {
             error: None,
         },
         RemoteNodeStatus {
+            checked_at_ms: None, last_success_ms: None, consecutive_failures: 0,
             name: "burst-gpu".to_string(),
             url: "http://127.0.0.1:8001/v1".to_string(),
             ephemeral: true,
@@ -1295,6 +1307,7 @@ pub(crate) fn build_demo_live_state() -> LiveDataState {
             error: None,
         },
         RemoteNodeStatus {
+            checked_at_ms: None, last_success_ms: None, consecutive_failures: 0,
             name: "GPU Box".to_string(),
             url: "http://100.64.0.10:11435".to_string(),
             ephemeral: false,

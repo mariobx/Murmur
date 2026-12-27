@@ -169,6 +169,37 @@ pub fn is_thisbe_peer(name: &str) -> bool {
     harness.trim().eq_ignore_ascii_case("Thisbe")
 }
 
+/// Local owner view only. Never attach lending details to the shared Swarm stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LendingSnapshot {
+    pub peers: Vec<LendingPeer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LendingPeer {
+    pub person: String,
+    /// Start of the current uninterrupted heartbeat window, in Unix seconds.
+    pub connected_at: u64,
+    /// Last authenticated update, in Unix seconds.
+    pub last_seen: u64,
+    pub grants: Vec<LendingGrant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LendingGrant {
+    pub project: String,
+    pub model: String,
+    pub state: LendingState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LendingState {
+    Ready,
+    Paused,
+    Unavailable,
+}
+
 /// Resources available to this requesting machine and project at dispatch.
 /// Display metadata only. Never used to authorize or route a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

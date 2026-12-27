@@ -105,7 +105,7 @@ impl Fixture {
         };
         let state = Arc::new(DaemonState::new(
             config, TelemetryStore::open_in_memory().unwrap(), TelemetryCollector::new(),
-        ));
+        ).with_local_key("local-fixture"));
         let url = Self::serve(&state, [127, 0, 0, 1]).await;
         let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build().unwrap();
         Self { client, url, state, mock, _dir: dir }
@@ -141,6 +141,29 @@ impl Fixture {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.expect("disconnect must close inference and release the active slot");
+    }
+}
+
+#[tokio::test]
+async fn lending_requires_a_known_local_caller_with_the_local_key() {
+    let f = Fixture::new().await;
+    let remote = Fixture::serve(&f.state, [192, 168, 1, 22]).await;
+    let unknown = spawn_axum(build_router(Arc::clone(&f.state))).await.0;
+    let get = |url: &str| f.client.get(format!("{url}/api/v1/swarm/lending"));
+    for request in [
+        get(&remote),
+        get(&unknown),
+        get(&f.url).header(header::ORIGIN, "http://localhost:5000"),
+        get(&f.url).header("sec-fetch-site", "cross-site"),
+    ] {
+        let response = request.bearer_auth("local-fixture").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    for request in [get(&f.url), get(&f.url).bearer_auth("wrong")] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     }
 }
 

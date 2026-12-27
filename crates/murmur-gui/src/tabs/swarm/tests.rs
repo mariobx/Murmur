@@ -966,7 +966,7 @@ use super::*;
         );
 
         let mut state = SwarmCanvasState::default();
-        assert!(state.live_graph.core_pulse.is_none());
+        assert!(state.live_graph.core_pulses.is_empty());
         state.live_graph.ingest_event(
             &SwarmEvent::OrchestratorPulse {
                 ts_ms: 100,
@@ -979,12 +979,12 @@ use super::*;
             },
             None,
         );
-        assert!(state.live_graph.core_pulse.is_some());
+        assert!(state.live_graph.core_pulses.contains_key("antigravity"));
         for _ in 0..20 {
             state.tick(0.05, None);
         }
         assert!(
-            state.live_graph.core_pulse.is_none(),
+            state.live_graph.core_pulses.is_empty(),
             "core pulse shockwave should decay cleanly after 0.68s"
         );
 
@@ -2533,4 +2533,28 @@ fn a_removed_action_never_flashes_at_an_unrelated_node() {
     g.sparks.clear();
     g.solve_layout_immediate(None);
     assert!(g.flint_flashes.is_empty() && g.flint_particles.is_empty());
+}
+
+#[test]
+fn cross_vendor_children_keep_their_own_wire_and_output_motion() {
+    let mut graph = SwarmGraph::default();
+    let mut parent = sample_dispatch("parent", "codex-cli", "default", None, None);
+    if let SwarmEvent::Dispatch { backend, .. } = &mut parent { *backend = BackendKind::Remote; }
+    graph.ingest_event(&parent, None);
+    graph.node_color_map.insert("local".into(), SEMANTIC_PURPLE);
+    graph.ingest_event(&sample_dispatch("child", "local", "Gemma", Some("parent"), None), None);
+    graph.solve_layout_immediate(None);
+    let wires = graph.build_wire_geometries(SwarmCamera::default(), Vec2::ZERO, &None, &HitTarget::Background, None, None);
+    let child = wires.iter().find(|w| w.request_id == "child").unwrap();
+    assert!(child.is_ring2);
+    assert_eq!(child.brand, EndpointBrand::LocalGpu);
+    assert_eq!(child.node_color, SEMANTIC_PURPLE);
+    assert!(!graph.wire_anims["child"].sweep.active());
+    graph.ingest_event(&SwarmEvent::Token {
+        ts_ms: 1_700_000_000_100, request_id: "child".into(), correlation_id: None,
+        node: "local".into(), model: "Gemma".into(), token_kind: SwarmTokenKind::Output,
+        text: "worker output".into(), decode_tps: 32.0,
+    }, None);
+    assert!(graph.wire_anims["child"].sweep.active());
+    assert!(!graph.wire_anims["parent"].sweep.active());
 }

@@ -12,6 +12,7 @@ mod picker;
 mod live;
 use self::live::{unique_path, slash_name, draw_external};
 
+const CHAT_BODY: f32 = 14.5;
 const SCROLL: &str = "swarm_chat_scroll";
 
 /// What the user typed and chose in the Chat view.
@@ -716,7 +717,7 @@ fn draw_conversation(
                 } else {
                     draw_line(ui, line);
                 }
-                ui.space(8.0);
+                ui.space(12.0);
             }
         });
         ui.allocate(vec2(ui.available_width(), used.y));
@@ -764,18 +765,18 @@ fn draw_line(ui: &mut Ui, line: &ChatLine) {
         // Not the accent colour: amber is for what needs an answer.
         ChatLine::You(text) => draw_tinted_card(ui, TEXT_PRIMARY, |ui| {
             ui.horizontal(|ui| { eyebrow(ui, "YOU", TEXT_MUTED); copy_message(ui, text); });
-            draw_markdown(ui, text, 12.0, TEXT_PRIMARY);
+            draw_markdown(ui, text, CHAT_BODY, TEXT_PRIMARY);
         }),
         ChatLine::Queued(text) => draw_tinted_card(ui, SEMANTIC_TEAL, |ui| {
             ui.horizontal(|ui| { eyebrow(ui, "QUEUED", SEMANTIC_TEAL); copy_message(ui, text); });
-            draw_markdown(ui, text, 12.0, TEXT_SECONDARY);
+            draw_markdown(ui, text, CHAT_BODY, TEXT_SECONDARY);
         }),
         ChatLine::Agent(text) => {
-            draw_markdown(ui, text, 12.0, SWARM_OUTPUT_INK);
+            draw_markdown(ui, text, CHAT_BODY, SWARM_OUTPUT_INK);
             copy_message(ui, text);
         }
         ChatLine::Thought(text) => {
-            draw_markdown(ui, text, 11.0, SWARM_THINK_INK);
+            draw_markdown(ui, text, 13.0, SWARM_THINK_INK);
             copy_message(ui, text);
         }
         ChatLine::Tool { title, status, .. } => {
@@ -787,15 +788,15 @@ fn draw_line(ui: &mut Ui, line: &ChatLine) {
             };
             draw_recessed_card(ui, |ui| {
                 ui.horizontal(|ui| { eyebrow(ui, label, color); copy_message(ui, title); });
-                super::markdown::draw_plain(ui, title, small(11.0).mono(), SWARM_TOOL_INK);
+                super::markdown::draw_plain(ui, title, small(12.5).mono(), SWARM_TOOL_INK);
             });
         }
         ChatLine::Asks { what, outcome, .. } => {
             let outcome = outcome.unwrap_or("Waiting");
-            super::markdown::draw_plain(ui, &format!("{outcome}: {what}"), small(11.0), TEXT_SECONDARY);
+            super::markdown::draw_plain(ui, &format!("{outcome}: {what}"), small(12.5), TEXT_SECONDARY);
         }
         ChatLine::Note(text) => {
-            super::markdown::draw_plain(ui, text, small(11.0), TEXT_MUTED);
+            super::markdown::draw_plain(ui, text, small(12.5), TEXT_MUTED);
         }
     }
 }
@@ -905,6 +906,10 @@ mod tests {
         state: SwarmCanvasState,
         live: LiveDataState,
         time: f64,
+    }
+
+    fn chat_left() -> f32 {
+        18.0 + 1244.0 - 14.0 - super::super::canvas::inspector_width(1244.0, true)
     }
 
     impl Screen {
@@ -1060,7 +1065,7 @@ mod tests {
         let click_all = |screen: &mut Screen| {
             screen.wait();
             let clicks = (440..700).step_by(8).map(|y| {
-                screen.frame(&[Event::PointerMoved(vec2(900.0, y as f32))]);
+                screen.frame(&[Event::PointerMoved(vec2(chat_left() + 44.0, y as f32))]);
                 screen.frame(&[Event::PointerDown]);
                 screen.frame(&[Event::PointerUp])
             });
@@ -1125,7 +1130,7 @@ mod tests {
         let mut started = Vec::new();
         for _ in 0..2 {
             for y in (300..640).step_by(8) {
-                screen.frame(&[Event::PointerMoved(vec2(905.0, y as f32))]);
+                screen.frame(&[Event::PointerMoved(vec2(chat_left() + 49.0, y as f32))]);
                 screen.frame(&[Event::PointerDown]);
                 if let SwarmAction::Agent(AgentCommand::Start { approve_all, .. }) = screen.frame(&[Event::PointerUp]) {
                     started.push(approve_all);
@@ -1183,7 +1188,7 @@ mod tests {
     /// Clicks down the left edge of the buttons until something is sent.
     fn click_first_button(screen: &mut Screen) -> SwarmAction {
         for y in (300..640).step_by(8) {
-            screen.frame(&[Event::PointerMoved(vec2(900.0, y as f32))]);
+            screen.frame(&[Event::PointerMoved(vec2(chat_left() + 44.0, y as f32))]);
             screen.frame(&[Event::PointerDown]);
             let action = screen.frame(&[Event::PointerUp]);
             if action != SwarmAction::None {
@@ -1250,7 +1255,7 @@ mod tests {
         let first = screen.ctx.input.press_origin;
         let mut below = Vec::new();
         for y in (first.y as i32..660).step_by(8) {
-            screen.frame(&[Event::PointerMoved(vec2(900.0, y as f32))]);
+            screen.frame(&[Event::PointerMoved(vec2(chat_left() + 44.0, y as f32))]);
             screen.frame(&[Event::PointerDown]);
             below.push(screen.frame(&[Event::PointerUp]));
         }
@@ -1263,7 +1268,7 @@ mod tests {
         let mut taken = false;
         for y in (300..640).step_by(6) {
             let open = screen.state.chat.allowed_open;
-            screen.frame(&[Event::PointerMoved(vec2(900.0, y as f32))]);
+            screen.frame(&[Event::PointerMoved(vec2(chat_left() + 44.0, y as f32))]);
             screen.frame(&[Event::PointerDown]);
             let action = screen.frame(&[Event::PointerUp]);
             taken |= action == SwarmAction::Agent(AgentCommand::TakeBack { id: "a".into(), allowed: 7 });

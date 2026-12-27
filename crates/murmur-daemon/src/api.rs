@@ -63,6 +63,7 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/traces/prune", delete(prune_traces_handler))
         .route("/api/v1/traces/{trace_id}", get(trace_detail_handler))
         .route("/api/v1/swarm/state", get(swarm_state_handler))
+        .route("/api/v1/swarm/lending", get(swarm_lending_handler))
         .route("/api/v1/swarm/events", post(ingest_swarm_event_handler))
         .route("/api/v1/hive/events", post(ingest_swarm_event_handler))
         .route("/api/v1/models/load", post(load_model_handler))
@@ -834,6 +835,27 @@ async fn snapshot_handler(State(state): State<Arc<DaemonState>>) -> Json<Dashboa
 
 async fn swarm_state_handler(State(state): State<Arc<DaemonState>>) -> Json<SwarmSnapshotResponse> {
     Json(state.swarm_snapshot())
+}
+
+/// Owner-only detail. Keep names and project grants out of shared snapshots and events.
+async fn swarm_lending_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    let response = if !peer.is_loopback()
+        || crate::agents::control::check_page(&axum::http::Method::GET, &headers).is_err()
+    {
+        StatusCode::FORBIDDEN.into_response()
+    } else if state.agents.local.check(&headers).is_err() {
+        StatusCode::UNAUTHORIZED.into_response()
+    } else {
+        match crate::thisbe::lending().await {
+            Ok(snapshot) => Json(snapshot).into_response(),
+            Err(status) => status.into_response(),
+        }
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
 }
 
 async fn ingest_swarm_event_handler(

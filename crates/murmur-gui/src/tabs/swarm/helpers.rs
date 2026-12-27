@@ -60,13 +60,30 @@ pub(super) fn build_replay_curl_command(run: &SwarmRun) -> String {
     )
 }
 
+// Canonical keys are already lowercase. Keep per-frame spark and wire lookups allocation-free.
+fn brand_key(value: &str) -> std::borrow::Cow<'_, str> {
+    let value = value.trim();
+    if value.bytes().any(|b| b.is_ascii_uppercase()) {
+        value.to_ascii_lowercase().into()
+    } else {
+        value.into()
+    }
+}
+
 pub(super) fn infer_orchestrator_brand(name: &str) -> (EndpointBrand, Color) {
-    let lower = name.trim().to_ascii_lowercase();
-    let brand = if lower.contains("antigravity") {
+    // Project names and paired contact names can themselves contain vendor names.
+    let lower = if let Some((harness, _)) = name.split_once('·') {
+        brand_key(harness)
+    } else if name.contains(['(', '/', ':', '—']) || name.contains(" - ") {
+        split_orchestrator_id(name).0.to_ascii_lowercase().into()
+    } else {
+        brand_key(name)
+    };
+    let brand = if lower == "agy" || lower.contains("antigravity") {
         EndpointBrand::Antigravity
     } else if lower.contains("claude") || lower.contains("anthropic") {
         EndpointBrand::Anthropic
-    } else if lower.contains("gemini") {
+    } else if lower.contains("gemini") || lower.contains("google") {
         EndpointBrand::Gemini
     } else if lower.contains("kimi") || lower.contains("moonshot") {
         EndpointBrand::Kimi
@@ -76,8 +93,16 @@ pub(super) fn infer_orchestrator_brand(name: &str) -> (EndpointBrand, Color) {
         EndpointBrand::OpenRouter
     } else if lower.contains("chatgpt") || lower.contains("codex") || lower.contains("openai") {
         EndpointBrand::OpenAi
-    } else if lower.contains("copilot") || lower.contains("cursor") {
+    } else if lower.contains("copilot") {
         EndpointBrand::Copilot
+    } else if lower.contains("cursor") {
+        EndpointBrand::Model(BrandIconKey::Cursor)
+    } else if lower.contains("qwen") {
+        EndpointBrand::Model(BrandIconKey::Qwen)
+    } else if lower.contains("minimax") {
+        EndpointBrand::Model(BrandIconKey::MiniMax)
+    } else if lower.starts_with("glm") || lower.contains("zhipu") {
+        EndpointBrand::Model(BrandIconKey::Zhipu)
     } else if lower.contains("deepseek") {
         EndpointBrand::DeepSeek
     } else if lower.contains("grok") || lower.contains("xai") {
@@ -98,105 +123,102 @@ pub(super) fn infer_endpoint_brand(
     remote_url: Option<&str>,
     local_hostname: Option<&str>,
 ) -> EndpointBrand {
-    let n = node.trim().to_ascii_lowercase();
-    let m = model.trim().to_ascii_lowercase();
-    let u = remote_url.unwrap_or("").trim().to_ascii_lowercase();
-    let tail = m.rsplit('/').next().unwrap_or(&m);
+    let n = brand_key(node);
+    let u = brand_key(remote_url.unwrap_or(""));
     let is_ide_copilot = n.contains("copilot") || u.contains("githubcopilot");
 
     // A directly delegated CLI keeps its own badge even if its model is from another vendor.
-    match n.as_str() {
-        "antigravity-cli" | "antigravity-acp" => return EndpointBrand::Antigravity,
-        "gemini-cli-acp" => return EndpointBrand::Gemini,
+    match n.as_ref() {
+        "antigravity-cli" | "antigravity-acp" | "agy" | "agy-cli" => return EndpointBrand::Antigravity,
+        "gemini-cli-acp" | "gemini-cli" | "gemini-acp" => return EndpointBrand::Gemini,
         "kimi-acp" => return EndpointBrand::Kimi,
         "deepseek-acp" => return EndpointBrand::DeepSeek,
         "mistral-acp" => return EndpointBrand::Mistral,
         "grok-acp" => return EndpointBrand::Xai,
-        "codex-cli" => return EndpointBrand::OpenAi,
-        "claude-cli" => return EndpointBrand::Anthropic,
-        "hermes-acp" => return EndpointBrand::Nous,
+        "codex-cli" | "codex-acp" => return EndpointBrand::OpenAi,
+        "claude-cli" | "claude-acp" | "claude-code-acp" => return EndpointBrand::Anthropic,
+        "hermes-acp" | "hermes-cli" => return EndpointBrand::Nous,
+        "qwen-code-acp" | "qwen-acp" => return EndpointBrand::Model(BrandIconKey::Qwen),
+        "minimax-acp" => return EndpointBrand::Model(BrandIconKey::MiniMax),
+        "glm-acp" => return EndpointBrand::Model(BrandIconKey::Zhipu),
+        "cursor-acp" => return EndpointBrand::Model(BrandIconKey::Cursor),
+        "copilot-acp" => return EndpointBrand::Copilot,
         _ => {}
     }
 
+    // Hardware keeps its assigned node hue, even when a local model ID
+    // resembles a hosted brand. Delegated CLIs above keep their own identity.
+    if n == "local"
+        || local_hostname.is_some_and(|h| !h.is_empty() && n.eq_ignore_ascii_case(h.trim()))
+    {
+        return EndpointBrand::LocalGpu;
+    }
+    let hardware = !matches!(backend, BackendKind::Remote)
+        || u.starts_with("http://") || n.contains("colab");
+    let known_provider = matches!(n.as_ref(), "nous" | "openrouter" | "together" | "fireworks"
+        | "groq" | "cerebras" | "kimi" | "openai" | "anthropic" | "google"
+        | "gemini" | "claude" | "copilot" | "deepseek" | "mistral" | "xai");
     // 1. Model family first: calling Claude/DeepSeek/OpenAI/Grok/Mistral/Gemini/Kimi via
     //    multi-model aggregators like Nous or OpenRouter gets that model's true vendor brand!
-    if m.contains("anthropic") || m.contains("claude") {
-        return EndpointBrand::Anthropic;
-    }
-    if m.contains("gemini") {
-        return EndpointBrand::Gemini;
-    }
-    if m.contains("kimi") || m.contains("moonshot") {
-        return EndpointBrand::Kimi;
-    }
-    if m.contains("deepseek") {
-        return EndpointBrand::DeepSeek;
-    }
-    if m.contains("x-ai/") || m.contains("xai/") || m.contains("grok") {
-        return EndpointBrand::Xai;
-    }
-    if m.contains("mistral")
-        || m.contains("mixtral")
-        || m.contains("codestral")
-        || m.contains("devstral")
-        || m.contains("pixtral")
-    {
-        return EndpointBrand::Mistral;
-    }
-    if m.contains("nous") || m.contains("hermes-3") || m.contains("hermes-4") {
-        return EndpointBrand::Nous;
-    }
-    if !is_ide_copilot
-        && (m.contains("openai")
-            || m.contains("codex")
-            || m.contains("chatgpt")
-            || tail.starts_with("gpt-")
-            || tail.starts_with("o1")
-            || tail.starts_with("o3")
-            || tail.starts_with("o4"))
-    {
-        return EndpointBrand::OpenAi;
+    // Strip the outer router label so nous/deepseek/... has the same signature
+    // as deepseek/... and doesn't get identified as a Nous model.
+    let family = model.trim().split_once('/')
+        .filter(|(provider, _)| provider.eq_ignore_ascii_case("nous"))
+        .map_or(model, |(_, model)| model);
+    if (known_provider || !hardware && remote_url.is_some())
+        && let Some(icon) = BrandTextureAtlas::infer_model_only(family) {
+        return match icon {
+            BrandIconKey::Claude => EndpointBrand::Anthropic,
+            BrandIconKey::Gemini => EndpointBrand::Gemini,
+            BrandIconKey::Kimi => EndpointBrand::Kimi,
+            BrandIconKey::DeepSeek => EndpointBrand::DeepSeek,
+            BrandIconKey::Xai => EndpointBrand::Xai,
+            BrandIconKey::Mistral => EndpointBrand::Mistral,
+            BrandIconKey::Nous => EndpointBrand::Nous,
+            BrandIconKey::OpenAi if is_ide_copilot => EndpointBrand::Copilot,
+            BrandIconKey::OpenAi if n.contains("cursor") => EndpointBrand::Model(BrandIconKey::Cursor),
+            BrandIconKey::OpenAi => EndpointBrand::OpenAi,
+            other => EndpointBrand::Model(other),
+        };
     }
 
     // 2. Provider / Node / URL fallback
-    let hay = format!("{n} {u}");
-    if hay.contains("antigravity") {
+    let has = |word: &str| n.contains(word) || u.contains(word);
+    if has("antigravity") {
         return EndpointBrand::Antigravity;
     }
-    if is_ide_copilot || hay.contains("cursor") {
+    if is_ide_copilot {
         return EndpointBrand::Copilot;
     }
-    if hay.contains("kimi") || hay.contains("moonshot") {
+    if has("cursor") {
+        return EndpointBrand::Model(BrandIconKey::Cursor);
+    }
+    if has("kimi") || has("moonshot") {
         return EndpointBrand::Kimi;
     }
-    if hay.contains("anthropic") || hay.contains("claude") {
+    if has("anthropic") || has("claude") {
         return EndpointBrand::Anthropic;
     }
-    if hay.contains("gemini") || hay.contains("google") || hay.contains("generativelanguage.googleapis") {
+    if has("gemini") || has("google") || has("generativelanguage.googleapis") {
         return EndpointBrand::Gemini;
     }
-    if hay.contains("deepseek") {
+    if has("deepseek") {
         return EndpointBrand::DeepSeek;
     }
-    if hay.contains("xai") || hay.contains("x.ai") || hay.contains("grok") {
+    if has("xai") || has("x.ai") || has("grok") {
         return EndpointBrand::Xai;
     }
-    if hay.contains("mistral") {
+    if has("mistral") {
         return EndpointBrand::Mistral;
     }
-    if hay.contains("nous") || hay.contains("hermes") {
+    if has("nous") || has("hermes") {
         return EndpointBrand::Nous;
     }
-    if hay.contains("openrouter") {
+    if has("openrouter") {
         return EndpointBrand::OpenRouter;
     }
-    if hay.contains("openai") || hay.contains("codex") || hay.contains("chatgpt") {
+    if has("openai") || has("codex") || has("chatgpt") {
         return EndpointBrand::OpenAi;
-    }
-    if n == "local"
-        || local_hostname.is_some_and(|h| !h.is_empty() && n == h.trim().to_ascii_lowercase())
-    {
-        return EndpointBrand::LocalGpu;
     }
     if n.contains("colab")
         || n.contains("runpod")
@@ -828,17 +850,41 @@ pub(super) fn peer_capacity(graph: &SwarmGraph, core_key: &str) -> Option<PeerCa
         .filter(|r| !r.phase.is_terminal()
             && SwarmGraph::normalize_orch_key(&r.orchestrator) == core_key)
         .map(|r| r.peer_access);
-    let counts = active.next().flatten().filter(|access| {
+    // Idle cards describe available grants across projects. Active cards
+    // use the narrower scope reported by the current dispatch.
+    let Some(first) = active.next() else {
+        return Some(PeerCapacity(graph.presence.capacity(core_key)));
+    };
+    let counts = first.filter(|access| {
         access.nodes > 0 && access.models > 0 && active.all(|other| other == Some(*access))
     });
     Some(PeerCapacity(counts))
 }
 
-pub(super) fn count_online_nodes(snapshot: Option<&DashboardSnapshot>, connected: bool) -> usize {
-    let Some(snap) = snapshot else {
-        return usize::from(connected);
+/// A connection to the dashboard says nothing about local inference engines.
+/// Prefer primary-model counts from backend probes when available.
+pub(super) fn local_fleet_status(snap: &DashboardSnapshot) -> (bool, &'static str) {
+    let (online, models) = if !snap.backends.is_empty() {
+        (
+            snap.backends.values().any(|b| b.online),
+            snap.backends.values().any(|b| b.online && b.models > 0),
+        )
+    } else if !snap.local_engines.is_empty() {
+        (
+            snap.local_engines.iter().any(|e| e.online),
+            snap.local_engines.iter().any(|e| e.online && !e.models.is_empty()),
+        )
+    } else {
+        return (false, "Unknown");
     };
-    let local = usize::from(connected || snap.backends.values().any(|b| b.online));
+    (online, if !online { "Offline" } else if models { "Ready" } else { "No models" })
+}
+
+pub(super) fn count_online_nodes(snapshot: Option<&DashboardSnapshot>, connected: bool) -> usize {
+    let Some(snap) = snapshot.filter(|_| connected) else {
+        return 0;
+    };
+    let local = usize::from(local_fleet_status(snap).0);
     let remotes = snap.remote_nodes.iter().filter(|n| n.online).count();
     local + remotes
 }
@@ -849,45 +895,43 @@ pub(super) fn lookup_node_health_summary(
     snapshot: Option<&DashboardSnapshot>,
     connected: bool,
 ) -> (String, Color) {
-    if let Some(snap) = snapshot {
-        if is_local_gpu_node(node, snap) {
-            let online = connected || snap.backends.values().any(|b| b.online);
-            let (used, total) = local_gpu_memory_gb(snap);
-            if online && total > 0.0 {
-                return (format!("ONLINE · {used:.0}/{total:.0}G"), DOT_OK);
-            }
-            return (
-                if online { "ONLINE" } else { "OFFLINE" }.to_string(),
-                if online { DOT_OK } else { DOT_IDLE },
-            );
-        }
-        if let Some(rn) = snap
-            .remote_nodes
-            .iter()
-            .find(|r| r.name.eq_ignore_ascii_case(node))
-        {
-            if brand.is_cloud_vendor() || rn.url.trim().to_ascii_lowercase().starts_with("https://")
-            {
-                return ("CLOUD".to_string(), brand.vendor_color().unwrap_or(SEMANTIC_TEAL));
-            }
-            if rn.online {
-                let ping = if rn.latency_ms > 0.0 {
-                    format!("ONLINE · {:.0}ms", rn.latency_ms)
-                } else {
-                    "ONLINE".to_string()
-                };
-                return (ping, DOT_OK);
-            }
-            return ("OFFLINE".to_string(), DOT_BAD);
-        }
+    let Some(snap) = snapshot else {
+        return ("UNKNOWN".to_string(), DOT_IDLE);
+    };
+    if !connected {
+        return ("UNCONFIRMED".to_string(), DOT_WARN);
     }
-    if brand.is_cloud_vendor() {
-        return (
-            "CLOUD".to_string(),
-            brand.vendor_color().unwrap_or(SEMANTIC_TEAL),
-        );
+    if is_local_gpu_node(node, snap) {
+        let (_, status) = local_fleet_status(snap);
+        let (used, total) = local_gpu_memory_gb(snap);
+        return match status {
+            "Ready" if total > 0.0 => (format!("ONLINE · {used:.0}/{total:.0}G"), DOT_OK),
+            "Ready" => ("ONLINE".to_string(), DOT_OK),
+            "No models" => ("ONLINE · NO MODELS".to_string(), DOT_WARN),
+            "Offline" => ("OFFLINE".to_string(), DOT_BAD),
+            _ => ("UNKNOWN".to_string(), DOT_IDLE),
+        };
     }
-    ("LIVE".to_string(), SEMANTIC_TEAL)
+    let Some(rn) = snap.remote_nodes.iter().find(|r| r.name.trim().eq_ignore_ascii_case(node)) else {
+        return ("UNKNOWN".to_string(), DOT_IDLE);
+    };
+    if !rn.online {
+        let color = match rn.health_label() {
+            "Offline" => DOT_BAD,
+            "Unconfirmed" => DOT_WARN,
+            _ => DOT_IDLE,
+        };
+        return (rn.health_label().to_ascii_uppercase(), color);
+    }
+    if rn.models.is_empty() {
+        return ("ONLINE · NO MODELS".to_string(), DOT_WARN);
+    }
+    let ping = if rn.latency_ms > 0.0 {
+        format!("ONLINE · {:.0}ms", rn.latency_ms)
+    } else {
+        "ONLINE".to_string()
+    };
+    (ping, brand.vendor_color().unwrap_or(DOT_OK))
 }
 
 pub(super) fn append_bounded_tail(buf: &mut String, addition: &str, max_bytes: usize) {

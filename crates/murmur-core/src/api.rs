@@ -85,6 +85,13 @@ pub struct WakeLockStatus {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteNodeStatus {
+    /// Completion times of actual model-list checks. Cached reads never advance these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_ms: Option<i64>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
     pub name: String,
     pub url: String,
     #[serde(default)]
@@ -103,6 +110,36 @@ pub struct RemoteNodeStatus {
     pub decode_tps: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl RemoteNodeStatus {
+    pub fn health_label(&self) -> &'static str {
+        if self.online {
+            "Online"
+        } else if self.consecutive_failures >= 2 {
+            "Offline"
+        } else if self.consecutive_failures == 1 || self.error.as_deref() == Some("stale") {
+            "Unconfirmed"
+        } else {
+            "Unknown"
+        }
+    }
+
+    pub fn last_success_label(&self, now_ms: i64) -> String {
+        let Some(at) = self.last_success_ms else {
+            return "No recorded success".into();
+        };
+        if at > now_ms {
+            return "Check time unavailable".into();
+        }
+        let seconds = now_ms.saturating_sub(at) / 1000;
+        let age = match seconds {
+            0..60 => format!("{seconds}s"),
+            60..3600 => format!("{}m", seconds / 60),
+            _ => format!("{}h", seconds / 3600),
+        };
+        format!("Last success {age} ago")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

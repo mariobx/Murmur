@@ -3,6 +3,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use axum::http::StatusCode;
+use murmur_core::swarm::LendingSnapshot;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, Response};
@@ -173,14 +175,20 @@ impl Local {
             }
             Some((discover(&path)?, canonical))
         }).await.ok()??;
+        Self::authenticated(info, Some(&canonical))
+    }
+
+    fn authenticated(info: Discovery, folder: Option<&Path>) -> Option<Self> {
         let mut auth = HeaderValue::from_str(&format!("Bearer {}", info.key)).ok()?;
         auth.set_sensitive(true);
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, auth);
-        let encoded = utf8_percent_encode(canonical.to_str()?, NON_ALPHANUMERIC).to_string();
-        let mut local_path = HeaderValue::from_str(&encoded).ok()?;
-        local_path.set_sensitive(true);
-        headers.insert("x-thisbe-folder", local_path);
+        if let Some(folder) = folder {
+            let encoded = utf8_percent_encode(folder.to_str()?, NON_ALPHANUMERIC).to_string();
+            let mut local_path = HeaderValue::from_str(&encoded).ok()?;
+            local_path.set_sensitive(true);
+            headers.insert("x-thisbe-folder", local_path);
+        }
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -241,6 +249,43 @@ impl Local {
     }
 }
 
+/// The local owner's grants are independent of the current project directory.
+/// Distinguish withdrawal of the service from a temporary failure to read it.
+pub(crate) async fn lending() -> Result<LendingSnapshot, StatusCode> {
+    lending_at(discovery_path().ok_or(StatusCode::SERVICE_UNAVAILABLE)?).await
+}
+
+async fn lending_at(path: PathBuf) -> Result<LendingSnapshot, StatusCode> {
+    const FAILED: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+    let info = tokio::task::spawn_blocking(move || {
+        if path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(None);
+        }
+        discover(&path).map(Some).ok_or(FAILED)
+    }).await.map_err(|_| FAILED)??;
+    let Some(info) = info else { return Ok(LendingSnapshot::default()) };
+    let local = Local::authenticated(info, None).ok_or(FAILED)?;
+    let response = local.client.get(format!("{}/v1/lending", local.url))
+        .timeout(Duration::from_secs(2)).send().await.map_err(|_| FAILED)?;
+    match response.status() {
+        StatusCode::NOT_FOUND => return Err(StatusCode::NOT_FOUND),
+        StatusCode::OK => {}
+        _ => return Err(FAILED),
+    }
+    // Serialize only the typed projection, never the local service's headers,
+    // error text, or unrecognized fields.
+    let mut snapshot: LendingSnapshot = json(response, 1024 * 1024).await.ok_or(FAILED)?;
+    snapshot.peers.retain_mut(|peer| {
+        peer.grants.retain(|grant| {
+            label(&grant.project) && grant.project.chars().count() <= 40
+                && label(&grant.model) && grant.model.chars().count() <= 120
+        });
+        !peer.grants.is_empty() && label(&peer.person) && peer.person.chars().count() <= 64
+            && peer.connected_at > 0 && peer.connected_at <= peer.last_seen
+    });
+    Ok(snapshot)
+}
+
 fn request_body(model: &str, payload: &Value) -> Result<Value, String> {
     let mut body = serde_json::json!({});
     let messages = payload["messages"].as_array().ok_or("Thisbe requires messages.")?;
@@ -281,7 +326,6 @@ pub(crate) async fn send(folder: &Path, target: &PeerModel, payload: &Value, aut
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::StatusCode;
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::{Json, Router};
@@ -350,6 +394,53 @@ mod tests {
         assert_eq!(forwarded["frequency_penalty"], 0.7);
         assert_eq!(forwarded["presence_penalty"], 0.4);
         assert!(forwarded.get("extra").is_none());
+    }
+
+    #[tokio::test]
+    async fn lending_reads_only_grants_from_the_authenticated_owner_service() {
+        let app = Router::new().route("/v1/lending", get(|headers: HeaderMap| async move {
+            assert_eq!(headers[AUTHORIZATION], "Bearer fixture-only");
+            assert!(!headers.contains_key("x-thisbe-folder"));
+            Json(json!({"key":"omit", "peers":[
+                {"person":"Alex", "connected_at":10, "last_seen":20, "machine":"omit", "grants":[
+                    {"project":"work", "model":"local/one", "state":"ready", "extra":"omit"},
+                    {"project":"work", "model":"", "state":"paused"}
+                ]},
+                {"person":"No grants", "connected_at":10, "last_seen":20, "grants":[]}
+            ]}))
+        }));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let info = file(&format!("http://{}", tcp.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(tcp, app).await });
+        let snapshot = lending_at(info.path().into()).await.unwrap();
+        assert_eq!(serde_json::to_value(snapshot).unwrap(), json!({"peers":[
+            {"person":"Alex", "connected_at":10, "last_seen":20, "grants":[
+                {"project":"work", "model":"local/one", "state":"ready"}
+            ]}
+        ]}));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn lending_distinguishes_missing_discovery_old_services_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(lending_at(dir.path().join("models.json")).await.unwrap(), LendingSnapshot::default());
+        let failure = Err(StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(lending_at(dir.path().into()).await, failure);
+        for (status, expected) in [
+            (StatusCode::NOT_FOUND, Err(StatusCode::NOT_FOUND)),
+            (StatusCode::UNAUTHORIZED, failure.clone()),
+            (StatusCode::OK, failure),
+        ] {
+            let app = Router::new().route("/v1/lending", get(move || async move {
+                (status, "unexpected upstream text")
+            }));
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let info = file(&format!("http://{}", tcp.local_addr().unwrap()));
+            let server = tokio::spawn(async move { axum::serve(tcp, app).await });
+            assert_eq!(lending_at(info.path().into()).await, expected);
+            server.abort();
+        }
     }
 
     #[tokio::test]

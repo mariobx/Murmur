@@ -755,6 +755,17 @@ impl SwarmCanvasState {
             }
         }
 
+        if live.lending.is_none() && !self.live_graph.presence.connected.is_empty() && self.mode == SwarmMode::Live {
+            if matches!(&self.selection, Some(SwarmSelection::Core(key)) if self.live_graph.presence.peer(key).is_some()) {
+                self.selection = None;
+                self.last_drawn_selection = None;
+            }
+            if self.focused_core_key.as_ref().is_some_and(|k| self.live_graph.presence.peer(k).is_some()) {
+                self.focused_core_key = None;
+            }
+        }
+        self.live_graph.sync_lending(live, chrono::Utc::now().timestamp().max(0) as u64);
+
         // Sync Replay schedule when fresh spans arrive from SQLite
         if live.swarm_replay_gen != self.replay.last_replay_gen {
             self.replay.last_replay_gen = live.swarm_replay_gen;
@@ -1961,6 +1972,27 @@ impl SwarmCanvasState {
 // Public Entry Point
 // ---------------------------------------------------------------------------
 
+pub(super) fn inspector_width(width: f32, chat: bool) -> f32 {
+    let preferred = if chat {
+        (width * 0.39).clamp(336.0, 464.0)
+    } else {
+        (width * 0.34).clamp(310.0, 392.0)
+    };
+    preferred.min((width - 280.0).max(0.0))
+}
+
+#[test]
+fn chat_width_preserves_the_canvas_and_the_overview() {
+    assert_eq!(inspector_width(1280.0, true), 464.0);
+    assert_eq!(inspector_width(1280.0, false), 392.0);
+    assert_eq!(inspector_width(800.0, true), 336.0);
+    for w in [0.0, 250.0, 540.0, 565.0, 640.0, 960.0, 1440.0] {
+        let chat = inspector_width(w, true);
+        assert!(chat >= inspector_width(w, false));
+        assert!((0.0..=(w - 280.0).max(0.0)).contains(&chat));
+    }
+}
+
 /// Renders the full-viewport 60fps Liquid Glass Swarm canvas (`Order::Content`)
 /// with brand emblems, refracting braided conduits, context-anchored Tool/Verify sparks,
 /// floating top HUD (`Live | Replay`), bottom Quick-Timelapse Scrubber in Replay mode,
@@ -1992,9 +2024,10 @@ pub fn show_swarm_fullscreen(
         vec2((area.width() - inset_x * 2.0).max(260.0), hud_h),
     );
 
-    let inspector_w = (area.width() * 0.34)
-        .clamp(310.0, 392.0)
-        .min((area.width() - 280.0).max(0.0));
+    let chat_open = state.chat.open && state.mode == SwarmMode::Live
+        && matches!(state.selection.as_ref().or(state.last_drawn_selection.as_ref()),
+            Some(SwarmSelection::Core(key)) if !murmur_core::swarm::is_thisbe_peer(key));
+    let inspector_w = inspector_width(area.width(), chat_open);
     let can_show_inspector = inspector_w >= 260.0;
 
     let needs_fast_repaint = state.tick(dt, live.snapshot.as_ref());

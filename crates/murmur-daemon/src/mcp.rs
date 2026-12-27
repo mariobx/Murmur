@@ -954,6 +954,9 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value, local: bool) 
                 let mut entry = json!({
                     "name": n.name,
                     "online": n.online,
+                    "health": n.health_label(),
+                    "last_success_ms": n.last_success_ms,
+                    "checked_at_ms": n.checked_at_ms,
                     "ephemeral": n.ephemeral,
                     "latency_ms": n.latency_ms,
                     "active_requests": n.active_requests,
@@ -972,6 +975,9 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value, local: bool) 
                     "name": n.name,
                     "url": n.url,
                     "online": n.online,
+                    "health": n.health_label(),
+                    "last_success_ms": n.last_success_ms,
+                    "checked_at_ms": n.checked_at_ms,
                     "ephemeral": n.ephemeral,
                     "latency_ms": n.latency_ms,
                     "models": n.models,
@@ -2460,6 +2466,7 @@ mod tests {
             ],
             models: Vec::new(),
             remote_nodes: vec![RemoteNodeStatus {
+                checked_at_ms: None, last_success_ms: None, consecutive_failures: 0,
                 name: "colab".to_string(),
                 url: "http://10.0.0.1:8080".to_string(),
                 ephemeral: false,

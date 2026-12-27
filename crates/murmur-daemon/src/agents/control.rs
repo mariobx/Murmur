@@ -448,7 +448,7 @@ async fn guard(State(state): State<Arc<DaemonState>>, request: Request, next: Ne
 
 /// Accepts Murmur's own page and programs that are not browsers. The guard in front of every
 /// route is looser: it allows pages from other local servers and from `allowed_origins`.
-fn check_page(method: &Method, headers: &HeaderMap) -> Result<(), &'static str> {
+pub(crate) fn check_page(method: &Method, headers: &HeaderMap) -> Result<(), &'static str> {
     let single = |name: HeaderName| {
         let mut values = headers.get_all(name).iter();
         match (values.next(), values.next()) {

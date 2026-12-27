@@ -325,8 +325,8 @@ pub(super) fn draw_core_inspector_body(
         agg
     };
 
-    let (status_lbl, status_col, is_active) = orchestrator_status_presentation(
-        if peer.is_some() { "idle" } else { &orch.status },
+    let (status_lbl, status_col, is_active) = graph.core_status(
+        &resolved_key, &orch.status,
         core_agg.active_routes,
         mode,
         replay_playing,
@@ -571,6 +571,10 @@ pub(super) fn draw_core_inspector_body(
             );
         }
     });
+
+    if let Some(contact) = graph.presence.peer(&resolved_key) {
+        presence::draw_peer_access(ui, &graph.presence, contact, &core_runs);
+    }
 
     // 4 Compact Liquid Glass KPI Tiles
     ui.space(12.0);
@@ -2391,7 +2395,7 @@ pub(super) fn draw_brand_emblem(
                 Color::WHITE,
             );
         }
-        EndpointBrand::Generic => {
+        EndpointBrand::Generic | EndpointBrand::Model(_) => {
             if let Some(lay) = monogram {
                 p.text_centered(med_rect, lay, fg, 1.0);
             } else {

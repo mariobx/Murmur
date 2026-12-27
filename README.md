@@ -166,7 +166,11 @@ Turn on **Models → Agent Control**, select a project node in **Swarm**, then o
 - **Claude Code** lists open chats with `claude agents --json` and shows recent messages read-only when the installed adapter includes Claude Agent SDK 0.3.355 or newer. **OpenCode** lists running sessions when `MURMUR_OPENCODE_ADDR` points to an existing loopback server. Discovery is read-only.
 - Other clients can report activity through native hooks or ACP. Where live access is unavailable, use the original client for that conversation.
 
-Swarm Chat renders user and agent messages with rust-glass, including lists, tables and fenced code with a **Copy** button. Hover over a web link to see its destination and click to open it. Tool details and approval prompts stay literal.
+Swarm Chat renders user and agent messages with rust-glass, including lists, tables and fenced code with a **Copy** button. Hover over a web link to see its destination and click to open it. Tool details and approval prompts stay literal. Chat expands the inspector on wider screens. Select text to copy the rendered prose, or choose **Copy** on a message for its original Markdown.
+
+Swarm mixes action colors with the worker’s provider colors on cards, connections and sparks. Local engines keep their assigned hardware colors. New output moves a highlight around the card from its connection. It settles when output stops. An amber notch marks a pending ACP permission request.
+
+Fleet availability comes from model-list checks. A missed check removes a node from the online count and shows **Unconfirmed**. A second failure shows **Offline**. Hover for the last success. A valid empty catalog means the service answered with no usable models. A model listing alone cannot establish that inference will succeed.
 
 **Example setup for Claude Code**
 

@@ -8,7 +8,7 @@ use crate::client::LiveDataState;
 use crate::theme::{
     BG_ACTIVE, BG_ELEVATED, BORDER_STRONG, BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_OK,
     SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_glass_card_frame,
-    truncate_chars,
+    remote_health_color, remote_probe_tip, truncate_chars,
 };
 
 struct FleetNodePill {
@@ -102,20 +102,18 @@ pub fn draw_fleet_strip(
     // 2. Remote, cloud BYOK & ephemeral nodes (config.toml + optional dynamic nodes.json)
     if let Some(snap) = snapshot {
         for rn in &snap.remote_nodes {
-            let dot_color = if rn.online {
-                DOT_OK
-            } else if rn.ephemeral {
-                DOT_IDLE
-            } else {
-                DOT_BAD
-            };
+            let dot_color = remote_health_color(rn);
             let kind_badge = if rn.ephemeral { "EPHEMERAL" } else { "REMOTE" };
             let metrics = if rn.online {
                 let mut parts = Vec::new();
                 if rn.latency_ms > 0.0 {
                     parts.push(format!("{:.0}ms", rn.latency_ms));
                 }
-                parts.push(format!("{}m", rn.models.len()));
+                if rn.models.is_empty() {
+                    parts.push("0 models".to_owned());
+                } else {
+                    parts.push(format!("{}m", rn.models.len()));
+                }
                 if rn.active_requests > 0 {
                     parts.push(format!("{} live", rn.active_requests));
                 }
@@ -123,10 +121,8 @@ pub fn draw_fleet_strip(
                     parts.push(format!("{:.1} t/s", rn.decode_tps));
                 }
                 parts.join(" · ")
-            } else if rn.ephemeral {
-                "IDLE".to_string()
             } else {
-                "OFFLINE".to_string()
+                rn.health_label().to_owned()
             };
             pills.push(FleetNodePill {
                 filter_key: rn.name.clone(),
@@ -244,6 +240,12 @@ pub fn draw_fleet_strip(
                 **filter_slot = Some(mp.pill.filter_key.clone());
             }
             changed = true;
+        }
+
+        if resp.hovered && idx > 0
+            && let Some(node) = snapshot.and_then(|s| s.remote_nodes.get(idx - 1))
+        {
+            let _ = resp.on_hover_text(ui, &remote_probe_tip(node));
         }
 
         let is_active = mp.pill.active_streams > 0;

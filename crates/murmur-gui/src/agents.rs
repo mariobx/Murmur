@@ -11,7 +11,6 @@ use murmur_core::SecretString;
 use reqwest::{Method, StatusCode};
 use rust_glass::Waker;
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
 mod live;
@@ -153,6 +152,9 @@ pub struct AgentView {
     pub working: bool,
     /// It waits for the user to answer.
     pub waiting: bool,
+    /// A permission prompt, distinct from a question that also sets waiting.
+    pub permission_pending: bool,
+    pub permission_answered: Option<web_time::Instant>,
     pub ended: bool,
     pub sending: bool,
     /// An answer to a request is on its way.
@@ -191,6 +193,12 @@ pub struct SlashCommand {
 }
 
 #[derive(Deserialize)]
+struct WaitingEvent {
+    #[serde(rename = "type", default)]
+    kind: String,
+}
+
+#[derive(Deserialize)]
 struct Listed {
     account: Option<String>,
     #[serde(default)]
@@ -201,7 +209,7 @@ struct Listed {
     node: String,
     folder: String,
     working: bool,
-    waiting: Vec<IgnoredAny>,
+    waiting: Vec<WaitingEvent>,
     #[serde(default)]
     approve_all: bool,
     #[serde(default)]
@@ -240,6 +248,7 @@ impl AgentsState {
                     working: new.working,
                     approve_all: new.approve_all,
                     waiting: !new.waiting.is_empty(),
+                    permission_pending: new.waiting.iter().any(|e| e.kind == "permission"),
                     allowed: allowed.collect(),
                     ended: new.ended,
                     ..known.map(|at| old.swap_remove(at)).unwrap_or_default()
@@ -297,6 +306,7 @@ impl AgentView {
             "thought" => self.say(text(), ChatLine::Thought),
             "tool" => self.add_tool(data),
             "permission" => {
+                self.permission_pending = true;
                 self.ask(data, describe(&data["call"]), Request::permission(data));
             }
             "question" => {
@@ -306,6 +316,8 @@ impl AgentView {
             "settled" => {
                 self.settle(data["id"].as_u64(), &data["answer"]);
                 self.waiting = self.chat.iter().any(|line| line.is_open());
+                self.permission_pending = self.chat.iter().any(|line| matches!(&**line,
+                    ChatLine::Asks { request: Request::Permission { .. }, outcome: None, .. }));
             }
             "auto_approved" => {
                 let why = if self.approve_all { "Approved without asking" } else { "Allowed by you before" };
@@ -322,6 +334,7 @@ impl AgentView {
             }
             "ended" => {
                 (self.working, self.waiting) = (false, false);
+                self.permission_pending = false;
                 self.settle(None, &Value::Null);
                 self.note(match data["error"].as_str() {
                     Some(error) => format!("The agent stopped: {error}"),
@@ -644,6 +657,15 @@ impl Session {
             AgentCommand::Choose { id, request, option, for_agent } => {
                 let answer = json!({ "option": option, "for_agent": for_agent });
                 let answered = self.answer(&id, format!("permissions/{request}"), answer).await;
+                // Only a successful user action here can flash the card. Replayed
+                // history, cancellation and automated decisions cannot trigger it.
+                if answered.is_ok() {
+                    self.update(|agents| {
+                        if let Some(agent) = agents.agent(&id) {
+                            agent.permission_answered = Some(web_time::Instant::now());
+                        }
+                    });
+                }
                 if for_agent {
                     let _ = self.refresh().await;
                 }
@@ -837,8 +859,12 @@ mod tests {
             line => panic!("{line:?}"),
         };
         let agent = after(json!([ask, other]));
+        assert!(agent.permission_pending);
+        let question = after(json!([{"type":"question","data":{"id":4,"message":"Pick a file"}}]));
+        assert!(question.waiting && !question.permission_pending);
         assert_eq!((outcome(&agent), agent.waiting), (None, true));
         let agent = after(json!([ask, settled]));
+        assert!(!agent.permission_pending && agent.permission_answered.is_none());
         assert_eq!((outcome(&agent), agent.waiting), (Some("Refused"), false));
 
         let approved = json!({ "type": "settled", "data": { "id": 3, "answer": "yes" } });

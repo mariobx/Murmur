@@ -26,7 +26,8 @@ use crate::theme::{
     AccentPreset, BG_ACTIVE, BG_BLACK, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG,
     BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_LIVE, DOT_OK, DOT_WARN, SEMANTIC_AMBER, SEMANTIC_PURPLE,
     SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, backend_short_label,
-    draw_glass_card_frame, draw_rfc_pill, draw_rfc_pill_at, format_gb, truncate_chars,
+    draw_glass_card_frame, draw_rfc_pill, draw_rfc_pill_at, format_gb, remote_health_color,
+    remote_probe_summary, remote_probe_tip, truncate_chars,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -188,7 +189,7 @@ pub fn show_models_tab(
                     })
                 {
                     catalog_models.push(UnifiedModelInfo {
-                        id: format!("{} / (no active model)", rn.name),
+                        id: format!("{} / (no model listed)", rn.name),
                         object: "model".to_string(),
                         created: snap.ts_epoch as i64,
                         owned_by: BackendKind::Remote,
@@ -200,7 +201,7 @@ pub fn show_models_tab(
                         folder: None,
                         size_gb: 0.0,
                         aliases: Vec::new(),
-                        description: format!("Ephemeral remote node ({}) · idle", rn.url),
+                        description: rn.last_success_label(chrono::Utc::now().timestamp_millis()),
                         model_type: ModelType::Chat,
                         node: Some(rn.name.clone()),
                         ephemeral: true,
@@ -269,12 +270,12 @@ pub fn show_models_tab(
         });
 
         let total_w = ui.available_width();
-        let col_name = total_w * 0.34;
         let col_backend = total_w * 0.13;
         let col_size = total_w * 0.11;
         let col_fit = total_w * 0.18;
-        let col_status = total_w * 0.12;
-        let col_action = (total_w - col_name - col_backend - col_size - col_fit - col_status).max(82.0);
+        let col_status = (total_w * 0.12).max(106.0);
+        let col_action = (total_w * 0.12).max(82.0);
+        let col_name = (total_w - col_backend - col_size - col_fit - col_status - col_action).max(80.0);
 
         // Sortable header bar
         let hdr_rect = ui.allocate(vec2(total_w, 26.0));
@@ -348,8 +349,14 @@ pub fn show_models_tab(
                 let badge_st = TextStyle::new(10.5).weight(Weight::Medium).mono();
 
                 let is_remote = model.backend == BackendKind::Remote;
-                let is_idle_ephemeral =
-                    is_remote && model.ephemeral && !model.online.unwrap_or(model.backend_online);
+                let remote = model.node.as_deref().and_then(|name| {
+                    snapshot?.remote_nodes.iter().find(|rn| rn.name.eq_ignore_ascii_case(name))
+                });
+                let remote_online = remote.map_or(model.online.unwrap_or(model.backend_online), |rn| rn.online);
+                let remote_unavailable = is_remote && !remote_online;
+                if resp.hovered && let Some(rn) = remote {
+                    let _ = resp.on_hover_text(ui, &remote_probe_tip(rn));
+                }
                 let name_txt = truncate_chars(&model.id, 34);
                 let meta_txt = if !model.aliases.is_empty() {
                     truncate_chars(&format!("aliases: {}", model.aliases.join(", ")), 42)
@@ -396,12 +403,11 @@ pub fn show_models_tab(
                     fit_status.to_string()
                 };
                 let state_txt = if is_remote {
-                    if model.online.unwrap_or(model.backend_online) {
-                        "ONLINE"
-                    } else if model.ephemeral {
-                        "IDLE"
-                    } else {
-                        "OFFLINE"
+                    match remote {
+                        Some(rn) if rn.online && rn.models.is_empty() => "No models",
+                        Some(rn) => rn.health_label(),
+                        None if remote_online => "Online",
+                        None => "Unknown",
                     }
                 } else if model.loaded {
                     "LOADED"
@@ -424,7 +430,7 @@ pub fn show_models_tab(
                 };
                 let state_lay = ui.layout_text(state_txt, &badge_st);
 
-                let (f_dot, f_strong) = if is_idle_ephemeral {
+                let (f_dot, f_strong) = if remote_unavailable {
                     (DOT_IDLE, false)
                 } else if is_remote {
                     (SEMANTIC_TEAL, false)
@@ -438,13 +444,9 @@ pub fn show_models_tab(
                     }
                 };
                 let (s_dot, s_strong) = if is_remote {
-                    if model.online.unwrap_or(model.backend_online) {
-                        (DOT_OK, true)
-                    } else if model.ephemeral {
-                        (DOT_IDLE, false)
-                    } else {
-                        (DOT_BAD, false)
-                    }
+                    let dot = remote.map(remote_health_color)
+                        .unwrap_or(if remote_online { DOT_OK } else { DOT_IDLE });
+                    (dot, dot == DOT_OK)
                 } else if model.loaded {
                     (DOT_LIVE, true)
                 } else if model.available {
@@ -473,7 +475,7 @@ pub fn show_models_tab(
                     let x0 = row_rect.min.x;
                     let cy = row_rect.center().y;
                     let text_x = if let Some(img) = model_brand_img {
-                        let rim = if is_idle_ephemeral {
+                        let rim = if remote_unavailable {
                             DOT_IDLE
                         } else if is_remote {
                             SEMANTIC_TEAL
@@ -496,7 +498,7 @@ pub fn show_models_tab(
                         p.text(
                             vec2(text_x, row_rect.min.y + 8.0),
                             &name_lay,
-                            if is_idle_ephemeral {
+                            if remote_unavailable {
                                 TEXT_SECONDARY
                             } else {
                                 TEXT_PRIMARY
@@ -528,7 +530,7 @@ pub fn show_models_tab(
                         &mut p,
                         b_rect,
                         &b_lay,
-                        if is_idle_ephemeral {
+                        if remote_unavailable {
                             Some(DOT_IDLE)
                         } else if is_remote {
                             Some(SEMANTIC_TEAL)
@@ -573,10 +575,8 @@ pub fn show_models_tab(
                     vec2(act_w, 26.0),
                 );
                 ui.in_rect(("cat_act", idx), act_rect, |ui| {
-                    if is_idle_ephemeral {
-                        rfc_action_button(ui, "Idle", Some(DOT_IDLE), act_w, false, false);
-                    } else if is_remote {
-                        rfc_action_button(ui, "Remote", Some(SEMANTIC_TEAL), act_w, false, false);
+                    if is_remote {
+                        rfc_action_button(ui, "Remote", Some(s_dot), act_w, false, false);
                     } else if model.loaded {
                         if rfc_action_button(ui, "Unload", Some(DOT_BAD), act_w, true, false) {
                             pending_cmds.push(ClientCommand::UnloadModel {
@@ -1013,6 +1013,9 @@ fn draw_remote_nodes_section(
                     ephemeral: rn.ephemeral,
                     dynamic: *is_dynamic,
                     online: false,
+                    checked_at_ms: None,
+                    last_success_ms: None,
+                    consecutive_failures: 0,
                     latency_ms: 0.0,
                     models: Vec::new(),
                     active_requests: 0,
@@ -1128,27 +1131,22 @@ fn draw_remote_nodes_section(
                     RemoteProtocol::OpenAi => None,
                 };
 
-                let url_max_chars = ((row_r.width() * 0.50) / 6.3) as usize;
-                let url_short = truncate_chars(&rn.url, url_max_chars.clamp(20, 46));
-                let url_lay = ui.layout_text(&url_short, &sub_st);
-                let models_summary = if rn.online && !rn.models.is_empty() {
-                    if rn.models.len() == 1 {
-                        format!("serving {}", truncate_chars(&rn.models[0], 26))
-                    } else {
-                        format!(
-                            "serving {} (+{})",
-                            truncate_chars(&rn.models[0], 18),
-                            rn.models.len() - 1
-                        )
-                    }
-                } else if !rn.online && rn.ephemeral {
-                    "idle · offline is normal".to_string()
-                } else if rn.online {
-                    "connected · 0 models".to_string()
-                } else {
-                    "unreachable".to_string()
+                let summary = remote_probe_summary(rn, chrono::Utc::now().timestamp_millis());
+                let summary_lay = ui.layout_text(&summary, &sub_st);
+                let url_chars = ((row_r.width() - summary_lay.size.x - 40.0) / 6.4) as usize;
+                let url_lay = ui.layout_text(&truncate_chars(&rn.url, url_chars.min(46)), &sub_st);
+                let hover_area = Rect {
+                    min: row_r.min,
+                    max: vec2(row_r.max.x - remove_reserve, row_r.max.y),
                 };
-                let models_lay = ui.layout_text(&models_summary, &sub_st);
+                let hover = ui.interact(ui.make_id(("remote_health", idx)), hover_area, Sense::Hover);
+                if hover.hovered {
+                    let mut tip = remote_probe_tip(rn);
+                    if rn.online && let Some(first) = rn.models.first() {
+                        tip.push_str(&format!("\n{}", truncate_chars(first, 64)));
+                    }
+                    let _ = hover.on_hover_text(ui, &tip);
+                }
 
                 {
                     let mut p = ui.painter();
@@ -1216,25 +1214,20 @@ fn draw_remote_nodes_section(
                         status_strong,
                     );
 
-                    // Line 2: URL left + served model(s) right (guarded against overlap)
-                    p.text(
-                        vec2(row_r.min.x + 19.0, line2_y - url_lay.size.y * 0.5),
-                        &url_lay,
-                        TEXT_MUTED,
-                    );
-                    let max_models_w = (row_r.max.x - (row_r.min.x + 19.0 + url_lay.size.x + 12.0))
-                        .max(0.0);
-                    if models_lay.size.x <= max_models_w {
+                    // Prefer the last confirmed check over the URL on narrow cards.
+                    let summary_x = row_r.max.x - summary_lay.size.x;
+                    if url_chars >= 8 && row_r.min.x + 30.0 + url_lay.size.x <= summary_x {
                         p.text(
-                            vec2(row_r.max.x - models_lay.size.x, line2_y - models_lay.size.y * 0.5),
-                            &models_lay,
-                            if rn.online && !rn.models.is_empty() {
-                                TEXT_SECONDARY
-                            } else {
-                                TEXT_MUTED
-                            },
+                            vec2(row_r.min.x + 19.0, line2_y - url_lay.size.y * 0.5),
+                            &url_lay,
+                            TEXT_MUTED,
                         );
                     }
+                    p.text(
+                        vec2(summary_x.max(row_r.min.x + 19.0), line2_y - summary_lay.size.y * 0.5),
+                        &summary_lay,
+                        TEXT_SECONDARY,
+                    );
                 }
 
                 if can_remove {
@@ -2708,23 +2701,15 @@ fn rfc_action_button(
 }
 
 fn format_remote_node_status(rn: &RemoteNodeStatus) -> (String, Color, bool) {
+    let mut label = rn.health_label().to_owned();
     if rn.online {
-        let mut parts = vec!["ONLINE".to_string()];
-        if rn.latency_ms > 0.0 {
-            parts.push(format!("{:.0}ms", rn.latency_ms));
+        if rn.latency_ms.is_finite() && rn.latency_ms > 0.0 {
+            label.push_str(&format!(" · {:.0}ms", rn.latency_ms));
         }
         let n = rn.models.len();
-        if n == 1 {
-            parts.push("1 model".to_string());
-        } else if n > 1 {
-            parts.push(format!("{n} models"));
-        }
-        (parts.join(" · "), DOT_OK, true)
-    } else if rn.ephemeral {
-        ("OFFLINE (ephemeral)".to_string(), DOT_IDLE, false)
-    } else {
-        ("OFFLINE".to_string(), DOT_BAD, false)
+        label.push_str(&format!(" · {n} model{}", if n == 1 { "" } else { "s" }));
     }
+    (label, remote_health_color(rn), rn.online && !rn.models.is_empty())
 }
 
 fn fit_rank(status: MemoryFitStatus) -> u8 {
@@ -2742,6 +2727,27 @@ mod tests {
     use rust_glass::input::Event;
 
     use super::*;
+
+    #[test]
+    fn ephemeral_health_requires_an_actual_check_and_models() {
+        let mut node: RemoteNodeStatus = serde_json::from_value(serde_json::json!({
+            "name": "box", "url": "http://example.invalid", "ephemeral": true, "online": false,
+        })).unwrap();
+        assert_eq!(format_remote_node_status(&node), ("Unknown".into(), DOT_IDLE, false));
+        node.checked_at_ms = Some(9_000);
+        node.last_success_ms = Some(5_000);
+        node.consecutive_failures = 1;
+        assert_eq!(format_remote_node_status(&node), ("Unconfirmed".into(), DOT_WARN, false));
+        assert_eq!(remote_probe_summary(&node, 10_000), "Last success 5s ago · 1 failed check");
+        node.consecutive_failures = 2;
+        assert_eq!(format_remote_node_status(&node), ("Offline".into(), DOT_BAD, false));
+        assert!(remote_probe_summary(&node, 10_000).contains("2 failed checks"));
+        node.online = true;
+        node.consecutive_failures = 0;
+        assert_eq!(format_remote_node_status(&node), ("Online · 0 models".into(), DOT_WARN, false));
+        node.models.push("model".into());
+        assert_eq!(format_remote_node_status(&node), ("Online · 1 model".into(), DOT_OK, true));
+    }
 
     #[test]
     fn activity_setup_targets_native_routes_and_preserves_other_integrations() {

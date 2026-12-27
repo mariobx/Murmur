@@ -59,6 +59,8 @@ pub struct NodeTarget {
 #[derive(Debug, Clone)]
 pub struct LiveDataState {
     pub snapshot: Option<DashboardSnapshot>,
+    pub snapshot_received: Option<Instant>,
+    pub fleet_recovery: HashMap<String, Instant>,
     pub history: Vec<HistoryBucket>,
     pub current_window: String,
     pub benchmarks: Vec<BenchmarkRecord>,
@@ -99,6 +101,9 @@ pub struct LiveDataState {
     pub swarm_last_seq: u64,
     /// Active peer daemon names whose WebSockets are currently aggregated into the Swarm.
     pub swarm_connected_peers: Vec<String>,
+    /// Owner-only data. None means a legacy or unauthenticated daemon.
+    pub lending: Option<Arc<murmur_core::swarm::LendingSnapshot>>,
+    pub lending_interrupted: bool,
     /// Chronologically ascending historical trace spans loaded for Swarm timelapse replay.
     pub swarm_replay_spans: Vec<LlmSpanSummary>,
     /// Whether a Swarm timelapse replay trace fetch is currently in flight.
@@ -146,6 +151,8 @@ impl Default for LiveDataState {
     fn default() -> Self {
         Self {
             snapshot: None,
+            snapshot_received: None,
+            fleet_recovery: HashMap::new(),
             history: Vec::new(),
             current_window: "15m".to_string(),
             benchmarks: Vec::new(),
@@ -177,6 +184,8 @@ impl Default for LiveDataState {
             swarm_events: VecDeque::new(),
             swarm_last_seq: 0,
             swarm_connected_peers: Vec::new(),
+            lending: None,
+            lending_interrupted: false,
             swarm_replay_spans: Vec::new(),
             swarm_replay_loading: false,
             swarm_replay_gen: 0,
@@ -200,6 +209,71 @@ impl Default for LiveDataState {
             tasks_global_paused: false,
             task_action_msg: None,
             agents: AgentsState::default(),
+        }
+    }
+}
+
+impl LiveDataState {
+    fn update_snapshot(&mut self, snapshot: DashboardSnapshot, now: Instant) {
+        if self.connected && self.snapshot_received.is_some_and(|at|
+            now.saturating_duration_since(at) < Duration::from_secs(10))
+            && let Some(previous) = &self.snapshot
+        {
+            self.fleet_recovery.retain(|name, at| {
+                now.saturating_duration_since(*at) < Duration::from_millis(700)
+                    && snapshot.remote_nodes.iter().any(|node| {
+                        node.online && node.name.eq_ignore_ascii_case(name)
+                            && previous.remote_nodes.iter().any(|old| {
+                                old.online && old.name.eq_ignore_ascii_case(name) && old.url == node.url
+                            })
+                    })
+            });
+            for node in snapshot.remote_nodes.iter().filter(|n| n.online) {
+                let Some(success) = node.last_success_ms else { continue };
+                if node.checked_at_ms == Some(success) && previous.remote_nodes.iter().any(|old|
+                    !old.online && old.consecutive_failures > 0
+                    && old.name.eq_ignore_ascii_case(&node.name) && old.url == node.url
+                    && old.checked_at_ms.is_some_and(|at| at < success))
+                {
+                    self.fleet_recovery.insert(node.name.to_ascii_lowercase(), now);
+                }
+            }
+        } else {
+            self.fleet_recovery.clear();
+        }
+        self.snapshot_received = Some(now);
+        self.snapshot = Some(snapshot);
+    }
+
+    /// A one-second dashboard stream can stall without closing its socket.
+    /// Expire only the display copy, using local monotonic time for remote daemons.
+    fn check_freshness(&mut self, now: Instant) {
+        if self.connected && self.snapshot_received.is_some_and(|at|
+            now.saturating_duration_since(at) < Duration::from_secs(10))
+        {
+            return;
+        }
+        self.connected = false;
+        self.fleet_recovery.clear();
+        let Some(snap) = self.snapshot.as_mut() else { return };
+        for node in &mut snap.remote_nodes {
+            if node.online {
+                node.online = false;
+                node.error = Some("stale".into());
+                node.active_requests = 0;
+                node.decode_tps = 0.0;
+            }
+        }
+        for backend in snap.backends.values_mut() {
+            backend.online = false;
+        }
+        for engine in &mut snap.local_engines {
+            engine.online = false;
+        }
+        for model in &mut snap.models {
+            model.online = Some(false);
+            model.available = false;
+            model.backend_online = false;
         }
     }
 }
@@ -296,6 +370,10 @@ pub struct DaemonClientHandle {
 
 impl DaemonClientHandle {
     pub fn spawn(initial_node: NodeTarget) -> Self {
+        Self::start(initial_node, false)
+    }
+
+    pub(crate) fn start(initial_node: NodeTarget, owner: bool) -> Self {
         let initial_state = LiveDataState {
             active_node_name: initial_node.name.clone(),
             active_node_url: normalize_base_url(&initial_node.base_url),
@@ -308,7 +386,7 @@ impl DaemonClientHandle {
         let state_bg = Arc::clone(&state);
         let waker_bg = Arc::clone(&waker);
         #[cfg(target_arch = "wasm32")]
-        platform::spawn(worker_loop(initial_node, state_bg, waker_bg, rx));
+        platform::spawn(worker_loop(initial_node, owner, state_bg, waker_bg, rx));
         #[cfg(not(target_arch = "wasm32"))]
         let thread = std::thread::Builder::new()
             .name("murmur-client".to_string())
@@ -327,7 +405,7 @@ impl DaemonClientHandle {
                         return;
                     }
                 };
-                rt.block_on(worker_loop(initial_node, state_bg, waker_bg, rx));
+                rt.block_on(worker_loop(initial_node, owner, state_bg, waker_bg, rx));
             })
             .ok();
 
@@ -351,10 +429,9 @@ impl DaemonClientHandle {
     }
 
     pub fn snapshot_state(&self) -> LiveDataState {
-        self.state
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        let mut live = self.state.lock().map(|g| g.clone()).unwrap_or_default();
+        live.check_freshness(Instant::now());
+        live
     }
 
     pub fn take_toast(&self) -> Option<String> {
@@ -514,7 +591,7 @@ async fn fetch_initial_data(
             if let Ok(snap) = resp.json::<DashboardSnapshot>().await
                 && let Ok(mut g) = state.lock()
             {
-                g.snapshot = Some(snap);
+                g.update_snapshot(snap, Instant::now());
                 g.connected = true;
                 g.last_error = None;
                 changed = true;
@@ -1288,7 +1365,7 @@ async fn save_remote_node_task(
         && let Ok(snap) = resp.json::<DashboardSnapshot>().await
         && let Ok(mut g) = state.lock()
     {
-        g.snapshot = Some(snap);
+        g.update_snapshot(snap, Instant::now());
     }
     if let Ok(mut g) = state.lock() {
         g.status_toast = Some(toast);
@@ -1319,7 +1396,7 @@ async fn delete_remote_node_task(
         && let Ok(snap) = resp.json::<DashboardSnapshot>().await
         && let Ok(mut g) = state.lock()
     {
-        g.snapshot = Some(snap);
+        g.update_snapshot(snap, Instant::now());
     }
     if let Ok(mut g) = state.lock() {
         g.status_toast = Some(toast);
@@ -2394,7 +2471,7 @@ fn handle_stream_event(
         match ev {
             StreamEvent::Snapshot { snapshot } => {
                 updated_remote_nodes = Some(snapshot.remote_nodes.clone());
-                g.snapshot = Some(*snapshot);
+                g.update_snapshot(*snapshot, Instant::now());
                 g.connected = true;
                 g.last_error = None;
             }
@@ -2492,8 +2569,45 @@ impl CommandInbox {
     }
 }
 
+/// This request is separate from the public Swarm stream and LAN aggregation.
+async fn refresh_lending(ctx: HiveSharedContext, url: String, epoch: u64) {
+    use murmur_core::swarm::LendingSnapshot;
+    let read = async {
+        let Some(key) = platform::agent_key().filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let response = platform::local_http_client()
+            .get(format!("{url}/api/v1/swarm/lending"))
+            .bearer_auth(key).send().await.map_err(|_| ())?;
+        match response.status().as_u16() {
+            200 => response.json::<LendingSnapshot>().await.map(Some).map_err(|_| ()),
+            401 | 403 | 404 => Ok(None),
+            _ => Err(()),
+        }
+    };
+    let result = platform::time::timeout(Duration::from_secs(4), read).await;
+    let Ok(mut live) = ctx.state.lock() else { return };
+    if ctx.primary_epoch.load(Ordering::Acquire) != epoch || live.active_node_url != url {
+        return;
+    }
+    match result {
+        Ok(Ok(snapshot)) => {
+            if !live.lending_interrupted && live.lending.as_deref() == snapshot.as_ref() {
+                return;
+            }
+            live.lending = snapshot.map(Arc::new);
+            live.lending_interrupted = false;
+        }
+        _ if live.lending.is_some() && !live.lending_interrupted => live.lending_interrupted = true,
+        _ => return,
+    }
+    drop(live);
+    wake_ui(&ctx.waker);
+}
+
 async fn worker_loop(
     initial_node: NodeTarget,
+    owner: bool,
     state: Arc<Mutex<LiveDataState>>,
     waker: Arc<Mutex<Option<Waker>>>,
     rx: mpsc::UnboundedReceiver<ClientCommand>,
@@ -2517,6 +2631,7 @@ async fn worker_loop(
     let mut agents = AgentLink::new(&state, &waker);
 
     let mut base_url = normalize_base_url(&initial_node.base_url);
+    let owner_url = owner.then(|| base_url.clone());
     let mut window = "15m".to_string();
     let mut trace_filter = TraceFilter::default();
     let mut trace_window = "24h".to_string();
@@ -2581,6 +2696,9 @@ async fn worker_loop(
                             }
                         }
                         _ = tasks_tick.tick() => {
+                            if owner_url.as_ref() == Some(&base_url) {
+                                platform::spawn(refresh_lending(swarm_ctx.clone(), base_url.clone(), current_epoch));
+                            }
                             let ctx = swarm_ctx.clone();
                             let url = base_url.clone();
                             platform::spawn(async move {
@@ -3183,6 +3301,8 @@ fn reset_for_node(
         g.task_snapshot = Some(g.swarm_last_seq);
         g.task_snapshot_gen += 1;
         g.snapshot = None;
+        g.snapshot_received = None;
+        g.fleet_recovery.clear();
         g.history.clear();
         g.benchmarks.clear();
         g.coding_evals.clear();
@@ -3202,6 +3322,8 @@ fn reset_for_node(
         g.swarm_hydrated_runs.clear();
         g.swarm_events.clear();
         g.swarm_connected_peers.clear();
+        g.lending = None;
+        g.lending_interrupted = false;
         g.swarm_hydration_gen = g.swarm_hydration_gen.saturating_add(1);
         g.swarm_replay_spans.clear();
         g.swarm_replay_loading = false;
@@ -3935,6 +4057,7 @@ mod tests {
                 .expect("demo snapshot");
             base_snap.remote_nodes = vec![
                 RemoteNodeStatus {
+                    checked_at_ms: None, last_success_ms: None, consecutive_failures: 0,
                     name: "NYX".to_string(),
                     url: format!("http://{peer_addr}"),
                     ephemeral: false,
@@ -3947,6 +4070,7 @@ mod tests {
                     error: None,
                 },
                 RemoteNodeStatus {
+                    checked_at_ms: None, last_success_ms: None, consecutive_failures: 0,
                     name: "plain-http-404".to_string(),
                     url: format!("http://{bad_peer_addr}"),
                     ephemeral: false,
@@ -3959,6 +4083,7 @@ mod tests {
                     error: None,
                 },
                 RemoteNodeStatus {
+                    checked_at_ms: None, last_success_ms: None, consecutive_failures: 0,
                     name: "colab".to_string(),
                     url: format!("http://{peer_addr}"),
                     ephemeral: true,
@@ -3971,6 +4096,7 @@ mod tests {
                     error: None,
                 },
                 RemoteNodeStatus {
+                    checked_at_ms: None, last_success_ms: None, consecutive_failures: 0,
                     name: "self-loop".to_string(),
                     url: format!("http://{primary_addr}/"),
                     ephemeral: false,
@@ -4497,5 +4623,196 @@ mod tests {
             assert!(!g.swarm_replay_loading);
             assert_eq!(g.swarm_replay_gen, 2);
         }
+    }
+}
+
+#[cfg(test)]
+mod fleet_snapshot_tests {
+    use super::*;
+
+    fn dashboard() -> DashboardSnapshot {
+        let mut snapshot = crate::app::build_demo_live_state().snapshot.unwrap();
+        snapshot.remote_nodes.truncate(1);
+        let node = &mut snapshot.remote_nodes[0];
+        node.name = "Worker".into();
+        node.url = "https://worker.invalid".into();
+        node.online = true;
+        node.error = None;
+        node.consecutive_failures = 0;
+        node.checked_at_ms = Some(100);
+        node.last_success_ms = Some(100);
+        node.active_requests = 2;
+        node.decode_tps = 25.0;
+        snapshot
+    }
+
+    fn failed(snapshot: &DashboardSnapshot) -> DashboardSnapshot {
+        let mut failed = snapshot.clone();
+        let node = &mut failed.remote_nodes[0];
+        node.online = false;
+        node.error = Some("timeout".into());
+        node.checked_at_ms = Some(200);
+        node.consecutive_failures = 1;
+        failed
+    }
+
+    fn success(snapshot: &DashboardSnapshot, timestamp: i64) -> DashboardSnapshot {
+        let mut latest = snapshot.clone();
+        let node = &mut latest.remote_nodes[0];
+        node.checked_at_ms = Some(timestamp);
+        node.last_success_ms = Some(timestamp);
+        latest
+    }
+
+    // Match handle_stream_event: the old connection state is still visible on receipt.
+    fn receive(live: &mut LiveDataState, snapshot: DashboardSnapshot, at: Instant) {
+        live.update_snapshot(snapshot, at);
+        live.connected = true;
+    }
+
+    #[test]
+    fn dashboard_expires_at_ten_seconds_without_recording_a_failed_probe() {
+        let t = Instant::now();
+        let mut live = LiveDataState::default();
+        receive(&mut live, dashboard(), t);
+        live.check_freshness(t + Duration::from_millis(9999));
+        assert!(live.connected);
+        assert!(live.snapshot.as_ref().unwrap().remote_nodes[0].online);
+
+        // The UI ages a clone. The worker still owns the unmodified probe result.
+        let mut display = live.clone();
+        display.check_freshness(t + Duration::from_secs(10));
+        assert!(!display.connected);
+        let snap = display.snapshot.unwrap();
+        let node = &snap.remote_nodes[0];
+        assert!(!node.online);
+        assert_eq!(node.health_label(), "Unconfirmed");
+        assert_eq!(node.last_success_ms, Some(100));
+        assert_eq!(node.consecutive_failures, 0);
+        assert_eq!(node.active_requests, 0);
+        assert_eq!(node.decode_tps, 0.0);
+        assert!(snap.backends.values().all(|backend| !backend.online));
+        assert!(snap.local_engines.iter().all(|engine| !engine.online));
+        assert!(snap.models.iter().all(|model| {
+            model.online == Some(false) && !model.available && !model.backend_online
+        }));
+        assert!(live.snapshot.as_ref().unwrap().remote_nodes[0].online);
+    }
+
+    #[test]
+    fn disconnection_expires_the_display_immediately_but_preserves_confirmed_failures() {
+        let t = Instant::now();
+        let mut live = LiveDataState::default();
+        let mut snapshot = dashboard();
+        let mut offline = failed(&snapshot).remote_nodes.remove(0);
+        offline.name = "Another worker".into();
+        offline.consecutive_failures = 2;
+        snapshot.remote_nodes.push(offline);
+        receive(&mut live, snapshot, t);
+        live.connected = false;
+        live.check_freshness(t + Duration::from_millis(1));
+        let nodes = &live.snapshot.as_ref().unwrap().remote_nodes;
+        assert_eq!(nodes[0].health_label(), "Unconfirmed");
+        assert_eq!(nodes[1].health_label(), "Offline");
+        assert_eq!(nodes[1].error.as_deref(), Some("timeout"));
+    }
+
+    #[test]
+    fn only_a_new_success_after_a_failed_probe_starts_one_pulse() {
+        let t = Instant::now();
+        let mut live = LiveDataState::default();
+        let baseline = dashboard();
+        receive(&mut live, baseline.clone(), t);
+        assert!(live.fleet_recovery.is_empty(), "initial connection");
+        receive(&mut live, baseline.clone(), t + Duration::from_secs(1));
+        receive(&mut live, success(&baseline, 150), t + Duration::from_secs(2));
+        assert!(live.fleet_recovery.is_empty(), "routine checks");
+        receive(&mut live, failed(&baseline), t + Duration::from_secs(3));
+        assert!(live.fleet_recovery.is_empty(), "failure");
+        let recovered = t + Duration::from_secs(4);
+        let mut healthy = success(&baseline, 300);
+        healthy.remote_nodes[0].name = "WORKER".into();
+        receive(&mut live, healthy.clone(), recovered);
+        assert_eq!(live.fleet_recovery.get("worker"), Some(&recovered));
+        receive(&mut live, healthy, recovered + Duration::from_millis(100));
+        receive(&mut live, success(&baseline, 400), recovered + Duration::from_millis(699));
+        assert_eq!(live.fleet_recovery.get("worker"), Some(&recovered));
+        receive(&mut live, success(&baseline, 500), recovered + Duration::from_millis(700));
+        assert!(live.fleet_recovery.is_empty(), "no extended or repeated pulse");
+    }
+
+    #[test]
+    fn missing_or_cached_checks_and_node_replacements_are_not_recoveries() {
+        let t = Instant::now();
+        let base = dashboard();
+        let mut no_success = success(&base, 300);
+        no_success.remote_nodes[0].last_success_ms = None;
+        let mut mismatched = success(&base, 300);
+        mismatched.remote_nodes[0].checked_at_ms = Some(350);
+        let mut replaced = success(&base, 300);
+        replaced.remote_nodes[0].url = "https://replacement.invalid".into();
+        let mut renamed = success(&base, 300);
+        renamed.remote_nodes[0].name = "Replacement".into();
+        for next in [base.clone(), success(&base, 200), no_success, mismatched, replaced, renamed] {
+            let mut live = LiveDataState::default();
+            receive(&mut live, failed(&base), t);
+            receive(&mut live, next, t + Duration::from_secs(1));
+            assert!(live.fleet_recovery.is_empty());
+        }
+        let mut unprobed = failed(&base);
+        unprobed.remote_nodes[0].checked_at_ms = None;
+        let mut stale = failed(&base);
+        stale.remote_nodes[0].consecutive_failures = 0;
+        stale.remote_nodes[0].error = Some("stale".into());
+        for previous in [unprobed, stale] {
+            let mut live = LiveDataState::default();
+            receive(&mut live, previous, t);
+            receive(&mut live, success(&base, 300), t + Duration::from_secs(1));
+            assert!(live.fleet_recovery.is_empty());
+        }
+    }
+
+    #[test]
+    fn stale_stream_and_reconnect_do_not_bridge_probe_history() {
+        let t = Instant::now();
+        let base = dashboard();
+        for (connected, gap_seconds) in [(true, 10), (false, 1)] {
+            let mut live = LiveDataState::default();
+            receive(&mut live, failed(&base), t);
+            live.connected = connected;
+            let resumed = t + Duration::from_secs(gap_seconds);
+            receive(&mut live, success(&base, 300), resumed);
+            assert!(live.fleet_recovery.is_empty());
+
+            let mut failure = failed(&base);
+            failure.remote_nodes[0].checked_at_ms = Some(400);
+            failure.remote_nodes[0].last_success_ms = Some(300);
+            receive(&mut live, failure, resumed + Duration::from_secs(1));
+            let recovered = resumed + Duration::from_secs(2);
+            receive(&mut live, success(&base, 500), recovered);
+            assert_eq!(live.fleet_recovery.get("worker"), Some(&recovered));
+        }
+    }
+
+    #[test]
+    fn a_replacement_or_reconnection_cannot_inherit_a_recent_pulse() {
+        let t = Instant::now();
+        let base = dashboard();
+        let mut live = LiveDataState::default();
+        receive(&mut live, failed(&base), t);
+        let recovered = t + Duration::from_secs(1);
+        receive(&mut live, success(&base, 300), recovered);
+        assert!(live.fleet_recovery.contains_key("worker"));
+        let soon = recovered + Duration::from_millis(100);
+
+        let mut reconnecting = live.clone();
+        reconnecting.connected = false;
+        receive(&mut reconnecting, success(&base, 350), soon);
+        assert!(reconnecting.fleet_recovery.is_empty());
+
+        let mut replacement = success(&base, 350);
+        replacement.remote_nodes[0].url = "https://replacement.invalid".into();
+        receive(&mut live, replacement, soon);
+        assert!(live.fleet_recovery.is_empty());
     }
 }

@@ -287,7 +287,7 @@ fn draw_form(
             });
             if let Some(remote) = snapshot.and_then(|s| s.remote_nodes.iter()
                 .find(|n| n.name.eq_ignore_ascii_case(&state.connection)))
-                && !remote.models.is_empty()
+                && remote.online && !remote.models.is_empty()
             {
                 let ids: Vec<_> = remote.models.iter().map(String::as_str).collect();
                 field(ui, "Available models", |ui| {

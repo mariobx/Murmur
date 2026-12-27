@@ -110,12 +110,14 @@ const GOOGLE_WAVE_COLORS: [Color; 4] = [
 ];
 
 mod answer;
+mod brand_ink;
 mod canvas;
 mod chat;
 mod graph;
 mod helpers;
 mod inspector;
 mod markdown;
+mod presence;
 mod render;
 mod replay;
 mod types;

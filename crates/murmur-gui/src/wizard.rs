@@ -16,7 +16,7 @@ use crate::theme::{
     AccentPreset, BG_ACTIVE, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG,
     BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_OK, DOT_WARN, SEMANTIC_AMBER, SEMANTIC_PURPLE,
     SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_glass_card_frame, draw_rfc_pill,
-    draw_rfc_pill_at, truncate_chars,
+    draw_rfc_pill_at, remote_health_color, remote_probe_tip, truncate_chars,
 };
 
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/murmur-logo.png");
@@ -1327,16 +1327,25 @@ fn draw_step2_cloud_byok(
         for rn in active_nodes {
             let row_w = ui.available_width();
             let rr = ui.allocate(vec2(row_w, 28.0));
-            let name_lay = ui.layout_text(&rn.name, &TextStyle::new(11.5).weight(Weight::Semibold));
-            let url_lay = ui.layout_text(&truncate_chars(&rn.url, 44), &TextStyle::new(10.5).mono());
+            let dot = remote_health_color(rn);
             let st_txt = if rn.online {
-                format!("ONLINE · {}m", rn.models.len())
-            } else if rn.ephemeral {
-                "IDLE".to_string()
+                let n = rn.models.len();
+                format!("Online · {n} model{}", if n == 1 { "" } else { "s" })
             } else {
-                "OFFLINE".to_string()
+                rn.health_label().to_owned()
             };
             let st_lay = ui.layout_text(&st_txt, &TextStyle::new(9.5).mono());
+            let st_w = st_lay.size.x + 24.0;
+            let rm_reserve = if rn.dynamic { 8.0 } else { 76.0 };
+            let text_space = (row_w - st_w - rm_reserve - 30.0).max(0.0);
+            let name = truncate_chars(&rn.name, ((text_space / 8.0) as usize).min(22));
+            let name_lay = ui.layout_text(&name, &TextStyle::new(11.5).weight(Weight::Semibold));
+            let url_lay = ui.layout_text(&truncate_chars(&rn.url, 44), &TextStyle::new(10.5).mono());
+            let hover_area = Rect::from_min_size(rr.min, vec2(row_w - rm_reserve, rr.height()));
+            let hover = ui.interact(ui.make_id(("wiz_health", rn.name.as_str())), hover_area, Sense::Hover);
+            if hover.hovered {
+                let _ = hover.on_hover_text(ui, &remote_probe_tip(rn));
+            }
             {
                 let mut p = ui.painter();
                 p.fill(rr, 6.0, BG_SURFACE);
@@ -1345,22 +1354,16 @@ fn draw_step2_cloud_byok(
                 p.fill(
                     Rect::from_center_size(vec2(rr.min.x + 12.0, cy), Vec2::splat(6.0)),
                     Corner::Capsule,
-                    if rn.online {
-                        DOT_OK
-                    } else if rn.ephemeral {
-                        DOT_IDLE
-                    } else {
-                        DOT_BAD
-                    },
+                    dot,
                 );
                 p.text(vec2(rr.min.x + 22.0, cy - name_lay.size.y * 0.5), &name_lay, TEXT_PRIMARY);
-                p.text(
-                    vec2(rr.min.x + 22.0 + name_lay.size.x + 10.0, cy - url_lay.size.y * 0.5),
-                    &url_lay,
-                    TEXT_MUTED,
-                );
-                let st_w = st_lay.size.x + 18.0;
-                let rm_reserve = if rn.dynamic { 8.0 } else { 76.0 };
+                if name_lay.size.x + 10.0 + url_lay.size.x <= text_space {
+                    p.text(
+                        vec2(rr.min.x + 22.0 + name_lay.size.x + 10.0, cy - url_lay.size.y * 0.5),
+                        &url_lay,
+                        TEXT_MUTED,
+                    );
+                }
                 let st_r = Rect::from_min_size(
                     vec2(rr.max.x - rm_reserve - st_w, cy - 9.0),
                     vec2(st_w, 18.0),
@@ -1369,8 +1372,8 @@ fn draw_step2_cloud_byok(
                     &mut p,
                     st_r,
                     &st_lay,
-                    Some(if rn.online { DOT_OK } else { DOT_IDLE }),
-                    rn.online,
+                    Some(dot),
+                    rn.online && !rn.models.is_empty(),
                 );
             }
             if !rn.dynamic {

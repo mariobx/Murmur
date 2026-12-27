@@ -154,7 +154,7 @@ mod tests {
                 assert_eq!(rules.len(), 2);
                 assert!(pieces.iter().any(|piece| &text[piece.text.clone()] == "last"));
                 for piece in pieces {
-                    let size = ui.layout_text(&text[piece.text.clone()], &piece.style).size;
+                    let size = piece.layout.size;
                     assert!(piece.at.x + size.x <= width + 0.5);
                     assert!(piece.at.y + size.y <= y + 0.5);
                 }

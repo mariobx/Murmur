@@ -63,6 +63,8 @@ pub(super) enum EndpointBrand {
     DeepSeek,
     Xai,
     Mistral,
+    /// Other recognizable model makers already represented in the offline brand atlas.
+    Model(BrandIconKey),
     LocalGpu,
     CloudTunnel,
     Generic,
@@ -77,11 +79,12 @@ impl EndpointBrand {
             Self::Kimi => Some(Color::hex(0x2563EB)),
             Self::Anthropic => Some(Color::hex(0xEA723D)),
             Self::Gemini => Some(Color::hex(0x4E8CFF)),
-            Self::OpenAi => Some(Color::hex(0x10A37F)),
+            Self::OpenAi => Some(Color::WHITE),
             Self::Copilot => Some(Color::hex(0x58A6FF)),
             Self::DeepSeek => Some(Color::hex(0x4D6BFE)),
             Self::Xai => Some(Color::hex(0xE4E4E7)),
             Self::Mistral => Some(Color::hex(0xFF7000)),
+            Self::Model(key) => key.signature_color(),
             Self::LocalGpu | Self::CloudTunnel | Self::Generic => None,
         }
     }
@@ -91,7 +94,7 @@ impl EndpointBrand {
         match self {
             Self::Kimi => Color::hex(0x60A5FA),       // Ice-cobalt highlight over Moonshot black-blue
             Self::Anthropic => Color::hex(0xFDBA74),  // Warm peach-orange highlight over Anthropic terracotta
-            Self::OpenAi => Color::hex(0x34D399),     // Bright emerald-mint highlight
+            Self::OpenAi => Color::hex(0xD4D4D4),     // Silver on black glass
             Self::DeepSeek => Color::hex(0x93C5FD),   // Luminous periwinkle highlight
             Self::Nous => Color::hex(0xFDE68A),       // Warm gold sheen
             Self::OpenRouter => Color::hex(0xA5B4FC), // Indigo-lavender highlight
@@ -99,7 +102,7 @@ impl EndpointBrand {
             Self::Xai => Color::WHITE,                // Titanium highlight
             Self::Gemini | Self::Antigravity => Color::hex(0x60A5FA),
             Self::Copilot => Color::hex(0x93C5FD),
-            Self::LocalGpu | Self::CloudTunnel | Self::Generic => {
+            Self::Model(_) | Self::LocalGpu | Self::CloudTunnel | Self::Generic => {
                 fallback.lerp(Color::WHITE, 0.32)
             }
         }
@@ -111,7 +114,7 @@ impl EndpointBrand {
         match self {
             Self::Kimi => Color::hex(0x040A18),       // Deep Moonshot black + midnight cobalt
             Self::Anthropic => Color::hex(0x190B05),  // Deep warm espresso-orange
-            Self::OpenAi => Color::hex(0x051510),     // Deep emerald-obsidian
+            Self::OpenAi => Color::BLACK,
             Self::DeepSeek => Color::hex(0x080D20),   // Deep indigo-obsidian
             Self::Mistral => Color::hex(0x1A0C04),    // Deep blaze-obsidian
             Self::Nous => Color::hex(0x171005),       // Deep gold-obsidian
@@ -148,6 +151,31 @@ impl EndpointBrand {
             Self::DeepSeek => "DeepSeek",
             Self::Xai => "xAI",
             Self::Mistral => "Mistral",
+            Self::Model(key) => match key {
+                BrandIconKey::Qwen => "Qwen",
+                BrandIconKey::Meta => "Meta",
+                BrandIconKey::Nvidia => "NVIDIA",
+                BrandIconKey::Gemma => "Gemma",
+                BrandIconKey::Zhipu => "Zhipu",
+                BrandIconKey::MiniMax => "MiniMax",
+                BrandIconKey::Cursor => "Cursor",
+                BrandIconKey::Cohere => "Cohere",
+                BrandIconKey::Perplexity => "Perplexity",
+                BrandIconKey::Ibm => "IBM",
+                BrandIconKey::Microsoft => "Microsoft",
+                BrandIconKey::StepFun => "StepFun",
+                BrandIconKey::ByteDance => "ByteDance",
+                BrandIconKey::Yi => "Yi",
+                BrandIconKey::Nova => "Nova",
+                BrandIconKey::InternLm => "InternLM",
+                BrandIconKey::Liquid => "Liquid",
+                BrandIconKey::Ai2 => "Ai2",
+                BrandIconKey::Flux => "Flux",
+                BrandIconKey::Ai21 => "AI21",
+                BrandIconKey::Baichuan => "Baichuan",
+                BrandIconKey::Inflection => "Inflection",
+                _ => "Model",
+            },
             Self::LocalGpu => "GPU Node",
             Self::CloudTunnel => "Cloud Tunnel",
             Self::Generic => "Endpoint",
@@ -276,6 +304,7 @@ pub(super) struct SwarmRun {
     pub(super) node: String,
     pub(super) backend: BackendKind,
     pub(super) model: String,
+    pub(super) brand: EndpointBrand,
     pub(super) asked_model: String,
     pub(super) task_type: Option<String>,
     pub(super) peer_access: Option<murmur_core::PeerAccess>,
@@ -448,7 +477,7 @@ pub(super) struct WireAnimState {
     pub(super) flash_t: f32,
     pub(super) flash_is_error: bool,
     pub(super) retry: bool,
-    pub(super) shimmer_phase: f32,
+    pub(super) sweep: super::brand_ink::OutputSweep,
 }
 
 impl Default for WireAnimState {
@@ -463,7 +492,7 @@ impl Default for WireAnimState {
             flash_t: 0.0,
             flash_is_error: false,
             retry: false,
-            shimmer_phase: 0.0,
+            sweep: Default::default(),
         }
     }
 }
@@ -539,6 +568,8 @@ pub(super) struct DemoSimState {
 pub(super) struct ComputedWireGeom {
     pub(super) wire_key: String,
     pub(super) request_id: String,
+    pub(super) brand: EndpointBrand,
+    pub(super) palette_seed: u64,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) owner_core_key: String,
     pub(super) is_ring2: bool,

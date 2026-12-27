@@ -2,8 +2,31 @@
 
 use super::*;
 
+impl SparkKind {
+    pub(super) fn ink(self, brand: EndpointBrand, seed: u64, amount: f32) -> Color {
+        // Verification and approval signals keep their semantic hue even at the hottest point.
+        let limit = match self {
+            Self::VerifyPass | Self::VerifyFail => 0.18,
+            Self::Permission => 0.28,
+            _ => 1.0,
+        };
+        brand.action_ink(self.accent_color(), seed, amount.min(limit))
+    }
+
+    pub(super) fn label_ink(self, brand: EndpointBrand) -> Color {
+        self.ink(brand, self as u64, 0.32)
+    }
+
+    pub(super) fn particle_ink(self, brand: EndpointBrand, seed: u64, index: u64) -> Color {
+        // One vendor highlight per trio. Birth order stays fixed as particles move and split.
+        let highlight = index % 3 == seed % 3;
+        self.ink(brand, seed.wrapping_add(index), if highlight { 0.88 } else { 0.17 })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct SwarmGraph {
+    pub(super) presence: presence::Presence,
     pub(super) orchestrator: SwarmOrchestratorState,
     /// Distinct active/recent orchestrators for Elastic Multi-Core rendering.
     pub(super) orchestrators: BTreeMap<String, SwarmOrchestratorState>,
@@ -31,7 +54,7 @@ pub(super) struct SwarmGraph {
     pub(super) fleet_tps_history: VecDeque<f32>,
     pub(super) tps_sample_accum: f32,
     /// Real-event-driven Core dispatch/heartbeat shockwave `(progress 0..1, color)`.
-    pub(super) core_pulse: Option<(f32, Color)>,
+    pub(super) core_pulses: HashMap<String, (f32, Color)>,
     /// Seconds elapsed since last orchestrator pulse or active route (for honest idle decay).
     pub(super) orch_quiet_secs: f32,
     pub(super) next_order_idx: u64,
@@ -42,6 +65,7 @@ impl Default for SwarmGraph {
         Self {
             orchestrator: SwarmOrchestratorState::default(),
             orchestrators: BTreeMap::new(),
+            presence: presence::Presence::default(),
             core_user_offsets: HashMap::new(),
             core_cooldowns: HashMap::new(),
             core_fade: HashMap::new(),
@@ -60,7 +84,7 @@ impl Default for SwarmGraph {
             node_color_map: HashMap::new(),
             fleet_tps_history: VecDeque::with_capacity(TPS_SPARKLINE_CAP),
             tps_sample_accum: 0.0,
-            core_pulse: None,
+            core_pulses: HashMap::new(),
             orch_quiet_secs: 0.0,
             next_order_idx: 1,
         }
@@ -70,6 +94,7 @@ impl Default for SwarmGraph {
 impl SwarmGraph {
     pub(super) fn clear(&mut self) {
         self.orchestrators.clear();
+        self.presence = presence::Presence::default();
         self.core_user_offsets.clear();
         self.core_cooldowns.clear();
         self.core_fade.clear();
@@ -88,7 +113,7 @@ impl SwarmGraph {
         self.node_color_map.clear();
         self.fleet_tps_history.clear();
         self.tps_sample_accum = 0.0;
-        self.core_pulse = None;
+        self.core_pulses.clear();
         self.orch_quiet_secs = 0.0;
     }
 
@@ -274,7 +299,7 @@ impl SwarmGraph {
         // Only synthesize fallback Cores for actively in-flight runs (or when no Core exists yet)
         // so terminal completed runs never resurrect a secondary Core that already faded out!
         for run in self.runs.values() {
-            if run.phase.is_terminal() && !by_key.is_empty() {
+            if run.phase.is_terminal() && (!by_key.is_empty() || murmur_core::swarm::is_thisbe_peer(&run.orchestrator)) {
                 continue;
             }
             let clean = run.orchestrator.trim();
@@ -321,7 +346,13 @@ impl SwarmGraph {
             let st = by_key
                 .into_values()
                 .next()
-                .unwrap_or_else(|| self.orchestrator.clone());
+                .unwrap_or_else(|| {
+                    if self.presence.ended(&Self::normalize_orch_key(&self.orchestrator.name)) {
+                        SwarmOrchestratorState::default()
+                    } else {
+                        self.orchestrator.clone()
+                    }
+                });
             let k = Self::normalize_orch_key(&st.name);
             let pos = apply_offset(&k, Vec2::ZERO);
             return vec![(k, pos, st)];
@@ -851,7 +882,6 @@ impl SwarmGraph {
             return model_col;
         }
         if let Some(vc) = brand.vendor_color() {
-            self.node_color_map.insert(key, vc);
             return vc;
         }
         if let Some(&existing) = self.node_color_map.get(&key) {
@@ -935,15 +965,7 @@ impl SwarmGraph {
     }
 
     pub(super) fn spark_color(&self, anchor: &SparkAnchor, kind: SparkKind) -> Color {
-        let vendor = match anchor {
-            SparkAnchor::Core(key) => infer_orchestrator_brand(key).0.vendor_color(),
-            SparkAnchor::Pod(id) => self.pods.get(id).map(|pod| pod.color),
-            SparkAnchor::Petal(id) => self.runs.get(id)
-                .map(|r| self.lookup_node_color(&r.node, &r.model, r.backend)),
-        };
-        let accent = kind.accent_color();
-        let mix = if matches!(kind, SparkKind::VerifyPass | SparkKind::VerifyFail) { 0.22 } else { 0.42 };
-        vendor.map_or(accent, |color| accent.lerp(color, mix))
+        kind.label_ink(self.anchor_brand(anchor))
     }
 
     fn strike_after_layout(&mut self, id: String, kind: SparkKind, seed: u64) {
@@ -998,20 +1020,20 @@ impl SwarmGraph {
         let direction = spark_target - strike_pos;
         let base_ang = direction.y.atan2(direction.x);
 
-        let accent = self.spark_color(anchor, kind);
+        let brand = self.anchor_brand(anchor);
 
         self.flint_flashes.push(FlintStrikeFlash {
             pos: strike_pos,
             age: 0.0,
             duration: 0.24,
-            color: accent,
+            color: kind.ink(brand, seed, 0.42),
         });
         if self.flint_flashes.len() > 16 {
             let excess = self.flint_flashes.len() - 16;
             self.flint_flashes.drain(..excess);
         }
 
-        // Emit 22 incandescent flint-and-steel spark streaks fanning along the strike normal
+        // Fan the streaks along the strike normal.
         let count = if kind == SparkKind::Tool { 22 } else { 7 };
         let mut h = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
         let mut next_unit = || -> f32 {
@@ -1038,7 +1060,7 @@ impl SwarmGraph {
                 age: 0.0,
                 lifetime,
                 size,
-                accent,
+                accent: kind.particle_ink(brand, seed, i),
                 split_done: false,
             });
         }
@@ -1355,7 +1377,9 @@ impl SwarmGraph {
                     false,
                 );
                 if active {
-                    self.core_pulse = Some((0.0, pulse_col));
+                    let brand = infer_orchestrator_brand(&pulse_orch_name).0;
+                    self.core_pulses.insert(pulse_core_key.clone(),
+                        (0.0, brand.action_ink(pulse_col, *ts_ms as u64, 0.40)));
                 }
                 self.maybe_spawn_pulse_spark(
                     &pulse_core_key,
@@ -1493,7 +1517,8 @@ impl SwarmGraph {
                 );
                 let assigned_color =
                     self.assign_endpoint_color(&clean_node, &clean_model, brand);
-                self.core_pulse = Some((0.0, assigned_color));
+                let pulse = brand.action_ink(assigned_color, *ts_ms as u64, 0.65);
+                self.core_pulses.insert(Self::normalize_orch_key(&resolved_dispatch_orch), (0.0, pulse));
                 self.orch_quiet_secs = 0.0;
 
                 let resolved_parent = parent_request_id
@@ -1543,6 +1568,7 @@ impl SwarmGraph {
                     node: clean_node.clone(),
                     backend: *backend,
                     model: clean_model.clone(),
+                    brand,
                     asked_model: asked_model.clone(),
                     task_type: task_type.clone(),
                     peer_access: *peer_access,
@@ -1710,6 +1736,7 @@ impl SwarmGraph {
                     }
                 };
                 let wire = self.wire_anims.entry(canon_id).or_default();
+                wire.sweep = Default::default();
                 wire.travel_t = 0.0;
                 wire.impact_triggered = false;
                 wire.flash_t = 0.7;
@@ -1795,6 +1822,9 @@ impl SwarmGraph {
                     run.last_activity = now;
                     if *decode_tps > 0.0 {
                         run.decode_tps = *decode_tps;
+                    }
+                    if let Some(wire) = self.wire_anims.get_mut(&canon_id) {
+                        wire.sweep.push(text.len());
                     }
                     run.streamed_bytes_acc += text.len() as f64;
                     run.streamed_chunks = (run.streamed_bytes_acc / 3.6).round().max(1.0) as u64;
@@ -1976,6 +2006,8 @@ impl SwarmGraph {
         summaries: &[SwarmRunSummary],
         snapshot: Option<&DashboardSnapshot>,
     ) {
+        // Reconstructing existing work must not emit a new dispatch pulse.
+        let live_pulses = std::mem::take(&mut self.core_pulses);
         // Snapshots arrive newest first. Walk each parent chain once so even
         // simultaneous launches hydrate in parent-first order. Bound cycles.
         let by_id: HashMap<_, _> = summaries.iter().map(|s| (s.request_id.as_str(), s)).collect();
@@ -2054,8 +2086,12 @@ impl SwarmGraph {
                 w.impact_triggered = true;
                 w.prompt_packet = None;
                 w.retry = false;
+                w.flash_t = 0.0;
+                w.particles.clear();
+                w.sweep = Default::default();
             }
         }
+        self.core_pulses = live_pulses;
         for pod in self.pods.values_mut() {
             pod.spawn_t = 1.0;
         }
@@ -2746,14 +2782,11 @@ impl SwarmGraph {
         let flash_decay = dt * 1.45;
 
         // 0. Advance real-event Core dispatch/heartbeat shockwave ring + ballistic flint-and-steel sparks
-        if let Some((ref mut t, _)) = self.core_pulse {
+        self.core_pulses.retain(|_, (t, _)| {
             *t += dt / 0.68;
-            if *t >= 1.0 {
-                self.core_pulse = None;
-            } else {
-                needs_fast_repaint = true;
-            }
-        }
+            *t < 1.0
+        });
+        needs_fast_repaint |= !self.core_pulses.is_empty();
 
         if !self.flint_flashes.is_empty() {
             for fl in &mut self.flint_flashes {
@@ -2811,6 +2844,7 @@ impl SwarmGraph {
         // 1. Advance traveling route beams (`travel_t: 0..1`) & flying Liquid Glass Prompt Capsules
         let mut arrived_rids: Vec<String> = Vec::new();
         for (rid, wire) in &mut self.wire_anims {
+            needs_fast_repaint |= wire.sweep.tick(dt);
             if wire.travel_t < 1.0 {
                 wire.travel_t = (wire.travel_t + dt / 0.38).min(1.0);
                 needs_fast_repaint = true;
@@ -3209,7 +3243,18 @@ impl SwarmGraph {
                     && orb.task.state != TaskOrbState::Killed
                     && matches!(&orb.anchor, TaskOrbAnchor::Core(k) if *k == ck)
             });
-            if has_live_run || has_live_pod || has_live_task {
+            // Presence outlives requests. A definitive withdrawal or heartbeat
+            // expiry also releases the last, selected or focused peer.
+            if !has_live_run && self.presence.ended(&ck) {
+                let fade = self.core_fade.entry(ck.clone()).or_insert(1.0);
+                *fade = (*fade - dt * 3.0).max(0.0);
+                if *fade == 0.0 {
+                    retract_cores.push(ck);
+                }
+                needs_fast_repaint = true;
+                continue;
+            }
+            if has_live_run || has_live_pod || has_live_task || self.presence.connected.contains_key(&ck) {
                 self.core_quiet_secs.insert(ck.clone(), 0.0);
                 self.core_cooldowns.insert(ck.clone(), 0.0);
                 let fade = self.core_fade.entry(ck).or_insert(1.0);
@@ -3282,7 +3327,7 @@ impl SwarmGraph {
             }
         }
         for ck in retract_cores {
-            if self.orchestrators.len() > 1 {
+            if self.orchestrators.len() > 1 || self.presence.ended(&ck) {
                 self.orchestrators.remove(&ck);
                 self.core_cooldowns.remove(&ck);
                 self.core_fade.remove(&ck);
@@ -3338,14 +3383,14 @@ impl SwarmGraph {
                 wire.flash_t = (wire.flash_t - dt * 1.35).max(0.0);
                 needs_fast_repaint = true;
             }
-            wire.shimmer_phase = (wire.shimmer_phase + dt * 2.8) % TAU;
+
 
             for p in &mut wire.particles {
                 p.t += p.dir * p.speed * dt;
             }
             wire.particles.retain(|p| p.t >= 0.0 && p.t <= 1.0);
 
-            if !phase.is_terminal() && wire.travel_t >= 0.96 {
+            if !phase.is_terminal() && wire.travel_t >= 0.96 && wire.sweep.active() {
                 needs_fast_repaint = true;
                 let (base_rate, speed, size, base_cap) = tps_particle_kinematics(phase, eff_tps);
                 let strand_count = threads.clamp(1, 5);
@@ -3615,13 +3660,15 @@ impl SwarmGraph {
                     .clamp(0.0, 1.0);
                 let wire_color = if is_shared {
                     self.core_rim_color(&owner_core_key, &cores)
-                        .lerp(pod.color, 0.25)
+                        .lerp(pod.color, 0.82)
                 } else {
                     pod.color
                 };
                 out.push(ComputedWireGeom {
                     wire_key: format!("r1::{owner_core_key}::{rep_req_id}"),
                     request_id: rep_req_id.clone(),
+                    brand: pod.brand,
+                    palette_seed: pod.order_idx,
                     owner_core_key,
                     is_ring2: false,
                     thread_count: if is_shared { 1 } else { visible_threads },
@@ -3697,15 +3744,22 @@ impl SwarmGraph {
                 * petal.fade_t
                 * focus_dim)
                 .clamp(0.0, 1.0);
-            let node_color = self
-                .pods
-                .get(&petal.endpoint_id)
+            let endpoint = self.pods.get(&petal.endpoint_id)
+                .filter(|p| run.is_none_or(|r| p.node == r.node && p.model == r.model));
+            let node_color = endpoint
                 .map(|p| p.color)
                 .or_else(|| run.map(|r| self.lookup_node_color(&r.node, &r.model, r.backend)))
                 .unwrap_or(SEMANTIC_PURPLE);
+            // Cross-provider children may have no pod of their own.
+            let brand = endpoint
+                .map(|p| p.brand)
+                .or_else(|| run.map(|r| r.brand))
+                .unwrap_or(EndpointBrand::Generic);
             out.push(ComputedWireGeom {
                 wire_key: format!("r2::{}", petal.request_id),
                 request_id: petal.request_id.clone(),
+                brand,
+                palette_seed: petal.order_idx,
                 owner_core_key,
                 is_ring2: true,
                 thread_count: 1,
@@ -3818,5 +3872,39 @@ impl SwarmGraph {
             return HitTarget::Wire(rid);
         }
         HitTarget::Background
+    }
+}
+
+#[cfg(test)]
+mod spark_ink_tests {
+    use super::*;
+
+    #[test]
+    fn a_strike_keeps_the_same_action_and_vendor_streaks_on_replay() {
+        let burst = |owner: &str| {
+            let mut graph = SwarmGraph::default();
+            let anchor = SparkAnchor::Core(owner.into());
+            graph.emit_flint_burst(&anchor, vec2(200.0, 0.0), SparkKind::Tool, u64::MAX);
+            graph.flint_particles.into_iter().map(|p| p.accent).collect::<Vec<_>>()
+        };
+        let colors = burst("codex");
+        assert_eq!(colors.len(), 22);
+        assert_eq!(colors, burst("codex"));
+        assert_ne!(colors, burst("claude"));
+        let base = SparkKind::Tool.accent_color();
+        // Tool gold has little blue. A white or graphite highlight has much more.
+        assert_eq!(colors.iter().filter(|c| c.b > 0.5).count(), 8);
+        assert!(colors.iter().all(|c| *c != base));
+        assert!(burst("unknown").iter().all(|color| *color == base));
+    }
+
+    #[test]
+    fn verification_streaks_stay_red_or_green_with_multicolor_brands() {
+        for i in 0..12 {
+            let fail = SparkKind::VerifyFail.particle_ink(EndpointBrand::Antigravity, 1, i);
+            let pass = SparkKind::VerifyPass.particle_ink(EndpointBrand::Antigravity, 1, i);
+            assert!(fail.r > fail.g && fail.r > fail.b);
+            assert!(pass.g > pass.r && pass.g > pass.b);
+        }
     }
 }

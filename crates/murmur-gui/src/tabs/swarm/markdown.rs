@@ -14,6 +14,10 @@ mod selection;
 mod table;
 
 const INDENT: f32 = 14.0;
+// Rust Glass sets lines at 1.28 em. Add leading and word spacing in layout only,
+// so copying, caret positions and link targets keep their original byte offsets.
+const LEADING_EM: f32 = 0.18;
+const WORD_GAP_EM: f32 = 0.06;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Block {
@@ -203,7 +207,7 @@ fn bold_span(text: &str, at: usize) -> Option<usize> {
 struct Piece {
     at: Vec2,
     text: std::ops::Range<usize>,
-    style: TextStyle,
+    layout: Rc<TextLayout>,
     color: Color,
     link: Option<Rc<str>>,
 }
@@ -254,6 +258,7 @@ pub(super) fn draw_markdown(ui: &mut Ui, text: &str, size: f32, color: Color) {
     let width = ui.available_width();
     let id = ui.next_id().with("markdown");
     let mut hasher = std::hash::DefaultHasher::new();
+    ui.ctx.pixels_per_point.to_bits().hash(&mut hasher);
     (text, size.to_bits(), width.to_bits(), [color.r, color.g, color.b, color.a].map(f32::to_bits)).hash(&mut hasher);
     let key = hasher.finish();
     let known = ui.ctx.try_get::<(u64, Rc<Document>)>(id).filter(|known| known.0 == key);
@@ -281,15 +286,21 @@ pub(super) fn draw_markdown(ui: &mut Ui, text: &str, size: f32, color: Color) {
                 let area = ui.allocate(vec2(width, *height));
                 selection.area(ui, area);
                 for piece in pieces {
-                    let text = &doc.text[piece.text.clone()];
-                    let layout = ui.layout_text(text, &piece.style);
                     let at = area.min + piece.at;
+                    let layout = &piece.layout;
+                    // Keep link IDs stable and track all runs during selection, even offscreen.
+                    if piece.link.is_none() && !selection.tracking()
+                        && (at.y + layout.size.y < ui.clip.min.y || at.y > ui.clip.max.y)
+                    {
+                        continue;
+                    }
                     let ink = if let Some(target) = &piece.link {
+                        let text = &doc.text[piece.text.clone()];
                         links::draw(ui, Rect::from_min_size(at, layout.size), target, text, &mut selection)
                     } else { piece.color };
-                    ui.painter().text(at, &layout, ink);
+                    ui.painter().text(at, layout, ink);
                     if selection.tracking() {
-                        selection.piece(piece.text.clone(), at, layout);
+                        selection.piece(piece.text.clone(), at, Rc::clone(layout));
                     }
                 }
                 for y in rules {
@@ -312,10 +323,20 @@ fn place(ui: &mut Ui, blocks: &[Block], size: f32, color: Color, width: f32) -> 
     let mut parts = Vec::new();
     let mut text = String::new();
     let (mut pieces, mut rules, mut y) = (Vec::new(), Vec::new(), 0.0);
+    // Adjacent block margins collapse. A blank line around a heading should
+    // not double its spacing, or add padding above the first line.
+    let mut margin: f32 = 0.0;
     for (i, block) in blocks.iter().enumerate() {
         if i > 0 { text.push('\n'); }
+        if !matches!(block, Block::Gap) {
+            let heading = matches!(block, Block::Line { heading: 1.., .. });
+            if y > 0.0 {
+                y += if heading { margin.max(size * 0.75) } else { margin };
+            }
+            margin = if heading { size * 0.22 } else { 0.0 };
+        }
         match block {
-            Block::Gap => y += if y > 0.0 { size * 0.6 } else { 0.0 },
+            Block::Gap => margin = margin.max(size * 0.55),
             Block::Rule => {
                 rules.push(y + 4.0);
                 y += 9.0;
@@ -333,15 +354,14 @@ fn place(ui: &mut Ui, blocks: &[Block], size: f32, color: Color, width: f32) -> 
             Block::Line { indent, marker, heading, spans } => {
                 let mut x = (*indent as f32 * INDENT).min(width * 0.3);
                 let base = TextStyle::new(size + match heading { 0 => 0.0, 1 => 5.0, 2 => 3.0, _ => 1.5 });
-                if *heading > 0 && y > 0.0 { y += 4.0; }
                 if !marker.is_empty() {
-                    let marker_w = ui.layout_text(marker, &base).size.x;
                     let start = text.len();
                     text.push_str(if marker == ">" { "│" } else { marker });
+                    let layout = ui.layout_text(&text[start..], &base);
                     let at = vec2(x, y);
-                    pieces.push(Piece { at, text: start..text.len(), style: base, color: if marker == ">" { SEMANTIC_TEAL } else { TEXT_SECONDARY }, link: None });
+                    x += INDENT.max(layout.size.x + 6.0);
+                    pieces.push(Piece { at, text: start..text.len(), layout, color: if marker == ">" { SEMANTIC_TEAL } else { TEXT_SECONDARY }, link: None });
                     text.push(' ');
-                    x += INDENT.max(marker_w + 6.0);
                 }
                 let looks = |look| match look {
                     Look::Code => (base.mono(), SWARM_TOOL_INK),
@@ -373,56 +393,66 @@ fn place_line(
 ) -> f32 {
     let start_byte = plain_text.len();
     for span in spans { plain_text.push_str(&span.text); }
-    // The library can wrap text of one kind itself.
-    if let [Span { text, look, link: None }] = spans {
+    let plain = looks(Look::Plain).0;
+    let leading = plain.size * LEADING_EM;
+    // Preserve native shaping for bidirectional prose, code and unbroken text.
+    if let [Span { text, look, link: None }] = spans
+        && (*look == Look::Code || !text.contains(' ') || text.contains('\t')
+            || text.contains(|c| matches!(c, '\u{0590}'..='\u{08ff}' | '\u{200f}' | '\u{202b}' | '\u{202e}' | '\u{2067}')))
+    {
         let (style, color) = looks(*look);
-        let style = style.wrap(width);
-        let height = ui.layout_text(text, &style).size.y;
-        pieces.push(Piece { at: start, text: start_byte..plain_text.len(), style, color, link: None });
+        let layout = ui.layout_text(text, &style.wrap(width));
+        let height = layout.size.y + leading;
+        pieces.push(Piece { at: start, text: start_byte..plain_text.len(), layout, color, link: None });
         return height;
     }
-    // Words are kept whole, also if only a part of one is bold.
-    let mut words = vec![Vec::new()];
-    let mut offset = start_byte;
-    for span in spans {
-        for (i, word) in span.text.split([' ', '\t']).enumerate() {
-            if i > 0 {
-                words.push(Vec::new());
-                offset += 1;
-            }
-            if let Some(last) = words.last_mut().filter(|_| !word.is_empty()) {
-                last.push((word, span, offset..offset + word.len()));
-                offset += word.len();
-            }
-        }
-    }
-    let plain = looks(Look::Plain).0;
-    let space = ui.layout_text("a a", &plain).size.x - ui.layout_text("aa", &plain).size.x;
-    let row_h = ui.layout_text("a", &plain).size.y;
+
+    let space = ui.layout_text("a a", &plain).size.x - ui.layout_text("aa", &plain).size.x
+        + plain.size * WORD_GAP_EM;
+    let row_h = ui.layout_text("a", &plain).size.y + leading;
     let (mut x, mut y) = (0.0, 0.0);
-    for word in words.iter().filter(|word| !word.is_empty()) {
-        let measure = |ui: &mut Ui, (text, look, _): &(&str, &Span, _)| ui.layout_text(text, &looks(look.look).0).size.x;
-        let word_w: f32 = word.iter().map(|part| measure(ui, part)).sum();
-        if x > 0.0 && x + word_w > width {
-            (x, y) = (0.0, y + row_h);
-        }
-        for part in word {
-            let (style, color) = looks(part.1.look);
-            let w = measure(ui, part);
-            let at = start + vec2(x, y);
-            if word_w > width {
-                // Too long for any row, such as a path: it gets rows of its own.
-                let style = style.wrap(width);
-                let height = ui.layout_text(part.0, &style).size.y;
-                pieces.push(Piece { at: start + vec2(0.0, y), text: part.2.clone(), style, color, link: part.1.link.clone() });
-                y += height;
-                x = 0.0;
-            } else {
-                pieces.push(Piece { at, text: part.2.clone(), style, color, link: part.1.link.clone() });
-                x += w;
+    let mut offset = start_byte;
+    // Keep adjacent styles within one word together. Build its runs directly
+    // in the document, avoiding a temporary allocation and second layout per word.
+    let mut first = pieces.len();
+    let mut word_w = 0.0;
+    for span in spans {
+        let (style, color) = looks(span.look);
+        let advance = if style.mono { ui.layout_text("a", &style).size.x } else { space };
+        for token in span.text.split_inclusive([' ', '\t']) {
+            let part = token.strip_suffix([' ', '\t']).unwrap_or(token);
+            if !part.is_empty() {
+                let mut layout = ui.layout_text(part, &style);
+                word_w += layout.size.x;
+                // Rust Glass handles glyph wrapping within long paths and URLs.
+                if layout.size.x > width {
+                    layout = ui.layout_text(part, &style.wrap(width));
+                }
+                pieces.push(Piece {
+                    at: start, text: offset..offset + part.len(), layout, color, link: span.link.clone(),
+                });
             }
+            offset += token.len();
+            if part.len() == token.len() && offset < plain_text.len() {
+                continue;
+            }
+            if x > 0.0 && x + word_w > width {
+                (x, y) = (0.0, y + row_h);
+            }
+            for piece in &mut pieces[first..] {
+                piece.at = start + vec2(x, y);
+                if word_w > width {
+                    y += piece.layout.size.y + leading;
+                } else {
+                    x += piece.layout.size.x;
+                }
+            }
+            if x > 0.0 {
+                x += if token.ends_with('\t') { advance * 4.0 } else { advance };
+            }
+            first = pieces.len();
+            word_w = 0.0;
         }
-        x += if x > 0.0 { space } else { 0.0 };
     }
     if x > 0.0 { y + row_h } else { y }
 }
@@ -496,6 +526,55 @@ mod tests {
     }
 
     #[test]
+    fn plain_and_styled_prose_share_spacing_and_keep_copy_offsets() {
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(400.0, 400.0), 1.0, 0.0, &[]);
+        region(&mut ctx, "prose", rect(0.0, 0.0, 400.0, 400.0), |ui| {
+            let style = TextStyle::new(14.5);
+            let native = ui.layout_text("aa", &style).size;
+            let gap = ui.layout_text("a a", &style).size.x - native.x;
+            let width = ui.layout_text("Café test", &style).size.x + 8.0;
+            for source in ["Café test wrap", "Café **test** [wrap](https://example.org)"] {
+                let doc = place(ui, &parse(source), style.size, TEXT_PRIMARY, width);
+                assert_eq!(doc.text, "Café test wrap");
+                let [Part::Lines { pieces, .. }] = &doc.parts[..] else { panic!() };
+                let [first, second, third] = pieces.as_slice() else { panic!() };
+                let spacing = second.at.x - first.at.x - first.layout.size.x;
+                assert!((spacing - gap - style.size * WORD_GAP_EM).abs() < 0.01);
+                assert_eq!(second.at.y, first.at.y);
+                assert!(third.at.y > native.y);
+                assert_eq!(third.at.x, 0.0);
+                assert_eq!(&doc.text[third.text.clone()], "wrap");
+                assert_eq!(third.link.is_some(), source.contains('['));
+            }
+        });
+        ctx.end_frame();
+    }
+
+    #[test]
+    fn heading_margins_collapse_and_code_keeps_monospace_advance() {
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(400.0, 400.0), 1.0, 0.0, &[]);
+        region(&mut ctx, "headings", rect(0.0, 0.0, 400.0, 400.0), |ui| {
+            let mut tops = Vec::new();
+            for separator in ["\n", "\n\n", "\n\n\n"] {
+                let source = format!("Start{separator}## Heading\nTry `a  b`");
+                let doc = place(ui, &parse(&source), 14.5, TEXT_PRIMARY, 300.0);
+                let [Part::Lines { pieces, .. }] = &doc.parts[..] else { panic!() };
+                let [start, heading, body, a, b] = pieces.as_slice() else { panic!() };
+                assert_eq!(start.at.y, 0.0);
+                tops.push(heading.at.y);
+                assert!(body.at.y > heading.at.y + heading.layout.size.y);
+                let advance = ui.layout_text("a", &TextStyle::new(14.5).mono()).size.x;
+                assert!((b.at.x - a.at.x - advance * 3.0).abs() < 0.01);
+                assert!(doc.text.ends_with("Try a  b"));
+            }
+            assert_eq!(tops, vec![tops[0]; 3]);
+        });
+        ctx.end_frame();
+    }
+
+    #[test]
     fn nothing_is_lost_or_drawn_outside() {
         let long = "x".repeat(300);
         let text = format!("- A **bold word** and `some code` in a line that is long enough to wrap **twice**, {long} end.");
@@ -509,7 +588,7 @@ mod tests {
             assert_eq!(words.join(" "), expected);
             let mut last = vec2(-1.0, 0.0);
             for piece in pieces {
-                let size = ui.layout_text(&doc.text[piece.text.clone()], &piece.style).size;
+                let size = piece.layout.size;
                 assert!(piece.at.x + size.x <= 200.5 && piece.at.y + size.y <= height + 0.5, "{}", &doc.text[piece.text.clone()]);
                 assert!(piece.at.y > last.y || piece.at.x > last.x, "{} is on top of another", &doc.text[piece.text.clone()]);
                 last = piece.at;

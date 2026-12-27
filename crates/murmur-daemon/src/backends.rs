@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use murmur_core::{
     AppConfig, BackendHealth, BackendKind, BackendProbeState, BackendProbes, LocalEngineStatus,
     ModelRegistry, ModelSlotInfo, ModelType, RemoteNode, RemoteNodeStatus, RemoteProtocol,
@@ -653,7 +653,7 @@ const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_CACHE_TTL: Duration = Duration::from_secs(5);
 const REMOTE_OFFLINE_TTL: Duration = Duration::from_secs(8);
-const REMOTE_RETRY_GRACE_TTL: Duration = Duration::from_secs(3);
+const REMOTE_RETRY_TTL: Duration = Duration::from_secs(3);
 const REMOTE_CLOUD_CACHE_TTL: Duration = Duration::from_secs(300);
 const REMOTE_CLOUD_ERROR_TTL: Duration = Duration::from_secs(120);
 const REMOTE_CLOUD_RATE_LIMIT_TTL: Duration = Duration::from_secs(300);
@@ -662,11 +662,12 @@ pub const REMOTE_PROBE_HEADER: &str = "x-murmur-probe";
 #[derive(Debug, Clone)]
 struct RemoteNodeCacheEntry {
     url: String,
-    online: bool,
     latency_ms: f64,
     models: Vec<String>,
     error: Option<String>,
-    consecutive_timeouts: u8,
+    checked_at_ms: i64,
+    last_success_ms: Option<i64>,
+    consecutive_failures: u32,
     next_probe_after: Instant,
 }
 
@@ -690,49 +691,43 @@ fn remote_probe_ttl(url: &str, online: bool, error: Option<&str>) -> Duration {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct RemoteProbeCacheUpdate {
-    online: bool,
-    latency_ms: f64,
-    models: Vec<String>,
-    error: Option<String>,
-    consecutive_timeouts: u8,
-    ttl: Duration,
-}
+type RemoteProbe = Result<(f64, Vec<String>), String>;
 
-fn resolve_remote_probe_cache_update(
-    node_url: &str,
-    ephemeral: bool,
-    prev: Option<&RemoteNodeCacheEntry>,
-    online: bool,
-    latency_ms: f64,
-    models: Vec<String>,
-    error: Option<String>,
-) -> RemoteProbeCacheUpdate {
-    let is_single_timeout_grace = !online
-        && !ephemeral
-        && error.as_deref() == Some("timeout")
-        && prev.is_some_and(|p| p.url == node_url && p.online && p.consecutive_timeouts == 0);
-    if is_single_timeout_grace {
-        let p = prev.expect("checked above");
-        RemoteProbeCacheUpdate {
-            online: true,
-            latency_ms: p.latency_ms,
-            models: p.models.clone(),
-            error: None,
-            consecutive_timeouts: 1,
-            ttl: REMOTE_RETRY_GRACE_TTL,
-        }
-    } else {
-        let consecutive_timeouts = if online { 0 } else { 2 };
-        let ttl = remote_probe_ttl(node_url, online, error.as_deref());
-        RemoteProbeCacheUpdate {
-            online,
+impl RemoteNodeCacheEntry {
+    fn checked(
+        url: &str,
+        previous: Option<&Self>,
+        result: RemoteProbe,
+        checked_at_ms: i64,
+        finished: Instant,
+    ) -> Self {
+        // A replacement endpoint can reuse the old node's name, never its history.
+        let previous = previous.filter(|entry| entry.url == url);
+        let (latency_ms, models, error, last_success_ms, consecutive_failures) = match result {
+            Ok((latency_ms, models)) => (latency_ms, models, None, Some(checked_at_ms), 0),
+            Err(error) => (
+                0.0,
+                Vec::new(),
+                Some(error),
+                previous.and_then(|p| p.last_success_ms),
+                previous.map_or(1, |p| p.consecutive_failures.saturating_add(1)),
+            ),
+        };
+        // Confirm a LAN failure quickly. Cloud providers keep their rate-limit backoff.
+        let ttl = if consecutive_failures == 1 && !is_external_https_url(url) {
+            REMOTE_RETRY_TTL
+        } else {
+            remote_probe_ttl(url, error.is_none(), error.as_deref())
+        };
+        Self {
+            url: url.to_owned(),
             latency_ms,
             models,
             error,
-            consecutive_timeouts,
-            ttl,
+            checked_at_ms,
+            last_success_ms,
+            consecutive_failures,
+            next_probe_after: finished + ttl,
         }
     }
 }
@@ -766,42 +761,32 @@ impl RemoteNodeProber {
     fn build_cached_results(
         nodes: &[(RemoteNode, bool)],
         cache: &HashMap<String, RemoteNodeCacheEntry>,
+        now: Instant,
     ) -> Vec<RemoteNodeStatus> {
-        nodes
-            .iter()
-            .map(|(node, is_dynamic)| {
-                let key = node.name.to_ascii_lowercase();
-                if let Some(entry) = cache.get(&key)
-                    && entry.url == node.url
-                {
-                    RemoteNodeStatus {
-                        name: node.name.clone(),
-                        url: node.url.clone(),
-                        ephemeral: node.ephemeral,
-                        dynamic: *is_dynamic,
-                        online: entry.online,
-                        latency_ms: entry.latency_ms,
-                        models: entry.models.clone(),
-                        active_requests: 0,
-                        decode_tps: 0.0,
-                        error: entry.error.clone(),
-                    }
-                } else {
-                    RemoteNodeStatus {
-                        name: node.name.clone(),
-                        url: node.url.clone(),
-                        ephemeral: node.ephemeral,
-                        dynamic: *is_dynamic,
-                        online: false,
-                        latency_ms: 0.0,
-                        models: Vec::new(),
-                        active_requests: 0,
-                        decode_tps: 0.0,
-                        error: None,
-                    }
-                }
-            })
-            .collect()
+        nodes.iter().map(|(node, is_dynamic)| {
+            let entry = cache.get(&node.name.to_ascii_lowercase()).filter(|e| e.url == node.url);
+            // Allow an ordinary refresh to finish, but never display an old success
+            // indefinitely if it stalls. A cache read cannot invent a failed check.
+            let stale = entry.is_some_and(|e| e.error.is_none()
+                && now >= e.next_probe_after + REMOTE_PROBE_TIMEOUT);
+            let online = entry.is_some_and(|e| e.error.is_none()) && !stale;
+            let live = entry.filter(|_| online);
+            RemoteNodeStatus {
+                name: node.name.clone(),
+                url: node.url.clone(),
+                ephemeral: node.ephemeral,
+                dynamic: *is_dynamic,
+                online,
+                latency_ms: live.map_or(0.0, |e| e.latency_ms),
+                models: live.map(|e| e.models.clone()).unwrap_or_default(),
+                active_requests: 0,
+                decode_tps: 0.0,
+                error: if stale { Some("stale".into()) } else { entry.and_then(|e| e.error.clone()) },
+                checked_at_ms: entry.map(|e| e.checked_at_ms),
+                last_success_ms: entry.and_then(|e| e.last_success_ms),
+                consecutive_failures: entry.map_or(0, |e| e.consecutive_failures),
+            }
+        }).collect()
     }
 
     pub async fn invalidate(&self) {
@@ -825,7 +810,7 @@ impl RemoteNodeProber {
                     .is_some_and(|e| e.url == node.url && now < e.next_probe_after)
             });
             if all_fresh {
-                return Self::build_cached_results(&nodes, &cache);
+                return Self::build_cached_results(&nodes, &cache, Instant::now());
             }
         }
 
@@ -838,96 +823,42 @@ impl RemoteNodeProber {
                 Ok(guard) => guard,
                 Err(_) => {
                     let cache = self.cache.lock().await;
-                    return Self::build_cached_results(&nodes, &cache);
+                    return Self::build_cached_results(&nodes, &cache, Instant::now());
                 }
             }
         };
 
         let now = Instant::now();
-        let mut to_probe: Vec<(usize, RemoteNode, bool, Option<SecretString>)> = Vec::new();
-        let mut results: Vec<Option<RemoteNodeStatus>> = vec![None; nodes.len()];
-
+        let mut pending = FuturesUnordered::new();
         {
             let cache = self.cache.lock().await;
-            for (idx, (node, is_dynamic)) in nodes.iter().enumerate() {
+            for (node, _) in &nodes {
                 let key = node.name.to_ascii_lowercase();
-                if !force
-                    && let Some(entry) = cache.get(&key)
-                    && entry.url == node.url
-                    && now < entry.next_probe_after
+                if !force && cache.get(&key)
+                    .is_some_and(|entry| entry.url == node.url && now < entry.next_probe_after)
                 {
-                    results[idx] = Some(RemoteNodeStatus {
-                        name: node.name.clone(),
-                        url: node.url.clone(),
-                        ephemeral: node.ephemeral,
-                        dynamic: *is_dynamic,
-                        online: entry.online,
-                        latency_ms: entry.latency_ms,
-                        models: entry.models.clone(),
-                        active_requests: 0,
-                        decode_tps: 0.0,
-                        error: entry.error.clone(),
-                    });
                     continue;
                 }
-                let secret = node
-                    .api_key_env
-                    .as_deref()
+                let secret = node.api_key_env.as_deref()
                     .and_then(|k| crate::google_auth::resolve_node_api_key(config, k));
-                to_probe.push((idx, node.clone(), *is_dynamic, secret));
-            }
-        }
-
-        if !to_probe.is_empty() {
-            let futs = to_probe.into_iter().map(|(idx, node, is_dynamic, secret)| {
-                let client = self.client.clone();
-                async move {
-                    let probed = probe_single_remote_node(&client, &node, secret.as_ref()).await;
-                    (idx, node, is_dynamic, probed)
-                }
-            });
-            let probed_list = join_all(futs).await;
-            let finished = Instant::now();
-            let mut cache = self.cache.lock().await;
-            for (idx, node, is_dynamic, (online, latency_ms, models, error)) in probed_list {
-                let key = node.name.to_ascii_lowercase();
-                let updated = resolve_remote_probe_cache_update(
-                    &node.url,
-                    node.ephemeral,
-                    cache.get(&key),
-                    online,
-                    latency_ms,
-                    models,
-                    error,
-                );
-                cache.insert(
-                    key,
-                    RemoteNodeCacheEntry {
-                        url: node.url.clone(),
-                        online: updated.online,
-                        latency_ms: updated.latency_ms,
-                        models: updated.models.clone(),
-                        error: updated.error.clone(),
-                        consecutive_timeouts: updated.consecutive_timeouts,
-                        next_probe_after: finished + updated.ttl,
-                    },
-                );
-                results[idx] = Some(RemoteNodeStatus {
-                    name: node.name,
-                    url: node.url,
-                    ephemeral: node.ephemeral,
-                    dynamic: is_dynamic,
-                    online: updated.online,
-                    latency_ms: updated.latency_ms,
-                    models: updated.models,
-                    active_requests: 0,
-                    decode_tps: 0.0,
-                    error: updated.error,
+                pending.push(async move {
+                    let result = probe_single_remote_node(&self.client, node, secret.as_ref()).await;
+                    (key, node, result, crate::state::now_epoch_ms(), Instant::now())
                 });
             }
         }
 
-        results.into_iter().flatten().collect()
+        // Record each source as soon as it answers. A slow peer must not extend
+        // the timestamp or TTL of other nodes in the same refresh.
+        while let Some((key, node, result, checked_at_ms, finished)) = pending.next().await {
+            let mut cache = self.cache.lock().await;
+            let entry = RemoteNodeCacheEntry::checked(
+                &node.url, cache.get(&key), result, checked_at_ms, finished,
+            );
+            cache.insert(key, entry);
+        }
+        let cache = self.cache.lock().await;
+        Self::build_cached_results(&nodes, &cache, Instant::now())
     }
 }
 
@@ -941,13 +872,13 @@ async fn probe_single_remote_node(
     client: &reqwest::Client,
     node: &RemoteNode,
     api_key: Option<&SecretString>,
-) -> (bool, f64, Vec<String>, Option<String>) {
+) -> RemoteProbe {
     let protocol = node.effective_protocol();
-    let (models_url, req, strip_models_prefix) = match protocol {
+    let (req, strip_models_prefix) = match protocol {
         RemoteProtocol::OpenAi => {
             let url = node.openai_endpoint_url("/models");
             if url.is_empty() {
-                return (false, 0.0, Vec::new(), Some("empty node url".to_string()));
+                return Err("empty node url".to_string());
             }
             let lower = url.to_ascii_lowercase();
             let mut rb = client.get(&url);
@@ -958,12 +889,12 @@ async fn probe_single_remote_node(
             }
             let strip_prefix = lower.contains("generativelanguage.googleapis.com")
                 || lower.contains("/v1beta/openai/");
-            (url, apply_auth(rb, api_key), strip_prefix)
+            (apply_auth(rb, api_key), strip_prefix)
         }
         RemoteProtocol::Anthropic => {
             let base = node.api_base_url();
             if base.is_empty() {
-                return (false, 0.0, Vec::new(), Some("empty node url".to_string()));
+                return Err("empty node url".to_string());
             }
             let url = format!("{base}/v1/models");
             let mut rb = client.get(&url).header("anthropic-version", "2023-06-01");
@@ -972,7 +903,7 @@ async fn probe_single_remote_node(
             {
                 rb = rb.header("x-api-key", key.expose());
             }
-            (url, rb, false)
+            (rb, false)
         }
         RemoteProtocol::Gemini => {
             let base = node.api_base_url();
@@ -982,7 +913,7 @@ async fn probe_single_remote_node(
                 .unwrap_or(&base)
                 .trim_end_matches('/');
             if root.is_empty() {
-                return (false, 0.0, Vec::new(), Some("empty node url".to_string()));
+                return Err("empty node url".to_string());
             }
             let url = format!("{root}/v1beta/models");
             let mut rb = client.get(&url);
@@ -991,24 +922,25 @@ async fn probe_single_remote_node(
             {
                 rb = rb.header("x-goog-api-key", key.expose());
             }
-            (url, rb, true)
+            (rb, true)
         }
     };
-    let _ = &models_url;
     let start = Instant::now();
     match req.send().await {
         Ok(resp) if resp.status().is_success() => {
-            let latency_ms = round_2(start.elapsed().as_secs_f64() * 1000.0);
-            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
-            let models = parse_remote_models_payload(&body, strip_models_prefix);
-            (true, latency_ms, models, None)
+            let body = resp.json::<Value>().await.map_err(|err| {
+                if err.is_timeout() { "timeout" } else { "invalid model list" }.to_owned()
+            })?;
+            let models = parse_remote_models_payload(&body, strip_models_prefix)
+                .ok_or_else(|| "invalid model list".to_owned())?;
+            Ok((round_2(start.elapsed().as_secs_f64() * 1000.0), models))
         }
         Ok(resp) => {
             let status = resp.status().as_u16();
             if node.ephemeral {
                 debug!(node = %node.name, status, "ephemeral remote node returned non-success");
             }
-            (false, 0.0, Vec::new(), Some(format!("HTTP {status}")))
+            Err(format!("HTTP {status}"))
         }
         Err(err) => {
             let reason = if err.is_connect() {
@@ -1021,7 +953,7 @@ async fn probe_single_remote_node(
             if node.ephemeral {
                 debug!(node = %node.name, reason = %reason, "ephemeral remote node offline");
             }
-            (false, 0.0, Vec::new(), Some(reason))
+            Err(reason)
         }
     }
 }
@@ -1029,20 +961,41 @@ async fn probe_single_remote_node(
 /// Parses a remote `/v1/models` (or Gemini `/v1beta/models`) payload while filtering out
 /// already-proxied transitive peer models (preventing mutual `PeerA <-> PeerB` model-list
 /// amplification loops) and deduplicating.
-fn parse_remote_models_payload(body: &Value, strip_models_prefix: bool) -> Vec<String> {
-    let items = body
-        .get("data")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-        .or_else(|| body.get("models").and_then(Value::as_array));
-
-    let Some(arr) = items else {
-        return Vec::new();
-    };
-
+fn parse_remote_models_payload(body: &Value, strip_models_prefix: bool) -> Option<Vec<String>> {
+    if body.get("error").is_some_and(|e| !e.is_null())
+        || body.get("errors").is_some_and(|e| !e.is_null() && !e.as_array().is_some_and(Vec::is_empty))
+        || body["ok"] == false || body["success"] == false
+        || body["type"] == "error" || body["object"] == "error"
+    {
+        return None;
+    }
+    let data = body.get("data").and_then(Value::as_array);
+    let items = data.filter(|rows| !rows.is_empty())
+        .or_else(|| body.get("models").and_then(Value::as_array))
+        .or(data)?;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for item in arr {
+    // An empty catalog or one containing only filtered artifacts is reachable.
+    // A nonempty array with no identifiable model is not a model catalog.
+    let mut recognized = items.is_empty();
+    for item in items {
+        let Some(raw_id) = item.get("id")
+            .or_else(|| item.get("name"))
+            .or_else(|| item.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        let id = if strip_models_prefix {
+            raw_id.strip_prefix("models/").unwrap_or(raw_id).trim()
+        } else {
+            raw_id
+        };
+        if id.is_empty() || id.contains(char::is_control) {
+            continue;
+        }
+        recognized = true;
         // Skip entries that are already proxied from another remote node on the peer.
         if item
             .get("node")
@@ -1062,28 +1015,14 @@ fn parse_remote_models_payload(body: &Value, strip_models_prefix: bool) -> Vec<S
         {
             continue;
         }
-        let Some(raw_id) = item
-            .get("id")
-            .or_else(|| item.get("name"))
-            .or_else(|| item.get("model"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-        else {
-            continue;
-        };
-        let id = if strip_models_prefix {
-            raw_id.strip_prefix("models/").unwrap_or(raw_id).trim()
-        } else {
-            raw_id
-        };
-        if id.is_empty() || ModelRegistry::is_auxiliary_artifact(id) {
+        if ModelRegistry::is_auxiliary_artifact(id) {
             continue;
         }
         if seen.insert(id.to_string()) {
             out.push(id.to_string());
         }
     }
-    out
+    recognized.then_some(out)
 }
 
 /// Converts online remote node models into `UnifiedModelInfo` entries prefixed as
@@ -2005,7 +1944,7 @@ mod tests {
                 {"id": "mmproj-BF16.gguf", "owned_by": "llama-server"}
             ]
         });
-        let models = parse_remote_models_payload(&payload, false);
+        let models = parse_remote_models_payload(&payload, false).unwrap();
         assert_eq!(
             models,
             vec![
@@ -2024,7 +1963,7 @@ mod tests {
                 {"name": "gemini-2.0-flash"}
             ]
         });
-        let models = parse_remote_models_payload(&payload, true);
+        let models = parse_remote_models_payload(&payload, true).unwrap();
         assert_eq!(
             models,
             vec![
@@ -2059,92 +1998,110 @@ mod tests {
         );
     }
 
+    fn fixture_node(url: &str, ephemeral: bool) -> RemoteNode {
+        RemoteNode {
+            name: "Example".into(), url: url.into(), ephemeral,
+            api_key_env: None, protocol: RemoteProtocol::OpenAi,
+        }
+    }
+
+    fn cached(entry: &RemoteNodeCacheEntry, node: &RemoteNode, now: Instant) -> RemoteNodeStatus {
+        let cache = HashMap::from([("example".to_string(), entry.clone())]);
+        RemoteNodeProber::build_cached_results(&[(node.clone(), true)], &cache, now).remove(0)
+    }
+
     #[test]
-    fn remote_prober_single_timeout_grace_prevents_nyx_offline_flap() {
-        let nyx_url = "http://100.64.0.10:11435";
+    fn only_actual_checks_advance_failure_counts_and_timestamps() {
+        let url = "http://example.invalid";
         let now = Instant::now();
+        let ok = RemoteNodeCacheEntry::checked(url, None, Ok((12.5, vec!["local".into()])), 1000, now);
+        let first = RemoteNodeCacheEntry::checked(url, Some(&ok), Err("timeout".into()), 6000, now);
+        let second = RemoteNodeCacheEntry::checked(url, Some(&first), Err("HTTP 503".into()), 9000, now);
+        let back = RemoteNodeCacheEntry::checked(url, Some(&second), Ok((5.0, vec![])), 17000, now);
+        assert_eq!(first.next_probe_after, now + REMOTE_RETRY_TTL);
+        assert_eq!(second.next_probe_after, now + REMOTE_OFFLINE_TTL);
+        for ephemeral in [false, true] {
+            let node = fixture_node(url, ephemeral);
+            let before = cached(&ok, &node, now);
+            assert!(before.online);
+            assert_eq!(before.checked_at_ms, Some(1000));
+            assert_eq!(before, cached(&ok, &node, now + Duration::from_secs(1)));
+            let failed = cached(&first, &node, now);
+            assert!(!failed.online && failed.models.is_empty());
+            assert_eq!(failed.checked_at_ms, Some(6000));
+            assert_eq!(failed.last_success_ms, Some(1000));
+            assert_eq!(failed.consecutive_failures, 1);
+            assert_eq!(failed.error.as_deref(), Some("timeout"));
+            assert_eq!(failed.health_label(), "Unconfirmed");
+            assert_eq!(failed, cached(&first, &node, now + Duration::from_secs(1)));
+            let down = cached(&second, &node, now);
+            assert_eq!(down.health_label(), "Offline");
+            assert_eq!(down.last_success_ms, Some(1000));
+            assert_eq!(down.consecutive_failures, 2);
+            let live = cached(&back, &node, now);
+            assert!(live.online && live.models.is_empty() && live.error.is_none());
+            assert_eq!(live.consecutive_failures, 0);
+            assert_eq!(live.last_success_ms, Some(17000));
+        }
+    }
 
-        // (a) First probe succeeds -> online = true, consecutive_timeouts = 0
-        let first = resolve_remote_probe_cache_update(
-            nyx_url,
-            false,
-            None,
-            true,
-            12.5,
-            vec!["qwen4".to_string()],
-            None,
+    #[test]
+    fn stalled_refresh_and_replaced_urls_cannot_claim_a_cached_success() {
+        let now = Instant::now();
+        let node = fixture_node("http://example.invalid", false);
+        let old = RemoteNodeCacheEntry::checked(&node.url, None, Ok((3.0, vec!["old".into()])), 123, now);
+        let stale = cached(&old, &node, old.next_probe_after + REMOTE_PROBE_TIMEOUT);
+        assert!(!stale.online && stale.models.is_empty());
+        assert_eq!(stale.error.as_deref(), Some("stale"));
+        assert_eq!(stale.consecutive_failures, 0);
+        assert_eq!(stale.checked_at_ms, Some(123));
+        assert_eq!(stale.last_success_ms, Some(123));
+
+        let replacement = fixture_node("https://replacement.invalid", true);
+        let unknown = cached(&old, &replacement, now);
+        assert!(!unknown.online && unknown.models.is_empty());
+        assert_eq!(unknown.checked_at_ms, None);
+        assert_eq!(unknown.last_success_ms, None);
+        let failed = RemoteNodeCacheEntry::checked(
+            &replacement.url, Some(&old), Err("HTTP 429".into()), 456, now,
         );
-        assert!(first.online);
-        assert_eq!(first.consecutive_timeouts, 0);
-        assert_eq!(first.models, vec!["qwen4".to_string()]);
-        assert_eq!(first.ttl, REMOTE_CACHE_TTL);
-
-        let entry_online = RemoteNodeCacheEntry {
-            url: nyx_url.to_string(),
-            online: first.online,
-            latency_ms: first.latency_ms,
-            models: first.models.clone(),
-            error: first.error.clone(),
-            consecutive_timeouts: first.consecutive_timeouts,
-            next_probe_after: now + first.ttl,
-        };
-
-        // (b) Non-ephemeral previously-online peer hits 1 "timeout" -> grace keeps online = true,
-        // preserves cached models, sets consecutive_timeouts = 1, ttl = REMOTE_RETRY_GRACE_TTL
-        let single_timeout = resolve_remote_probe_cache_update(
-            nyx_url,
-            false,
-            Some(&entry_online),
-            false,
-            0.0,
-            Vec::new(),
-            Some("timeout".to_string()),
+        assert_eq!(failed.consecutive_failures, 1);
+        assert_eq!(failed.last_success_ms, None);
+        assert_eq!(failed.next_probe_after, now + REMOTE_CLOUD_RATE_LIMIT_TTL);
+        let retry = RemoteNodeCacheEntry::checked(
+            &replacement.url, Some(&failed), Err("timeout".into()), 789, now,
         );
-        assert!(single_timeout.online);
-        assert_eq!(single_timeout.latency_ms, 12.5);
-        assert_eq!(single_timeout.models, vec!["qwen4".to_string()]);
-        assert_eq!(single_timeout.error, None);
-        assert_eq!(single_timeout.consecutive_timeouts, 1);
-        assert_eq!(single_timeout.ttl, REMOTE_RETRY_GRACE_TTL);
+        assert_eq!(retry.next_probe_after, now + REMOTE_CLOUD_ERROR_TTL);
+    }
 
-        let entry_grace = RemoteNodeCacheEntry {
-            url: nyx_url.to_string(),
-            online: single_timeout.online,
-            latency_ms: single_timeout.latency_ms,
-            models: single_timeout.models.clone(),
-            error: single_timeout.error.clone(),
-            consecutive_timeouts: single_timeout.consecutive_timeouts,
-            next_probe_after: now + single_timeout.ttl,
-        };
+    #[test]
+    fn empty_remote_catalog_is_distinct_from_a_non_catalog() {
+        use serde_json::json;
+        for payload in [
+            json!({"data":[]}), json!({"models":[]}), json!({"data":[{"id":"other","node":"peer"}]}),
+        ] {
+            assert_eq!(parse_remote_models_payload(&payload, false), Some(vec![]));
+        }
+        for payload in [
+            json!(null), json!({}), json!({"data":{}}), json!({"models":[{"name":"   "}]}),
+            json!({"data":[{"message":"invalid"}]}), json!({"error":"busy", "data":[]}),
+            json!({"errors":["invalid"],"models":[]}), json!({"ok":false,"data":[]}),
+        ] {
+            assert_eq!(parse_remote_models_payload(&payload, false), None);
+        }
+    }
 
-        // (c) Second consecutive "timeout" -> flips online = false, consecutive_timeouts = 2
-        let second_timeout = resolve_remote_probe_cache_update(
-            nyx_url,
-            false,
-            Some(&entry_grace),
-            false,
-            0.0,
-            Vec::new(),
-            Some("timeout".to_string()),
-        );
-        assert!(!second_timeout.online);
-        assert_eq!(second_timeout.consecutive_timeouts, 2);
-        assert_eq!(second_timeout.error.as_deref(), Some("timeout"));
-        assert_eq!(second_timeout.ttl, REMOTE_OFFLINE_TTL);
-
-        // (d) Immediate TCP "offline" on a previously-online peer -> flips online = false immediately
-        let immediate_offline = resolve_remote_probe_cache_update(
-            nyx_url,
-            false,
-            Some(&entry_online),
-            false,
-            0.0,
-            Vec::new(),
-            Some("offline".to_string()),
-        );
-        assert!(!immediate_offline.online);
-        assert_eq!(immediate_offline.consecutive_timeouts, 2);
-        assert_eq!(immediate_offline.error.as_deref(), Some("offline"));
-        assert_eq!(immediate_offline.ttl, REMOTE_OFFLINE_TTL);
+    #[tokio::test]
+    async fn html_with_a_success_status_is_a_failed_probe() {
+        let app = axum::Router::new().route("/v1/models", axum::routing::get(|| async {
+            axum::response::Html("<html>sign in</html>")
+        }));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = fixture_node(&format!("http://{}", tcp.local_addr().unwrap()), true);
+        let server = tokio::spawn(async move { axum::serve(tcp, app).await });
+        let client = reqwest::Client::builder().no_proxy().timeout(REMOTE_PROBE_TIMEOUT).build().unwrap();
+        let outcome = probe_single_remote_node(&client, &node, None).await;
+        server.abort();
+        assert_eq!(outcome, Err("invalid model list".to_owned()));
     }
 }
