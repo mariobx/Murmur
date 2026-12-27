@@ -109,6 +109,7 @@ const GOOGLE_WAVE_COLORS: [Color; 4] = [
     Color::hex(0x34A853), // Google Green
 ];
 
+mod answer;
 mod canvas;
 mod chat;
 mod graph;
@@ -121,6 +122,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+use answer::*;
 use chat::*;
 use graph::*;
 use helpers::*;

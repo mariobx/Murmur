@@ -34,6 +34,9 @@ pub(super) struct ChatState {
     scrolled_up: bool,
     /// How far the conversation can be scrolled.
     scroll_end: f32,
+    pub(super) answers: AnswerState,
+    /// The request that was last scrolled to.
+    seen_request: Option<u64>,
     /// Height of the message field and its buttons, below the conversation.
     composer_h: f32,
 }
@@ -51,6 +54,8 @@ impl ChatState {
         self.ending = None;
         self.scrolled_up = false;
         self.draft.clear();
+        self.answers = AnswerState::default();
+        self.seen_request = None;
     }
 
     /// Picks the agent to show after the node or the list of agents changed.
@@ -109,7 +114,7 @@ pub(super) fn draw_chat(
     }
     match live.agents.agents.iter().find(|agent| Some(&agent.id) == chat.agent.as_ref()) {
         Some(agent) => {
-            draw_conversation(ui, agent, chat);
+            draw_conversation(ui, agent, chat, &mut command);
             let top = ui.used().max.y;
             draw_composer(ui, agent, chat, &mut command);
             let height = ui.used().max.y - top;
@@ -126,11 +131,11 @@ pub(super) fn draw_chat(
     command
 }
 
-fn small(size: f32) -> TextStyle {
+pub(super) fn small(size: f32) -> TextStyle {
     TextStyle::new(size)
 }
 
-fn eyebrow(ui: &mut Ui, text: &str, color: Color) {
+pub(super) fn eyebrow(ui: &mut Ui, text: &str, color: Color) {
     ui.styled_text(text, small(9.5).weight(Weight::Semibold).mono(), color);
     ui.space(3.0);
 }
@@ -254,7 +259,14 @@ fn agent_status(agent: &AgentView) -> (&'static str, Color) {
     }
 }
 
-fn draw_conversation(ui: &mut Ui, agent: &AgentView, chat: &mut ChatState) {
+fn draw_conversation(
+    ui: &mut Ui,
+    agent: &AgentView,
+    chat: &mut ChatState,
+    command: &mut Option<AgentCommand>,
+) {
+    chat.answers.note_open(agent, ui.ctx.time);
+    let mut request_top = None;
     let height = (ui.available_height() - chat.composer_h).max(80.0);
     if !chat.scrolled_up {
         set_scroll_offset(ui, SCROLL, vec2(0.0, chat.scroll_end));
@@ -273,7 +285,12 @@ fn draw_conversation(ui: &mut Ui, agent: &AgentView, chat: &mut ChatState) {
                 ui.styled_text("Send a message to begin.", small(11.5), TEXT_MUTED);
             }
             for line in &agent.chat {
-                draw_line(ui, line);
+                if let ChatLine::Asks { id, request, outcome: None, .. } = &**line {
+                    request_top = request_top.or(Some((*id, ui.next_pos().y - start.y)));
+                    draw_request(ui, agent, *id, request, &mut chat.answers, command);
+                } else {
+                    draw_line(ui, line);
+                }
                 ui.space(8.0);
             }
         });
@@ -286,6 +303,19 @@ fn draw_conversation(ui: &mut Ui, agent: &AgentView, chat: &mut ChatState) {
     if (end - chat.scroll_end).abs() > 0.5 {
         chat.scroll_end = end;
         ui.ctx.request_repaint();
+    }
+    chat.typing |= std::mem::take(&mut chat.answers.typing);
+    // A request that does not fit is shown from its start, so its buttons come after all of it.
+    if let Some((id, top)) = request_top
+        && chat.seen_request != Some(id)
+        && !chat.scrolled_up
+    {
+        chat.seen_request = Some(id);
+        if top < end {
+            set_scroll_offset(ui, SCROLL, vec2(0.0, top));
+            chat.scrolled_up = true;
+            ui.ctx.request_repaint();
+        }
     }
 }
 
@@ -314,13 +344,9 @@ fn draw_line(ui: &mut Ui, line: &ChatLine) {
                 ui.styled_text(title, small(11.0).mono(), SWARM_TOOL_INK);
             });
         }
-        ChatLine::Asks { what, open: true, .. } => draw_tinted_card(ui, SEMANTIC_AMBER, |ui| {
-            eyebrow(ui, "NEEDS YOU", SEMANTIC_AMBER);
-            ui.styled_text(what, small(11.5), TEXT_PRIMARY);
-            ui.styled_text("Stop refuses this and ends the turn.", small(10.5), TEXT_SECONDARY);
-        }),
-        ChatLine::Asks { what, .. } => {
-            ui.styled_text(what, small(11.0), TEXT_SECONDARY);
+        ChatLine::Asks { what, outcome, .. } => {
+            let outcome = outcome.unwrap_or("Waiting");
+            ui.styled_text(&format!("{outcome}: {what}"), small(11.0), TEXT_SECONDARY);
         }
         ChatLine::Note(text) => {
             ui.styled_text(text, small(11.0), TEXT_MUTED);
@@ -515,6 +541,80 @@ mod tests {
         screen.frame(&[Event::Scroll(vec2(0.0, -9000.0))]);
         screen.wait();
         assert!(!screen.state.chat.scrolled_up);
+    }
+
+    fn ask(screen: &mut Screen, id: u64, command: &str) {
+        let data = serde_json::json!({
+            "call": { "title": "Harmless", "rawInput": { "command": command } },
+            "options": [{ "id": "yes", "name": "Yes", "allows": true },
+                        { "id": "no", "name": "No", "allows": false }],
+        });
+        let request = crate::requests::Request::permission(&data);
+        let line = ChatLine::Asks { id, what: command.into(), request, outcome: None };
+        screen.live.agents.agents[0].chat.push(Arc::new(line));
+    }
+
+    /// Clicks down the left edge of the buttons until something is sent.
+    fn click_first_button(screen: &mut Screen) -> SwarmAction {
+        for y in (300..640).step_by(8) {
+            screen.frame(&[Event::PointerMoved(vec2(900.0, y as f32))]);
+            screen.frame(&[Event::PointerDown]);
+            let action = screen.frame(&[Event::PointerUp]);
+            if action != SwarmAction::None {
+                return action;
+            }
+        }
+        SwarmAction::None
+    }
+
+    #[test]
+    fn a_request_is_approved_only_on_purpose() {
+        let mut screen = Screen::new();
+        screen.add_agent("a", "site");
+        screen.live.agents.started = Some("a".into());
+        screen.live.agents.shown = Some("a".into());
+        screen.click(1050.0, 690.0);
+        ask(&mut screen, 7, "make");
+        screen.wait();
+        assert_eq!(screen.frame(&[Event::Key(Key::Enter)]), SwarmAction::None);
+
+        let approve = AgentCommand::Choose { id: "a".into(), request: 7, option: Some("yes".into()) };
+        assert_eq!(click_first_button(&mut screen), SwarmAction::Agent(approve));
+        let place = screen.ctx.input.press_origin;
+
+        // The next request takes its place. A second click of a double click must not approve it.
+        screen.live.agents.agents[0].chat.clear();
+        ask(&mut screen, 8, "make");
+        screen.frame(&[]);
+        screen.frame(&[Event::PointerDown]);
+        assert_eq!(screen.frame(&[Event::PointerUp]), SwarmAction::None);
+        screen.wait();
+        screen.click(place.x, place.y);
+        let approve = AgentCommand::Choose { id: "a".into(), request: 8, option: Some("yes".into()) };
+        screen.frame(&[Event::PointerDown]);
+        assert_eq!(screen.frame(&[Event::PointerUp]), SwarmAction::Agent(approve));
+
+        // Not while an answer is on its way.
+        screen.live.agents.agents[0].answering = true;
+        assert_eq!(click_first_button(&mut screen), SwarmAction::None);
+    }
+
+    #[test]
+    fn a_long_request_is_shown_from_its_start() {
+        let mut screen = Screen::new();
+        screen.add_agent("a", "site");
+        screen.live.agents.started = Some("a".into());
+        screen.live.agents.shown = Some("a".into());
+        for _ in 0..20 {
+            screen.live.agents.agents[0].chat.push(Arc::new(ChatLine::You("before".into())));
+        }
+        screen.wait();
+        let before = screen.state.chat.scroll_end;
+        ask(&mut screen, 7, &"echo\n".repeat(200));
+        screen.wait();
+        assert!(screen.state.chat.scroll_end > before + 1000.0);
+        assert!(screen.state.chat.scrolled_up);
+        assert_eq!(click_first_button(&mut screen), SwarmAction::None, "the buttons come after the text");
     }
 
     #[test]

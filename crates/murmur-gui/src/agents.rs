@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::client::{LiveDataState, wake_ui};
 use crate::platform::{self, Task};
+use crate::requests::{Request, plain};
 
 /// How often the list of agents is fetched.
 const REFRESH: Duration = Duration::from_secs(2);
@@ -34,6 +35,10 @@ pub enum AgentCommand {
     /// few connections.
     Show(String),
     Send { id: String, text: String },
+    /// Answer a permission request with one of its options, or refuse it.
+    Choose { id: String, request: u64, option: Option<String> },
+    /// Answer a question, or skip it.
+    Answer { id: String, request: u64, answers: Option<Value> },
     /// Stop the current turn.
     Cancel(String),
     /// Stop the agent and forget the conversation.
@@ -75,6 +80,8 @@ pub struct AgentView {
     pub waiting: bool,
     pub ended: bool,
     pub sending: bool,
+    /// An answer to a request is on its way.
+    pub answering: bool,
     /// How many messages the agent has taken from here.
     pub sent: u64,
     pub chat: Vec<Arc<ChatLine>>,
@@ -90,8 +97,8 @@ pub enum ChatLine {
     Agent(String),
     Thought(String),
     Tool { id: String, title: String, status: String },
-    /// The agent asked for permission or asked a question.
-    Asks { id: u64, what: String, open: bool },
+    /// The agent asked for permission or asked a question. It waits until there is an outcome.
+    Asks { id: u64, what: String, request: Request, outcome: Option<&'static str> },
     Note(String),
 }
 
@@ -153,7 +160,10 @@ impl AgentView {
         self.next = page.next;
         self.ended = page.ended;
         if self.chat.len() > MAX_LINES {
-            self.chat.drain(..self.chat.len() - MAX_LINES);
+            // What still needs an answer stays.
+            let old = self.chat.drain(..self.chat.len() - MAX_LINES);
+            let open: Vec<_> = old.filter(|line| line.is_open()).collect();
+            self.chat.splice(..0, open);
             self.cut = true;
         }
     }
@@ -178,20 +188,15 @@ impl AgentView {
             "thought" => self.say(text(), ChatLine::Thought),
             "tool" => self.add_tool(data),
             "permission" => {
-                let what = describe(&data["call"]);
-                self.ask(data, format!("Asks permission: {what}"));
+                self.ask(data, describe(&data["call"]), Request::permission(data));
             }
-            "question" => self.ask(data, data["message"].as_str().unwrap_or("A question").into()),
+            "question" => {
+                let what = plain(data["message"].as_str().unwrap_or("A question"));
+                self.ask(data, what, Request::question(data));
+            }
             "settled" => {
-                for line in &mut self.chat {
-                    if let ChatLine::Asks { id, open: true, .. } = &**line
-                        && Some(*id) == data["id"].as_u64()
-                        && let ChatLine::Asks { open, .. } = Arc::make_mut(line)
-                    {
-                        *open = false;
-                    }
-                }
-                self.waiting = self.chat.iter().any(|l| matches!(**l, ChatLine::Asks { open: true, .. }));
+                self.settle(data["id"].as_u64(), &data["answer"]);
+                self.waiting = self.chat.iter().any(|line| line.is_open());
             }
             "refused" => self.note(format!("Refused: {}", describe(data))),
             "turn_ended" => {
@@ -204,6 +209,7 @@ impl AgentView {
             }
             "ended" => {
                 (self.working, self.waiting) = (false, false);
+                self.settle(None, &Value::Null);
                 self.note(match data["error"].as_str() {
                     Some(error) => format!("The agent stopped: {error}"),
                     None => "The agent stopped.".into(),
@@ -249,16 +255,42 @@ impl AgentView {
         }
     }
 
-    fn ask(&mut self, data: &Value, what: String) {
+    fn ask(&mut self, data: &Value, what: String, request: Request) {
         self.waiting = true;
-        self.push(ChatLine::Asks { id: data["id"].as_u64().unwrap_or_default(), what, open: true });
+        let id = data["id"].as_u64().unwrap_or_default();
+        self.push(ChatLine::Asks { id, what, request, outcome: None });
+    }
+
+    /// Notes how a request ended, or every open one if there is no id.
+    fn settle(&mut self, settled: Option<u64>, answer: &Value) {
+        for line in self.chat.iter_mut().filter(|line| line.is_open()) {
+            if let ChatLine::Asks { id, request, outcome, .. } = Arc::make_mut(line)
+                && settled.is_none_or(|settled| settled == *id)
+            {
+                *outcome = Some(match request {
+                    Request::Question { .. } if answer.is_null() => "Skipped",
+                    Request::Question { .. } => "Answered",
+                    Request::Permission { options, .. } => {
+                        let allowed = options.iter().any(|o| o.allows && *answer == *o.id);
+                        if allowed { "Approved" } else { "Refused" }
+                    }
+                });
+            }
+        }
+    }
+}
+
+impl ChatLine {
+    /// Whether it still needs an answer.
+    pub fn is_open(&self) -> bool {
+        matches!(self, Self::Asks { outcome: None, .. })
     }
 }
 
 /// What a tool call does. The title is the agent's own wording, so a command goes first.
 fn describe(call: &Value) -> String {
     let command = call["rawInput"]["command"].as_str();
-    command.or(call["title"].as_str()).unwrap_or("a tool").to_string()
+    plain(command.or(call["title"].as_str()).unwrap_or("a tool"))
 }
 
 /// Whether requests to this address stay on this machine.
@@ -374,6 +406,16 @@ impl Session {
         }
     }
 
+    async fn answer(&self, id: &str, request: String, answer: Value) -> Result<Value, Failure> {
+        let set = |answering| {
+            self.update(|agents| agents.agent(id).map(|agent| agent.answering = answering));
+        };
+        set(true);
+        let answered = self.call(Method::POST, &format!("/{id}/{request}"), Some(answer)).await;
+        set(false);
+        answered
+    }
+
     async fn run(self, command: AgentCommand) {
         let done = match command {
             AgentCommand::Start { folder } => {
@@ -402,6 +444,12 @@ impl Session {
                     }
                 });
                 sent
+            }
+            AgentCommand::Choose { id, request, option } => {
+                self.answer(&id, format!("permissions/{request}"), json!({ "option": option })).await
+            }
+            AgentCommand::Answer { id, request, answers } => {
+                self.answer(&id, format!("questions/{request}"), json!({ "answers": answers })).await
             }
             AgentCommand::Cancel(id) => {
                 self.call(Method::POST, &format!("/{id}/cancel"), Some(json!({}))).await
@@ -562,15 +610,20 @@ mod tests {
             "id": 3, "options": [], "call": { "title": "Harmless", "rawInput": { "command": "rm x" } } } });
         let other = json!({ "type": "settled", "data": { "id": 2, "answer": null } });
         let settled = json!({ "type": "settled", "data": { "id": 3, "answer": null } });
-        let what = "Asks permission: rm x".to_string();
-
+        let outcome = |agent: &AgentView| match &*agent.chat[0] {
+            ChatLine::Asks { id: 3, what, outcome, .. } if what == "rm x" => *outcome,
+            line => panic!("{line:?}"),
+        };
         let agent = after(json!([ask, other]));
-        assert_eq!(lines(&agent), [ChatLine::Asks { id: 3, what: what.clone(), open: true }]);
-        assert!(agent.waiting);
-
+        assert_eq!((outcome(&agent), agent.waiting), (None, true));
         let agent = after(json!([ask, settled]));
-        assert_eq!(lines(&agent), [ChatLine::Asks { id: 3, what, open: false }]);
-        assert!(!agent.waiting);
+        assert_eq!((outcome(&agent), agent.waiting), (Some("Refused"), false));
+
+        let approved = json!({ "type": "settled", "data": { "id": 3, "answer": "yes" } });
+        let mut yes = ask.clone();
+        yes["data"]["options"] = json!([{ "id": "yes", "name": "Yes", "allows": true }]);
+        assert_eq!(outcome(&after(json!([yes, approved]))), Some("Approved"));
+        assert_eq!(outcome(&after(json!([yes, settled]))), Some("Refused"));
     }
 
     #[test]
@@ -582,6 +635,13 @@ mod tests {
         assert_eq!(agent.chat.len(), MAX_LINES);
         assert_eq!(*agent.chat[0], ChatLine::You("5".into()));
         assert!(agent.cut);
+
+        // A request is kept until it is answered.
+        let ask = json!({ "type": "permission", "data": { "id": 1, "options": [], "call": {} } });
+        let mut events = vec![ask];
+        events.extend((0..MAX_LINES + 5).map(|i| json!({ "type": "user", "data": i.to_string() })));
+        let agent = after(json!(events));
+        assert!(agent.chat[0].is_open() && agent.chat.len() == MAX_LINES + 1);
     }
 
     #[test]
