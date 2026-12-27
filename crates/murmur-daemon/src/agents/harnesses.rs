@@ -277,6 +277,7 @@ pub fn build_launch(
                 env_remove,
                 session_meta: Default::default(),
                 ask_mode: None,
+                approve_all: false,
             })
         }
         Some("claude-code") => {
@@ -319,6 +320,7 @@ pub fn build_launch(
                 env_remove,
                 session_meta: Default::default(),
                 ask_mode: None,
+                approve_all: false,
             })
         }
         None => {

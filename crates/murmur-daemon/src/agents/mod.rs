@@ -66,6 +66,8 @@ pub struct Launch {
     session_meta: Map<String, Value>,
     /// The mode in which the agent asks first. Starting fails if the agent does not accept it.
     ask_mode: Option<String>,
+    /// The user chose to approve everything this agent asks. Questions still wait for an answer.
+    approve_all: bool,
 }
 
 impl Launch {
@@ -92,6 +94,7 @@ impl Launch {
             env_remove: list_secret_env_keys(secrets_env),
             session_meta: Map::from_iter([("claudeCode".to_string(), options)]),
             ask_mode: Some("default".into()),
+            approve_all: false,
         }
     }
 }
@@ -190,6 +193,7 @@ struct Shared {
     pending: Mutex<HashMap<u64, Pending>>,
     next_id: AtomicU64,
     ask_mode: Option<String>,
+    approve_all: bool,
     /// The mode the agent last reported.
     mode: Mutex<Option<String>>,
 }
@@ -236,10 +240,11 @@ impl Shared {
         Allowance::covering(&tool, call, &self.folder)
     }
 
-    fn is_allowed(&self, allowance: &Allowance) -> bool {
+    /// Whether the user has already approved a call that needs this.
+    fn is_allowed(&self, allowance: Option<&Allowance>) -> bool {
         self.in_turn.load(Ordering::SeqCst)
             && !self.stopped.load(Ordering::SeqCst)
-            && lock(&self.allowed).iter().any(|allowed| allowed.what == *allowance)
+            && (self.approve_all || lock(&self.allowed).iter().any(|allowed| Some(&allowed.what) == allowance))
     }
 
     fn refuse_all(&self) {
@@ -357,6 +362,7 @@ impl Agent {
             pending: Mutex::default(),
             next_id: AtomicU64::new(1),
             ask_mode: launch.ask_mode.clone(),
+            approve_all: launch.approve_all,
             mode: Mutex::default(),
         });
         let meta = launch.session_meta.clone();
@@ -519,8 +525,8 @@ async fn converse(
                 let mut approvals = options.iter().filter(|option| option.allows);
                 let approval = approvals.next().filter(|_| approvals.next().is_none());
                 let allowance = approval.and_then(|_| on_permission.allowance(&call));
-                if let (Some(approval), Some(allowance)) = (approval, &allowance)
-                    && on_permission.is_allowed(allowance)
+                if let Some(approval) = approval
+                    && on_permission.is_allowed(allowance.as_ref())
                 {
                     on_permission.emit(AgentEvent::AutoApproved(call));
                     return responder.respond(permission_answer(&request, Some(approval.id.clone())));

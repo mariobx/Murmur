@@ -312,6 +312,45 @@ async fn an_allowed_command_runs_until_it_is_taken_back() {
 }
 
 #[tokio::test]
+async fn everything_is_approved_only_if_the_user_chose_that() {
+    let daemon = daemon(true, true).await;
+    let id = daemon.start().await;
+    daemon.say(&id, "run").await;
+    let (events, _) = daemon.read(&id, 0, "permission").await;
+    assert!(events.iter().all(|event| event["type"] != "auto_approved"));
+
+    let start = json!({ "folder": daemon.folder.path(), "approve_all": true });
+    let (status, agent) = daemon.call(Method::POST, "", start.clone()).await;
+    assert_eq!((status, &agent["approve_all"]), (StatusCode::OK, &json!(true)));
+    let id = agent["id"].as_str().unwrap();
+    daemon.say(id, "run").await;
+    let (events, next) = daemon.read(id, 0, "turn_ended").await;
+    let has = |kind: &str| events.iter().any(|event| event["type"] == kind);
+    assert!(has("auto_approved") && !has("permission"), "{events:?}");
+    assert!(events.contains(&json!({ "type": "text", "data": "once" })), "never the agent's own always: {events:?}");
+
+    // Stopping it also stops the approvals.
+    daemon.say(id, "run on").await;
+    daemon.read(id, next, "auto_approved").await;
+    let path = format!("/{id}/cancel");
+    assert_eq!(daemon.call(Method::POST, &path, json!({})).await.0, StatusCode::OK);
+    let entry = daemon.state.agents.get(id).unwrap();
+    assert!(!lock(&entry.agent).as_ref().unwrap().shared.is_allowed(None));
+
+    let pretend_remote = axum::middleware::from_fn(move |mut request: Request, next: Next| {
+        request.extensions_mut().insert(ConnectInfo("192.168.1.5:5000".parse::<SocketAddr>().unwrap()));
+        next.run(request)
+    });
+    let app = crate::build_router(Arc::clone(&daemon.state)).layer(pretend_remote);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/v1/agents", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let answer = daemon.client.post(url).bearer_auth(&daemon.token).json(&start).send().await.unwrap();
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    daemon.state.agents.stop_all().await;
+}
+
+#[tokio::test]
 async fn a_saved_chat_is_listed_and_opened_once() {
     let daemon = daemon(true, true).await;
     let folder = daemon.folder.path().display();
