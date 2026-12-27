@@ -1180,7 +1180,8 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let result = resolve_jailed_path(&root, "subdir/newfile.txt");
         assert!(result.is_ok());
-        let expected = root.join("subdir/newfile.txt");
+        // On macOS the folder for temporary files is behind a link.
+        let expected = fs::canonicalize(&root).unwrap().join("subdir/newfile.txt");
         assert_eq!(result.unwrap(), expected);
         let _ = fs::remove_dir_all(&tmp);
     }
