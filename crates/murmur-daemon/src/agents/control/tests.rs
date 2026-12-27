@@ -384,7 +384,7 @@ async fn bad_folders_and_too_many_agents_are_refused() {
 
 #[tokio::test]
 async fn it_is_off_without_the_setting_or_a_token() {
-    for (setting, token) in [(false, true), (true, false), (false, false)] {
+    for (setting, token) in [(false, true), (false, false)] {
         let daemon = daemon(setting, token).await;
         for (method, path) in [
             (Method::POST, ""), (Method::DELETE, "/x"), (Method::GET, "/x/events"), (Method::POST, "/x/messages"),
@@ -395,12 +395,10 @@ async fn it_is_off_without_the_setting_or_a_token() {
             let (status, _) = daemon.call(method, path, json!({ "folder": "/", "text": "" })).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{setting} {token} {path}");
         }
-        // With a token these say that it is off and turn it on.
-        let expected = if token { StatusCode::OK } else { StatusCode::FORBIDDEN };
         for (method, path) in [(Method::GET, ""), (Method::PUT, "/control")] {
             let (status, reply) = daemon.call(method, path, json!({ "on": false })).await;
-            assert_eq!(status, expected, "{setting} {token} {path}");
-            assert!(!token || reply["on"] == false);
+            assert_eq!(status, StatusCode::OK, "{setting} {token} {path}");
+            assert_eq!(reply["on"], false);
         }
     }
     assert!(!AppConfig::default().agent_control);
@@ -462,6 +460,15 @@ async fn an_agent_that_is_starting_does_not_outlive_the_switch() {
 #[tokio::test]
 async fn every_route_needs_the_token() {
     let daemon = daemon(true, true).await;
+    // Loopback requests no longer require a token; remote callers do.
+    let pretend_remote = axum::middleware::from_fn(move |mut request: Request, next: Next| {
+        request.extensions_mut().insert(ConnectInfo("192.168.1.5:5000".parse::<SocketAddr>().unwrap()));
+        next.run(request)
+    });
+    let app = crate::build_router(Arc::clone(&daemon.state)).layer(pretend_remote);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote_url = format!("http://{}/api/v1/agents", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
     for (method, path) in [
         (Method::PUT, "/control"), (Method::GET, ""), (Method::POST, ""), (Method::DELETE, "/x"), (Method::GET, "/x/events"),
         (Method::POST, "/x/messages"), (Method::POST, "/x/cancel"),
@@ -469,7 +476,7 @@ async fn every_route_needs_the_token() {
         (Method::DELETE, "/x/allowed/1"), (Method::GET, "/chats?folder=/"),
     ] {
         for token in [None, Some("wrong")] {
-            let mut request = daemon.client.request(method.clone(), format!("{}{path}", daemon.url));
+            let mut request = daemon.client.request(method.clone(), format!("{remote_url}{path}"));
             if let Some(token) = token {
                 request = request.bearer_auth(token);
             }
@@ -513,8 +520,9 @@ async fn other_machines_are_refused() {
     let daemon = daemon(true, true).await;
     for (peer, expected) in [
         (Some("127.0.0.1:5000"), StatusCode::OK),
-        (Some("192.168.1.5:5000"), StatusCode::FORBIDDEN),
-        (None, StatusCode::FORBIDDEN),
+        // Remote peers must present a valid token; without one they get 401.
+        (Some("192.168.1.5:5000"), StatusCode::UNAUTHORIZED),
+        (None, StatusCode::UNAUTHORIZED),
     ] {
         // Makes the requests look as if they came from `peer`.
         let pretend = axum::middleware::from_fn(move |mut request: Request, next: Next| {

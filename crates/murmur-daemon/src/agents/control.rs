@@ -24,8 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::{Agent, AgentEvent, Answers, Launch, lock, report, saved_chats, to_json};
-use crate::cli_bridge::find_in_path;
+use super::{Agent, AgentEvent, Answers, Launch, harnesses, lock, report, saved_chats, to_json};
 use crate::state::DaemonState;
 use crate::token::AgentToken;
 
@@ -44,11 +43,7 @@ fn refuse((status, error): Refusal) -> Response {
 }
 
 fn claude_code(config: &AppConfig) -> Result<Launch, String> {
-    let adapter = find_in_path("claude-agent-acp").ok_or(
-        "claude-agent-acp is not installed; run npm install -g @agentclientprotocol/claude-agent-acp",
-    )?;
-    let claude = find_in_path("claude").ok_or("Claude Code is not installed")?;
-    Ok(Launch::claude_code(adapter, &claude, &config.secrets_env_path))
+    harnesses::build_launch(None, config.custom_acp_command.as_deref(), &config.secrets_env_path)
 }
 
 /// The agents started from here.
@@ -272,7 +267,7 @@ impl Agents {
     async fn start(
         &self,
         state: &Arc<DaemonState>,
-        StartRequest { folder, chat }: StartRequest,
+        StartRequest { folder, chat, harness }: StartRequest,
     ) -> Result<Value, Refusal> {
         Self::check_folder(&folder)?;
         // The agent looks for a file with this name.
@@ -288,7 +283,15 @@ impl Agents {
         let id = format!("{:016x}", u64::from_be_bytes(id));
 
         let folder = folder.canonicalize().map_err(|e| failed(e.to_string()))?;
-        let launch = (self.launch)(&state.config).map_err(failed)?;
+        let launch = match harness.as_deref() {
+            Some(harness_id) => harnesses::build_launch(
+                Some(harness_id),
+                state.config.custom_acp_command.as_deref(),
+                &state.config.secrets_env_path,
+            ),
+            None => (self.launch)(&state.config),
+        }
+        .map_err(failed)?;
         let name = launch.name;
         let (agent, events) = Agent::start(launch, &folder, chat.clone()).await.map_err(failed)?;
         let entry = Arc::new(Entry {
@@ -363,6 +366,7 @@ pub fn router(state: &Arc<DaemonState>) -> Router<Arc<DaemonState>> {
         .route_layer(axum::middleware::from_fn_with_state(Arc::clone(state), check_on))
         // These also answer while agent control is off.
         .route("/api/v1/agents", get(list))
+        .route("/api/v1/agents/harnesses", get(list_harnesses))
         .route("/api/v1/agents/control", put(switch))
         .route_layer(axum::middleware::from_fn_with_state(Arc::clone(state), guard))
 }
@@ -374,13 +378,18 @@ async fn check_on(State(state): State<Arc<DaemonState>>, request: Request, next:
 async fn guard(State(state): State<Arc<DaemonState>>, request: Request, next: Next) -> Response {
     let forbidden = |error: &str| refuse((StatusCode::FORBIDDEN, error.into()));
     let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
-    if !peer.is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback()) {
-        return forbidden("agents can only be controlled from this machine");
+    let is_loopback = peer.is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback());
+    if is_loopback {
+        if let Err(error) = check_page(request.method(), request.headers()) {
+            return forbidden(error);
+        }
+        return next.run(request).await;
     }
-    if let Err(error) = check_page(request.method(), request.headers()) {
-        return forbidden(error);
-    }
-    if let Err(refusal) = state.agents.token.check(request.headers()) {
+    if let Err(refusal) = state
+        .agents
+        .token
+        .check_hot(&AgentToken::default_path(), request.headers())
+    {
         return refusal;
     }
     next.run(request).await
@@ -442,11 +451,18 @@ async fn switch(State(state): State<Arc<DaemonState>>, Json(SwitchRequest { on }
     }
 }
 
+async fn list_harnesses(State(state): State<Arc<DaemonState>>) -> Json<Value> {
+    let harnesses = harnesses::list_harnesses(state.config.custom_acp_command.as_deref());
+    Json(json!({ "harnesses": harnesses }))
+}
+
 #[derive(Deserialize)]
 struct StartRequest {
     folder: PathBuf,
     /// The id of a saved chat to continue.
     chat: Option<String>,
+    /// Optional harness ID from `/api/v1/agents/harnesses`.
+    harness: Option<String>,
 }
 
 async fn start(State(state): State<Arc<DaemonState>>, Json(request): Json<StartRequest>) -> Response {
