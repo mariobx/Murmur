@@ -2374,7 +2374,7 @@ dependencies = [
  "png",
  "reqwest",
  "rust-glass 0.4.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "rust-glass 0.4.0 (git+https://github.com/nypoet/rust-glass?rev=1ece8444cd936ff24a5ac1ed26c30debd8aa77f3)",
+ "rust-glass 0.4.0 (git+https://github.com/nypoet/rust-glass?rev=edbcd6e3d7cd0bfc4c6925e88cd8c97d66d90af4)",
  "serde",
  "serde_json",
  "tempfile",
@@ -3504,7 +3504,7 @@ dependencies = [
 [[package]]
 name = "rust-glass"
 version = "0.4.0"
-source = "git+https://github.com/nypoet/rust-glass?rev=1ece8444cd936ff24a5ac1ed26c30debd8aa77f3#1ece8444cd936ff24a5ac1ed26c30debd8aa77f3"
+source = "git+https://github.com/nypoet/rust-glass?rev=edbcd6e3d7cd0bfc4c6925e88cd8c97d66d90af4#edbcd6e3d7cd0bfc4c6925e88cd8c97d66d90af4"
 dependencies = [
  "accesskit",
  "accesskit_winit",
