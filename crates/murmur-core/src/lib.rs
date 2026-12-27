@@ -48,7 +48,7 @@ pub use swarm::{
     MURMUR_HDR_AGENT, MURMUR_HDR_ATTEMPT, MURMUR_HDR_CORRELATION, MURMUR_HDR_GOAL,
     MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT, MURMUR_HDR_REASON, MURMUR_HDR_SESSION,
     MURMUR_HDR_TASK, MURMUR_HDR_WORKSPACE, SwarmEvent, SwarmEventIngestRequest,
-    SwarmEventIngestResponse, SwarmOrchestratorState, SwarmPhase, SwarmRunSummary,
+    PeerAccess, SwarmEventIngestResponse, SwarmOrchestratorState, SwarmPhase, SwarmRunSummary,
     SwarmSnapshotResponse, SwarmTokenKind, compose_orchestrator_id, normalize_harness_name,
     split_orchestrator_id, truncate_utf8, workspace_basename,
 };

@@ -162,6 +162,21 @@ pub fn compose_orchestrator_id(
     }
 }
 
+/// Identify the owner-side peer card, including events from older daemons.
+/// Only use this on orchestrator names or keys, never on a route's node.
+pub fn is_thisbe_peer(name: &str) -> bool {
+    let harness = name.split_once('·').map_or(name, |(h, _)| h);
+    harness.trim().eq_ignore_ascii_case("Thisbe")
+}
+
+/// Resources available to this requesting machine and project at dispatch.
+/// Display metadata only. Never used to authorize or route a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAccess {
+    pub nodes: u16,
+    pub models: u16,
+}
+
 /// Lifecycle phase of an active or completed endpoint/subagent request in the Swarm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -241,6 +256,8 @@ pub enum SwarmEvent {
         asked_model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_access: Option<PeerAccess>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         route_reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -597,6 +614,8 @@ pub struct SwarmRunSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_access: Option<PeerAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
@@ -764,6 +783,7 @@ impl SwarmEventIngestRequest {
                     model,
                     asked_model,
                     task_type: clean_opt(self.task_type),
+                    peer_access: None,
                     route_reason: clean_opt(self.route_reason),
                     attempt: self.attempt,
                     prompt_preview: truncate_utf8(
@@ -863,6 +883,7 @@ mod tests {
             model: "Qwen3.8-27B-Coder390".to_string(),
             asked_model: "colab/Qwen3.8-27B-Coder390".to_string(),
             task_type: Some("fix".to_string()),
+            peer_access: None,
             route_reason: Some("highest pass@1 on fix".to_string()),
             attempt: Some(1),
             prompt_preview: "Fix off-by-one in parser.rs".to_string(),

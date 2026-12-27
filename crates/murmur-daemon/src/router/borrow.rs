@@ -51,7 +51,7 @@ pub(super) async fn serve(
         parent_request_id: None,
         orchestrator: compose_orchestrator_id(&orchestrator, folder.to_str(), None),
         agent_name: None, node, backend: BackendKind::Remote, model: target.model.clone(),
-        asked_model: target.route(), task_type: Some("peer".into()), route_reason: None,
+        asked_model: target.route(), task_type: Some("peer".into()), peer_access: None, route_reason: None,
         attempt: None, prompt_preview: String::new(), system_preview: None,
         stream: payload["stream"] == true, trace_id: None, span_id: None,
     });

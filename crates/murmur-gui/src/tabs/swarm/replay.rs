@@ -319,6 +319,7 @@ pub(super) fn span_to_dispatch_event(s: &LlmSpanSummary) -> SwarmEvent {
         model,
         asked_model: s.asked_model.clone(),
         task_type: (!s.span_kind.trim().is_empty()).then(|| s.span_kind.clone()),
+        peer_access: None,
         route_reason: Some(format!("Replayed span from {}", s.source)),
         attempt: Some(1),
         prompt_preview: s.input_preview.clone(),

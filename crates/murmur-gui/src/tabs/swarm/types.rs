@@ -278,6 +278,7 @@ pub(super) struct SwarmRun {
     pub(super) model: String,
     pub(super) asked_model: String,
     pub(super) task_type: Option<String>,
+    pub(super) peer_access: Option<murmur_core::PeerAccess>,
     pub(super) route_reason: Option<String>,
     pub(super) attempt: Option<u32>,
     pub(super) phase: SwarmPhase,

@@ -19,6 +19,7 @@ use super::*;
             model: model.to_string(),
             asked_model: format!("{node}/{model}"),
             task_type: Some("code".to_string()),
+            peer_access: None,
             route_reason: Some("test route".to_string()),
             attempt: Some(1),
             prompt_preview: format!("Prompt for {req_id}"),
@@ -27,6 +28,82 @@ use super::*;
             trace_id: Some(format!("trace-{req_id}")),
             span_id: None,
         }
+    }
+
+    fn peer_dispatch(id: &str, person: &str, counts: Option<(u16, u16)>) -> SwarmEvent {
+        let mut event = sample_dispatch(id, "local", "shared-model", None, None);
+        if let SwarmEvent::Dispatch { orchestrator, task_type, peer_access, .. } = &mut event {
+            *orchestrator = format!("Thisbe · {person}");
+            *task_type = Some("peer".into());
+            *peer_access = counts.map(|(nodes, models)| murmur_core::PeerAccess { nodes, models });
+        }
+        event
+    }
+
+    #[test]
+    fn peer_card_and_hover_exclude_the_six_node_host_even_when_alone() {
+        let mut snapshot = crate::app::build_demo_live_state().snapshot.unwrap();
+        let mut remote = snapshot.remote_nodes[0].clone();
+        remote.online = true;
+        snapshot.remote_nodes = (1..=5).map(|n| {
+            remote.name = format!("remote-{n}");
+            remote.clone()
+        }).collect();
+        assert_eq!(count_online_nodes(Some(&snapshot), true), 6);
+        let mut graph = SwarmGraph::default();
+        let tip = |graph: &SwarmGraph, key: &str| {
+            build_swarm_hover_tooltip(
+                graph, &HitTarget::Core(key.into()), None, Some(&snapshot), None,
+                AccentPreset::default(), SwarmMode::Live, false, true,
+            ).unwrap().subtitle
+        };
+        let key = "thisbe · alex";
+        graph.ingest_event(&peer_dispatch("one", "Alex", Some((1, 2))), Some(&snapshot));
+        let capacity = peer_capacity(&graph, key).unwrap();
+        assert_eq!(capacity.nodes(), 1);
+        assert_eq!(capacity.label(), "1 node · 2 models");
+        assert!(tip(&graph, key).contains("1 node · 2 models"));
+        graph.ingest_event(&peer_dispatch("two", "Robin", Some((2, 3))), None);
+        assert!(tip(&graph, "thisbe · robin").contains("2 nodes · 3 models"));
+        graph.ingest_event(&sample_dispatch("borrow", "Thisbe · Alex", "model", None, None), None);
+        assert!(tip(&graph, "antigravity").contains("6 nodes online"));
+        assert!(tip(&graph, key).contains("1 node · 2 models"));
+    }
+
+    #[test]
+    fn same_named_peers_keep_distinct_counts_after_the_workspace_length_limit() {
+        let mut graph = SwarmGraph::default();
+        let name = "a".repeat(50);
+        let other = format!("{name} (2)");
+        graph.ingest_event(&peer_dispatch("one", &name, Some((1, 1))), None);
+        graph.ingest_event(&peer_dispatch("two", &other, Some((1, 2))), None);
+        assert_eq!(graph.active_cores().len(), 2);
+        let label = |name: &str| peer_capacity(&graph, &format!("thisbe · {name}")).unwrap().label();
+        assert_eq!(label(&name), "1 node · 1 model");
+        assert_eq!(label(&other), "1 node · 2 models");
+    }
+
+    #[test]
+    fn peer_counts_never_add_scopes_or_reuse_completed_access() {
+        let mut graph = SwarmGraph::default();
+        let label = |graph: &SwarmGraph| peer_capacity(graph, "thisbe · alex").unwrap().label();
+        assert_eq!(label(&graph), "Thisbe peer");
+        for id in ["one", "two"] {
+            graph.ingest_event(&peer_dispatch(id, "Alex", Some((1, 2))), None);
+        }
+        assert_eq!(label(&graph), "1 node · 2 models");
+        graph.ingest_event(&peer_dispatch("small", "Alex", Some((1, 1))), None);
+        assert_eq!(label(&graph), "Thisbe peer");
+        for id in ["one", "two"] {
+            graph.runs.get_mut(id).unwrap().phase = SwarmPhase::Done;
+        }
+        assert_eq!(label(&graph), "1 node · 1 model");
+        graph.ingest_event(&peer_dispatch("legacy", "Alex", None), None);
+        assert_eq!(label(&graph), "Thisbe peer");
+        graph.runs.get_mut("small").unwrap().phase = SwarmPhase::Done;
+        assert_eq!(label(&graph), "Thisbe peer");
+        graph.runs.get_mut("legacy").unwrap().phase = SwarmPhase::Error;
+        assert_eq!(label(&graph), "Thisbe peer");
     }
 
     #[test]
@@ -1365,6 +1442,7 @@ use super::*;
                 model: "k3.1-pro".to_string(),
                 asked_model: "kimi/k3.1-pro".to_string(),
                 task_type: Some("fix".to_string()),
+                peer_access: None,
                 route_reason: None,
                 attempt: Some(1),
                 prompt_preview: "Fix OverviewView.tsx".to_string(),
@@ -1460,6 +1538,7 @@ use super::*;
                 model: "Ornith-1.5-35B-A3B".to_string(),
                 asked_model: "Ornith-1.5-35B-A3B".to_string(),
                 task_type: None,
+                peer_access: None,
                 route_reason: None,
                 attempt: None,
                 prompt_preview: "fix".to_string(),
@@ -1508,6 +1587,7 @@ use super::*;
                 model: "qwen".to_string(),
                 asked_model: "nous/qwen".to_string(),
                 task_type: None,
+                peer_access: None,
                 route_reason: None,
                 attempt: None,
                 prompt_preview: "code".to_string(),
@@ -1691,6 +1771,7 @@ use super::*;
                 model: "gemini-2.5-pro".to_string(),
                 asked_model: "google/gemini-2.5-pro".to_string(),
                 task_type: Some("subagent".to_string()),
+                peer_access: None,
                 route_reason: None,
                 attempt: Some(1),
                 prompt_preview: "Upgrade swarm".to_string(),
@@ -1715,6 +1796,7 @@ use super::*;
                 model: "deepseek/deepseek-v4-flash".to_string(),
                 asked_model: "nous/deepseek/deepseek-v4-flash".to_string(),
                 task_type: Some("code".to_string()),
+                peer_access: None,
                 route_reason: None,
                 attempt: Some(1),
                 prompt_preview: "Write helpers".to_string(),
@@ -2275,6 +2357,7 @@ fn startup_hydration_skips_already_finished_ephemeral_commands_and_terminal_runs
         model: "qwen4".to_string(),
         asked_model: "strata/qwen4".to_string(),
         task_type: None,
+        peer_access: None,
         route_reason: None,
         attempt: None,
         phase: SwarmPhase::Done,
@@ -2299,6 +2382,14 @@ fn startup_hydration_skips_already_finished_ephemeral_commands_and_terminal_runs
     live_run.request_id = "req-live".to_string();
     live_run.phase = SwarmPhase::Streaming;
     live_run.ended_at_ms = None;
+
+    let mut peer = live_run.clone();
+    peer.request_id = "live-peer".into();
+    peer.orchestrator = "Thisbe · Alex".into();
+    peer.task_type = Some("peer".into());
+    peer.peer_access = Some(murmur_core::PeerAccess { nodes: 1, models: 2 });
+    graph.hydrate_from_summaries(&[peer], None);
+    assert_eq!(peer_capacity(&graph, "thisbe · alex").unwrap().label(), "1 node · 2 models");
 
     let mut child = live_run.clone();
     child.request_id = "child".into();

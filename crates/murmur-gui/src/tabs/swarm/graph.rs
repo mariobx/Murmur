@@ -94,6 +94,9 @@ impl SwarmGraph {
 
     pub(super) fn normalize_orch_key(name: &str) -> String {
         let trimmed = name.trim();
+        if murmur_core::swarm::is_thisbe_peer(trimmed) {
+            return trimmed.to_ascii_lowercase();
+        }
         if trimmed.is_empty() {
             "orchestrator".to_string()
         } else {
@@ -1373,6 +1376,7 @@ impl SwarmGraph {
                 model,
                 asked_model,
                 task_type,
+                peer_access,
                 route_reason,
                 attempt,
                 prompt_preview,
@@ -1390,8 +1394,9 @@ impl SwarmGraph {
                     model,
                 );
                 if !resolved_dispatch_orch.trim().is_empty() {
-                    if self.orchestrator.name == "Orchestrator"
-                        || self.orchestrator.updated_at_ms == 0
+                    if !murmur_core::swarm::is_thisbe_peer(&resolved_dispatch_orch)
+                        && (self.orchestrator.name == "Orchestrator"
+                            || self.orchestrator.updated_at_ms == 0)
                     {
                         self.orchestrator.name = resolved_dispatch_orch.clone();
                     }
@@ -1441,6 +1446,9 @@ impl SwarmGraph {
                     }
                     if existing.trace_id.is_none() && trace_id.is_some() {
                         existing.trace_id = trace_id.clone();
+                    }
+                    if peer_access.is_some() {
+                        existing.peer_access = *peer_access;
                     }
                     if existing.route_reason.is_none() && route_reason.is_some() {
                         existing.route_reason = route_reason.clone();
@@ -1537,6 +1545,7 @@ impl SwarmGraph {
                     model: clean_model.clone(),
                     asked_model: asked_model.clone(),
                     task_type: task_type.clone(),
+                    peer_access: *peer_access,
                     route_reason: route_reason.clone(),
                     attempt: *attempt,
                     phase: SwarmPhase::Prompting,
@@ -1757,6 +1766,7 @@ impl SwarmGraph {
                             model: model.clone(),
                             asked_model: model.clone(),
                             task_type: None,
+                            peer_access: None,
                             route_reason: None,
                             attempt: None,
                             prompt_preview: String::new(),
@@ -2001,6 +2011,7 @@ impl SwarmGraph {
                 model: s.model.clone(),
                 asked_model: s.asked_model.clone(),
                 task_type: s.task_type.clone(),
+                peer_access: s.peer_access,
                 route_reason: s.route_reason.clone(),
                 attempt: s.attempt,
                 prompt_preview: s.prompt_preview.clone(),

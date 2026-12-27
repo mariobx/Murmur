@@ -458,6 +458,11 @@ impl SwarmTracker {
         session_id: Option<&str>,
         now_ms: i64,
     ) -> (String, String, Option<String>) {
+        // A Thisbe contact is a display name, never a workspace owner.
+        // Keep the full name so contacts with long common prefixes stay distinct.
+        if murmur_core::swarm::is_thisbe_peer(raw_name) {
+            return (raw_name.trim().to_ascii_lowercase(), raw_name.trim().to_string(), None);
+        }
         let composed = if raw_name.trim().is_empty() {
             self.orchestrator.name.clone()
         } else {
@@ -687,7 +692,7 @@ impl SwarmTracker {
             {
                 continue;
             }
-            if is_generic_transport_client(&orch.name) {
+            if is_generic_transport_client(&orch.name) || murmur_core::swarm::is_thisbe_peer(&orch.name) {
                 continue;
             }
             // Prefer workspace-qualified active orchestrators over bare idle ones.
@@ -730,6 +735,7 @@ impl SwarmTracker {
                 orch.updated_at_ms > 0
                     && now_ms.saturating_sub(orch.updated_at_ms) <= max_age_ms
                     && !is_generic_transport_client(&orch.name)
+                    && !murmur_core::swarm::is_thisbe_peer(&orch.name)
             })
             .collect();
         if candidates.is_empty() {
@@ -938,6 +944,7 @@ impl SwarmTracker {
                 model,
                 asked_model,
                 task_type,
+                peer_access,
                 route_reason,
                 attempt,
                 prompt_preview,
@@ -974,7 +981,10 @@ impl SwarmTracker {
                     if entry.status.eq_ignore_ascii_case("idle") {
                         entry.status = "active".to_string();
                     }
-                    self.orchestrator = entry.clone();
+                    // Keep unlabelled local events attached to the local default.
+                    if !murmur_core::swarm::is_thisbe_peer(&clean_name) {
+                        self.orchestrator = entry.clone();
+                    }
                     clean_name
                 } else {
                     if self.orchestrator.updated_at_ms == 0 {
@@ -1001,6 +1011,7 @@ impl SwarmTracker {
                     model: model.clone(),
                     asked_model: asked_model.clone(),
                     task_type: task_type.clone(),
+                    peer_access: *peer_access,
                     route_reason: route_reason.clone(),
                     attempt: *attempt,
                     phase: SwarmPhase::Prompting,
@@ -1066,6 +1077,7 @@ impl SwarmTracker {
                         model: model.clone(),
                         asked_model: model.clone(),
                         task_type: None,
+                        peer_access: None,
                         route_reason: None,
                         attempt: None,
                         phase: SwarmPhase::Prompting,
@@ -1164,6 +1176,7 @@ impl SwarmTracker {
                         model: model.clone(),
                         asked_model: model.clone(),
                         task_type: None,
+                        peer_access: None,
                         route_reason: None,
                         attempt: None,
                         phase: SwarmPhase::Prompting,
@@ -4206,6 +4219,7 @@ mod tests {
                 model: "demo-model".to_string(),
                 asked_model: "demo-model".to_string(),
                 task_type: Some("code".to_string()),
+                peer_access: None,
                 route_reason: Some("lowest latency".to_string()),
                 attempt: Some(1),
                 prompt_preview: "Write unit tests".to_string(),
@@ -4337,6 +4351,7 @@ mod tests {
                     model: "m".to_string(),
                     asked_model: "m".to_string(),
                     task_type: None,
+                    peer_access: None,
                     route_reason: None,
                     attempt: None,
                     prompt_preview: String::new(),
@@ -4570,6 +4585,7 @@ mod tests {
                     model: "Qwen3-Coder-32B".to_string(),
                     asked_model: "local/Qwen3-Coder-32B".to_string(),
                     task_type: None,
+                    peer_access: None,
                     route_reason: None,
                     attempt: None,
                     prompt_preview: "test".to_string(),
@@ -4603,6 +4619,25 @@ mod tests {
     }
 
     #[test]
+    fn thisbe_contact_never_claims_local_work_or_a_matching_project() {
+        let mut tracker = SwarmTracker::default();
+        let now = 2_000_000;
+        let peer = "Thisbe · Alex";
+        let (key, name, workspace) = tracker.resolve_canonical_orch(peer, None, now);
+        assert!(workspace.is_none());
+        tracker.orchestrators.insert(key, SwarmOrchestratorState {
+            name, workspace, updated_at_ms: now, status: "active".into(), ..Default::default()
+        });
+        assert_eq!(tracker.recent_active_orchestrator(now, 1000), None);
+        assert_eq!(tracker.correlate_unattributed_orchestrator(
+            now, 1000, "local", "shared", "work on Alex", None,
+        ), None);
+        for local in ["Alex", "curl", "Local Client · Alex"] {
+            assert_ne!(tracker.resolve_canonical_orch(local, None, now).1, peer);
+        }
+    }
+
+    #[test]
     fn correlate_unattributed_orchestrator_avoids_cross_chat_stealing() {
         let mut tracker = SwarmTracker::default();
         let t0 = 2_000_000_i64;
@@ -4633,6 +4668,7 @@ mod tests {
                 model: "k3.1-pro".to_string(),
                 asked_model: "kimi/k3.1-pro".to_string(),
                 task_type: Some("fix".to_string()),
+                peer_access: None,
                 route_reason: None,
                 attempt: Some(1),
                 prompt_preview: "Fix fuzzer_llm/harness.py".to_string(),
@@ -4732,6 +4768,7 @@ mod tests {
                 model: "qwen".to_string(),
                 asked_model: "nous/qwen".to_string(),
                 task_type: None,
+                peer_access: None,
                 route_reason: None,
                 attempt: None,
                 prompt_preview: "fix".to_string(),
@@ -4790,6 +4827,7 @@ mod tests {
                 model: "gemma-4-12B-agentic-v2".to_string(),
                 asked_model: "NYX/gemma-4-12B-agentic-v2".to_string(),
                 task_type: Some("code".to_string()),
+                peer_access: None,
                 route_reason: None,
                 attempt: Some(1),
                 prompt_preview: "write liquidGlass.ts".to_string(),
@@ -4971,6 +5009,7 @@ mod tests {
                 model: "unknown".to_string(),
                 asked_model: "unknown".to_string(),
                 task_type: None,
+                peer_access: None,
                 route_reason: None,
                 attempt: None,
                 prompt_preview: String::new(),

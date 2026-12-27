@@ -80,6 +80,7 @@ pub(super) fn draw_right_inspector_panel(
 
             if let SwarmSelection::Core(core_key) = &active_sel
                 && state.mode == SwarmMode::Live
+                && !murmur_core::swarm::is_thisbe_peer(core_key)
             {
                 draw_core_view_switch(ui, &mut chat);
                 if chat.open {
@@ -265,20 +266,24 @@ pub(super) fn draw_core_inspector_body(
 ) {
     let cores = graph.active_cores();
     let multi_core = cores.len() > 1;
-    let orch = cores
-        .iter()
-        .find(|(k, _, _)| k == core_key)
+    let selected = cores.iter().find(|(k, _, _)| k == core_key);
+    // A peer can fade while its inspector is open. Never substitute another core's data.
+    if selected.is_none() && murmur_core::swarm::is_thisbe_peer(core_key) {
+        ui.styled_text("Thisbe activity has ended.", TextStyle::new(11.2), TEXT_MUTED);
+        return;
+    }
+    let orch = selected
         .map(|(_, _, st)| st.clone())
         .or_else(|| cores.first().map(|(_, _, st)| st.clone()))
         .unwrap_or_else(|| graph.orchestrator.clone());
-    let resolved_key = cores
-        .iter()
-        .find(|(k, _, _)| k == core_key)
+    let resolved_key = selected
         .map(|(k, _, _)| k.clone())
         .unwrap_or_else(|| SwarmGraph::normalize_orch_key(&orch.name));
 
-    // Per-Core metrics when 2+ Cores are active (shows strictly the clicked Core!)
-    let core_runs: Vec<&SwarmRun> = if multi_core {
+    let peer = peer_capacity(graph, &resolved_key);
+    // Completed host runs may still be in the graph when only a peer is visible.
+    let per_core = multi_core || peer.is_some();
+    let core_runs: Vec<&SwarmRun> = if per_core {
         graph
             .runs
             .values()
@@ -287,7 +292,7 @@ pub(super) fn draw_core_inspector_body(
     } else {
         graph.runs.values().collect()
     };
-    let core_agg = if multi_core {
+    let core_agg = if per_core {
         let mut a = FleetAggregate {
             active_routes: 0,
             total_routes: core_runs.len(),
@@ -321,7 +326,7 @@ pub(super) fn draw_core_inspector_body(
     };
 
     let (status_lbl, status_col, is_active) = orchestrator_status_presentation(
-        &orch.status,
+        if peer.is_some() { "idle" } else { &orch.status },
         core_agg.active_routes,
         mode,
         replay_playing,
@@ -445,7 +450,9 @@ pub(super) fn draw_core_inspector_body(
     // Orchestrator Mode strip with 1-click unlock overrides (Triage / Off)
     let (_, parsed_ws) = split_orchestrator_id(&orch.name);
     let ws_opt = orch.workspace.clone().or(parsed_ws);
-    if let Some(pol) = match_orch_policy(&live.orch_policies, ws_opt.as_deref()) {
+    if peer.is_none()
+        && let Some(pol) = match_orch_policy(&live.orch_policies, ws_opt.as_deref())
+    {
         ui.space(10.0);
         draw_recessed_card(ui, |ui| {
             let mode_lbl = match pol.mode {
@@ -538,9 +545,14 @@ pub(super) fn draw_core_inspector_body(
     }
 
     ui.space(10.0);
-    let online_nodes = count_online_nodes(live.snapshot.as_ref(), live.connected);
     ui.horizontal(|ui| {
         ui.spacing = 6.0;
+        if let Some(capacity) = &peer {
+            let color = if capacity.nodes() > 0 { DOT_OK } else { DOT_IDLE };
+            draw_rfc_pill(ui, &capacity.label(), Some(color), false);
+            return;
+        }
+        let online_nodes = count_online_nodes(live.snapshot.as_ref(), live.connected);
         draw_rfc_pill(
             ui,
             &format!(
@@ -584,7 +596,7 @@ pub(super) fn draw_core_inspector_body(
         ),
         _ => draw_inspector_kpi_tile(
             ui,
-            if multi_core { "CORE SPEED" } else { "FLEET SPEED" },
+            if per_core { "CORE SPEED" } else { "FLEET SPEED" },
             &format_tps(core_agg.aggregate_tps),
             if core_agg.aggregate_tps > 0.0 {
                 DOT_OK
@@ -605,7 +617,8 @@ pub(super) fn draw_core_inspector_body(
     });
 
     // 24H Saved SQLite Telemetry & Cloud Spend Saved Scorecard
-    if let Some(ref analytics) = live.trace_analytics
+    if peer.is_none()
+        && let Some(ref analytics) = live.trace_analytics
         && analytics.total_calls > 0
     {
         ui.space(10.0);
@@ -613,7 +626,8 @@ pub(super) fn draw_core_inspector_body(
     }
 
     // Live Fleet Throughput Oscilloscope Waveform (real sampled tok/s history)
-    if graph.fleet_tps_history.len() >= 2
+    if peer.is_none()
+        && graph.fleet_tps_history.len() >= 2
         && graph.fleet_tps_history.iter().any(|&v| v > 0.5)
     {
         let peak_tps = graph
@@ -712,7 +726,7 @@ pub(super) fn draw_core_inspector_body(
         ui.space(12.0);
         draw_recessed_card(ui, |ui| {
             ui.styled_text(
-                "FLEET THREADS & SPEED",
+                if peer.is_some() { "PEER THREADS & SPEED" } else { "FLEET THREADS & SPEED" },
                 TextStyle::new(9.5).weight(Weight::Semibold).mono(),
                 TEXT_MUTED,
             );
@@ -839,11 +853,15 @@ pub(super) fn draw_core_inspector_body(
     if recent.is_empty() {
         draw_recessed_card(ui, |ui| {
             ui.styled_text(
-                "No live routes in flight. Stream requests, click Test Pulse, or inspect saved traces below.",
+                if peer.is_some() {
+                    "No live Thisbe requests."
+                } else {
+                    "No live routes in flight. Stream requests, click Test Pulse, or inspect saved traces below."
+                },
                 TextStyle::new(11.2),
                 TEXT_MUTED,
             );
-            if mode == SwarmMode::Live {
+            if peer.is_none() && mode == SwarmMode::Live {
                 ui.space(8.0);
                 let bw = ui.available_width();
                 if swarm_hud_button(ui, "Replay Last 6H", Some(SEMANTIC_TEAL), bw, true, true) {
@@ -967,7 +985,8 @@ pub(super) fn draw_core_inspector_body(
     }
 
     // Saved SQLite Traces (1-click jump straight into Traces Waterfall + Hardware Context)
-    if let Some(ref tl) = live.traces_list
+    if peer.is_none()
+        && let Some(ref tl) = live.traces_list
         && !tl.spans.is_empty()
     {
         let (_, parsed_ws) = split_orchestrator_id(&orch.name);

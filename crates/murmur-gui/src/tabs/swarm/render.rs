@@ -826,7 +826,8 @@ pub(super) fn draw_center_core(
         let mut core_total_routes = 0usize;
         let mut core_tps = 0.0f64;
 
-        if multi_core {
+        let peer = peer_capacity(graph, core_key);
+        if multi_core || peer.is_some() {
             for run in graph.runs.values() {
                 if SwarmGraph::normalize_orch_key(&run.orchestrator) == *core_key {
                     core_total_routes += 1;
@@ -872,7 +873,7 @@ pub(super) fn draw_center_core(
         }
 
         let (status_text, status_col, is_active) = orchestrator_status_presentation(
-            &core_orch.status,
+            if peer.is_some() { "idle" } else { &core_orch.status },
             core_active_routes,
             state.mode,
             state.replay.playing,
@@ -894,7 +895,7 @@ pub(super) fn draw_center_core(
         }
         ui.ctx.prepare_glass(core_id, &mut g, false);
 
-        let standby_colors: Vec<Color> = if active_shares.is_empty() {
+        let standby_colors: Vec<Color> = if peer.is_none() && active_shares.is_empty() {
             collect_fleet_dock_entries(graph, live.snapshot.as_ref(), None)
                 .into_iter()
                 .filter(|e| e.online)
@@ -981,12 +982,14 @@ pub(super) fn draw_center_core(
                 } else {
                     0.32 + breathe * 0.18
                 };
-                let tick_count = if !standby_colors.is_empty() {
+                let tick_count = if let Some(capacity) = &peer {
+                    capacity.nodes().min(8)
+                } else if !standby_colors.is_empty() {
                     standby_colors.len()
                 } else {
                     online_nodes.clamp(1, 8)
                 };
-                let tick_step = TAU / tick_count as f32;
+                let tick_step = TAU / tick_count.max(1) as f32;
                 let tick_sweep = (0.24_f32).min(tick_step * 0.38);
                 for i in 0..tick_count {
                     let start = -FRAC_PI_2 + i as f32 * tick_step - tick_sweep * 0.5;
@@ -1086,7 +1089,8 @@ pub(super) fn draw_center_core(
             format_core_orchestrator_title(&core_orch.name)
         };
         let chat_count = core_orch.active_sessions.len();
-        let policy_opt = match_orch_policy(&live.orch_policies, ws_opt.as_deref());
+        let policy_opt = match_orch_policy(&live.orch_policies, ws_opt.as_deref())
+            .filter(|_| peer.is_none());
         let mode_pill: Option<String> = policy_opt
             .filter(|pol| pol.mode != murmur_core::OrchestratorMode::Off)
             .map(|pol| {
@@ -1117,7 +1121,9 @@ pub(super) fn draw_center_core(
         };
 
         let peer_count = live.swarm_connected_peers.len();
-        let sub_line = if let Some(hero) = core_orch.hero_subtitle()
+        let sub_line = if let Some(capacity) = &peer {
+            capacity.label()
+        } else if let Some(hero) = core_orch.hero_subtitle()
             && (is_active || state.mode == SwarmMode::Replay || core_orch.status_report.is_some())
         {
             truncate_chars(hero, 72)
@@ -1148,6 +1154,8 @@ pub(super) fn draw_center_core(
                 if core_active_routes == 1 { "" } else { "s" },
                 format_compact_tps(core_tps)
             )
+        } else if peer.is_some() {
+            "No active requests".to_string()
         } else if core_total_routes > 0 {
             format!("{core_total_routes} recent · ready")
         } else {
@@ -4138,12 +4146,13 @@ pub(super) fn build_swarm_hover_tooltip(
             }
             let cores = graph.active_cores();
             let multi_core = cores.len() > 1;
-            let orch = cores
-                .iter()
-                .find(|(k, _, _)| k == core_key)
-                .map(|(_, _, st)| st.clone())
-                .unwrap_or_else(|| graph.orchestrator.clone());
-            let (core_active, core_total, core_tps) = if multi_core {
+            let peer = peer_capacity(graph, core_key);
+            let selected = cores.iter().find(|(k, _, _)| k == core_key);
+            if peer.is_some() && selected.is_none() {
+                return None;
+            }
+            let orch = selected.map(|(_, _, st)| st).unwrap_or(&graph.orchestrator);
+            let (core_active, core_total, core_tps) = if multi_core || peer.is_some() {
                 let mut a = 0usize;
                 let mut t = 0usize;
                 let mut s = 0.0f64;
@@ -4162,12 +4171,17 @@ pub(super) fn build_swarm_hover_tooltip(
                 (agg.active_routes, agg.total_routes, agg.aggregate_tps)
             };
             let (status_tag, status_col, is_active) = orchestrator_status_presentation(
-                &orch.status,
+                if peer.is_some() { "idle" } else { &orch.status },
                 core_active,
                 mode,
                 replay_playing,
             );
-            let online_nodes = count_online_nodes(snapshot, connected);
+            let capacity = if let Some(peer) = &peer {
+                peer.label()
+            } else {
+                let n = count_online_nodes(snapshot, connected);
+                format!("{n} node{} online", if n == 1 { "" } else { "s" })
+            };
             let chats_suffix = if orch.active_sessions.len() >= 2 {
                 format!(" · {} chats", orch.active_sessions.len())
             } else {
@@ -4175,15 +4189,14 @@ pub(super) fn build_swarm_hover_tooltip(
             };
             let subtitle = if core_active > 0 {
                 format!(
-                    "{} active route{} · {} · {online_nodes} nodes online{chats_suffix}",
+                    "{} active route{} · {} · {capacity}{chats_suffix}",
                     core_active,
                     if core_active == 1 { "" } else { "s" },
                     format_compact_tps(core_tps),
                 )
             } else {
                 format!(
-                    "{online_nodes} node{} online · {} recent route{}{chats_suffix}",
-                    if online_nodes == 1 { "" } else { "s" },
+                    "{capacity} · {} recent route{}{chats_suffix}",
                     core_total,
                     if core_total == 1 { "" } else { "s" },
                 )
@@ -4194,7 +4207,9 @@ pub(super) fn build_swarm_hover_tooltip(
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && (is_active || mode == SwarmMode::Replay))
                 .map(|s| truncate_chars(s, 96));
-            let hint = if mode == SwarmMode::Live && core_active == 0 {
+            let hint = if peer.is_some() {
+                Some("Click to inspect Thisbe activity · Drag to move")
+            } else if mode == SwarmMode::Live && core_active == 0 {
                 Some("Click for fleet stats & 6H replay · Drag to move")
             } else {
                 Some("Click to inspect orchestrator · Drag to move")

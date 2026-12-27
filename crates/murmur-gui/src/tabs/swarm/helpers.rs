@@ -798,6 +798,42 @@ pub(super) fn format_compact_count(n: u64) -> String {
     }
 }
 
+/// A Thisbe core without counts must still be distinct from a host core.
+pub(super) struct PeerCapacity(Option<murmur_core::PeerAccess>);
+
+impl PeerCapacity {
+    pub(super) fn nodes(&self) -> usize {
+        self.0.map_or(0, |access| usize::from(access.nodes))
+    }
+
+    pub(super) fn label(&self) -> String {
+        let Some(murmur_core::PeerAccess { nodes, models }) = self.0 else {
+            return "Thisbe peer".into();
+        };
+        let node = if nodes == 1 { "node" } else { "nodes" };
+        let model = if models == 1 { "model" } else { "models" };
+        format!("{nodes} {node} · {models} {model}")
+    }
+}
+
+/// Use the requesting side's grant only for an owner-side Thisbe core.
+/// A borrower has Thisbe as its *node*, under its ordinary orchestrator.
+/// Concurrent projects can share a display name. Never sum their counts,
+/// reuse a completed grant, or assume the host fleet when counts are absent.
+pub(super) fn peer_capacity(graph: &SwarmGraph, core_key: &str) -> Option<PeerCapacity> {
+    if !murmur_core::swarm::is_thisbe_peer(core_key) {
+        return None;
+    }
+    let mut active = graph.runs.values()
+        .filter(|r| !r.phase.is_terminal()
+            && SwarmGraph::normalize_orch_key(&r.orchestrator) == core_key)
+        .map(|r| r.peer_access);
+    let counts = active.next().flatten().filter(|access| {
+        access.nodes > 0 && access.models > 0 && active.all(|other| other == Some(*access))
+    });
+    Some(PeerCapacity(counts))
+}
+
 pub(super) fn count_online_nodes(snapshot: Option<&DashboardSnapshot>, connected: bool) -> usize {
     let Some(snap) = snapshot else {
         return usize::from(connected);

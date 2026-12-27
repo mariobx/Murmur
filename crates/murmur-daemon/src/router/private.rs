@@ -1,19 +1,36 @@
 //! Thisbe owner requests. Keep the request and response out of the normal
 //! gateway's tracing, correlation, token peek and fallback paths.
 use super::*;
-use murmur_core::{BackendProbes, ModelRegistry};
+use murmur_core::{BackendProbes, ModelRegistry, PeerAccess};
 use percent_encoding::percent_decode_str;
 
-fn peer_name(headers: &HeaderMap) -> Option<String> {
-    let single = |name: &'static str| {
-        let mut values = headers.get_all(name).iter();
-        let value = values.next()?.to_str().ok()?;
-        values.next().is_none().then_some(value)
+fn single<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+// Optional on older Thisbe versions. Ignore incomplete or malformed counts
+// without changing whether the private request may run.
+fn peer_access(headers: &HeaderMap) -> Option<PeerAccess> {
+    let count = |name| {
+        let raw = single(headers, name)?;
+        if !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        raw.parse::<u16>().ok().filter(|&n| n > 0)
     };
-    if single("x-murmur-private")? != "1" {
+    Some(PeerAccess {
+        nodes: count("x-murmur-peer-nodes")?,
+        models: count("x-murmur-peer-models")?,
+    })
+}
+
+fn peer_name(headers: &HeaderMap) -> Option<String> {
+    if single(headers, "x-murmur-private")? != "1" {
         return None;
     }
-    let raw = single("x-murmur-peer")?;
+    let raw = single(headers, "x-murmur-peer")?;
     if raw.is_empty() || raw.len() > 768 {
         return None;
     }
@@ -26,9 +43,13 @@ fn peer_name(headers: &HeaderMap) -> Option<String> {
         }
     }
     let person = percent_decode_str(raw).decode_utf8().ok()?;
-    if person.trim() != person || person.chars().count() > 64
-        || !person.chars().any(char::is_alphanumeric)
-        || !person.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '\'' | '’'))
+    // Thisbe disambiguates same-named contacts with a numeric suffix, e.g. Alex (2).
+    let base = person.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+        .filter(|(_, number)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(person.as_ref(), |(name, _)| name);
+    if base.trim() != base || person.chars().count() > 64
+        || !base.chars().any(char::is_alphanumeric)
+        || !base.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '\'' | '’'))
     {
         return None;
     }
@@ -135,12 +156,15 @@ fn refuse(status: StatusCode, code: &'static str) -> Response {
 }
 
 // This boundary accepts neither raw headers nor input/output text.
-fn dispatch(id: String, person: &str, kind: BackendKind, model: String, stream: bool) -> SwarmEvent {
+fn dispatch(
+    id: String, person: &str, kind: BackendKind, model: String, stream: bool,
+    peer_access: Option<PeerAccess>,
+) -> SwarmEvent {
     SwarmEvent::Dispatch {
         ts_ms: now_epoch_ms(), request_id: id.clone(), correlation_id: Some(id),
         parent_request_id: None, orchestrator: format!("Thisbe · {person}"),
         agent_name: None, node: "local".into(), backend: kind, asked_model: model.clone(), model,
-        task_type: Some("peer".into()), route_reason: None, attempt: None,
+        task_type: Some("peer".into()), peer_access, route_reason: None, attempt: None,
         prompt_preview: String::new(), system_preview: None, stream, trace_id: None, span_id: None,
     }
 }
@@ -193,7 +217,7 @@ pub(super) async fn serve(
     let mut run = SwarmRunGuard::new(
         Arc::clone(&state), id.clone(), id.clone(), "local".into(), model.clone(), None, Instant::now(),
     );
-    state.record_swarm_event(dispatch(id, &person, kind, model, stream));
+    state.record_swarm_event(dispatch(id, &person, kind, model, stream, peer_access(&headers)));
     let result = tokio::select! {
         biased;
         _ = slot.cancelled() => {
@@ -262,10 +286,28 @@ mod tests {
         headers.insert("x-murmur-private", HeaderValue::from_static("1"));
         headers.append("x-murmur-peer", HeaderValue::from_static("another"));
         assert!(peer_name(&headers).is_none());
-        for name in ["", "%20", "a%", "%ff", "A%0aB", "a%2Fb", "a%00b", "a%E2%80%AEb"] {
+        headers.insert("x-murmur-peer", HeaderValue::from_static("Alex%20%282%29"));
+        assert_eq!(peer_name(&headers).as_deref(), Some("Alex (2)"));
+        for name in ["", "Alex%20%28x%29", "%20", "a%", "%ff", "A%0aB", "a%2Fb", "a%00b", "a%E2%80%AEb"] {
             headers.insert("x-murmur-peer", HeaderValue::from_static(name));
             assert!(peer_name(&headers).is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_peer_counts_are_unknown() {
+        let mut h = HeaderMap::new();
+        assert_eq!(peer_access(&h), None);
+        h.insert("x-murmur-peer-nodes", HeaderValue::from_static("1"));
+        assert_eq!(peer_access(&h), None);
+        for value in ["", "0", "-1", "+2", "1,2", "65536", "private text"] {
+            h.insert("x-murmur-peer-models", HeaderValue::from_static(value));
+            assert_eq!(peer_access(&h), None);
+        }
+        h.insert("x-murmur-peer-models", HeaderValue::from_static("2"));
+        assert_eq!(peer_access(&h), Some(PeerAccess { nodes: 1, models: 2 }));
+        h.append("x-murmur-peer-nodes", HeaderValue::from_static("6"));
+        assert_eq!(peer_access(&h), None);
     }
 
     #[test]
@@ -307,7 +349,7 @@ mod tests {
 
     #[test]
     fn swarm_metadata_has_no_previews_or_trace_context() {
-        let event = dispatch("private-1".into(), "Taylor", BackendKind::LmStudio, "Coder".into(), true);
+        let event = dispatch("private-1".into(), "Taylor", BackendKind::LmStudio, "Coder".into(), true, None);
         let SwarmEvent::Dispatch {
             orchestrator, prompt_preview, agent_name, system_preview, trace_id, span_id,
             parent_request_id, route_reason, model, ..

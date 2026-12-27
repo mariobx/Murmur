@@ -18,7 +18,8 @@ async fn answer(
     Json(body): Json<Value>,
 ) -> Response {
     let model = body["model"].as_str().unwrap().to_owned();
-    let leaked = headers.contains_key("x-murmur-private") || headers.contains_key("x-murmur-peer");
+    let leaked = headers.contains_key("x-murmur-private")
+        || headers.keys().any(|k| k.as_str().starts_with("x-murmur-peer"));
     mock.seen.lock().unwrap().push((model.clone(), leaked));
     let input = body["messages"][0]["content"].as_str().unwrap();
     if input.ends_with("FAIL") {
@@ -167,6 +168,33 @@ async fn owner_offers_only_exact_local_models_and_rejects_remote_callers() {
             "{name} returned {}", resp.status());
     }
     assert!(f.mock.seen.lock().unwrap().is_empty(), "a refused request reached inference");
+}
+
+#[tokio::test]
+async fn only_private_dispatch_and_snapshot_receive_the_peer_counts() {
+    let f = Fixture::new().await;
+    let mut events = f.state.events_tx.subscribe();
+    let expected = murmur_core::PeerAccess { nodes: 1, models: 2 };
+    let response = f.private(&f.url, MODEL, "PRIVATE_FIXTURE_PROMPT", false)
+        .header("x-murmur-peer-nodes", "1")
+        .header("x-murmur-peer-models", "2")
+        .send().await.unwrap().error_for_status().unwrap();
+    assert!(!response.headers().contains_key("x-murmur-peer-models"));
+    assert_eq!(*f.mock.seen.lock().unwrap(), vec![(MODEL.to_owned(), false)]);
+    let snapshot = f.state.swarm_snapshot();
+    assert_eq!(snapshot.runs.len(), 1);
+    assert_eq!(snapshot.runs[0].peer_access, Some(expected));
+    assert_eq!(snapshot.runs[0].orchestrator, "Thisbe · Fixture Reviewer");
+    assert_ne!(snapshot.orchestrator.name, snapshot.runs[0].orchestrator);
+    assert!(snapshot.orchestrators.iter().any(|o| o.name == snapshot.runs[0].orchestrator));
+    let mut seen = false;
+    while let Ok(event) = events.try_recv() {
+        if let StreamEvent::Swarm { event: SwarmEvent::Dispatch { peer_access, .. } } = event {
+            assert_eq!(peer_access, Some(expected));
+            seen = true;
+        }
+    }
+    assert!(seen);
 }
 
 fn metadata_only(text: &str) {
