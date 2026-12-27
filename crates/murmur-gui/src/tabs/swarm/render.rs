@@ -1569,7 +1569,12 @@ pub(super) fn draw_endpoint_pods(
             && r.task_type.as_deref() == Some("subagent")
             && let Some(role) = r.agent_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
-            truncate_chars(&format!("{role} · {}", pod.model), 22)
+            if role.eq_ignore_ascii_case("default") {
+                let suffix: String = r.request_id.chars().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect();
+                truncate_chars(&format!("Worker {suffix} · {}", pod.model), 22)
+            } else {
+                truncate_chars(&format!("{role} · {}", pod.model), 22)
+            }
         } else {
             truncate_chars(&pod.model, 15)
         };

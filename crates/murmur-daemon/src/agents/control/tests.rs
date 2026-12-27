@@ -13,7 +13,7 @@ while read -r l; do
   id=$(echo "$l" | sed 's/.*"id":\("*[^",}]*"*\).*/\1/')
   case "$l" in
     *'"initialize"'*) send "\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{}}}}" ;;
-    *'"session/list"'*) send "\"id\":$id,\"result\":{\"sessions\":[{\"sessionId\":\"old-1\",\"cwd\":\"/\",\"title\":\"Blue\"}]}" ;;
+    *'"session/list"'*) send "\"id\":$id,\"result\":{\"sessions\":[{\"sessionId\":\"old-1\",\"cwd\":\"$PWD\",\"title\":\"Blue\"}]}" ;;
     *'"session/load"'*)
       update old-1 '"sessionUpdate":"available_commands_update","availableCommands":[{"name":"resume","description":"Resume"}]'
       send "\"method\":\"session/update\",\"params\":{\"sessionId\":\"old-1\",\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"earlier\"}}}"

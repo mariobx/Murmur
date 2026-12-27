@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -18,7 +18,7 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities,
     CompactionId, ContentBlock, CreateElicitationRequest,
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities,
-    ElicitationContentValue, ElicitationFormCapabilities, ElicitationMode, InitializeRequest,
+    ElicitationContentValue, ElicitationFormCapabilities, ElicitationMode, ElicitationScope, InitializeRequest,
     ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
@@ -148,6 +148,12 @@ fn is_command_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
 }
 
+/// Some adapters use this ID as a filename. Both listing and opening must
+/// agree on the IDs that can be continued, including OpenCode's ses_ prefix.
+fn saved_id(id: &str) -> bool {
+    (1..=256).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// A chat the agent has saved.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct SavedChat {
@@ -195,6 +201,8 @@ enum Order {
 }
 
 struct Shared {
+    /// Set before loading a saved chat, or when session/new returns its ID.
+    session: OnceLock<SessionId>,
     events: mpsc::UnboundedSender<AgentEvent>,
     /// Weak, so that dropping the [`Agent`] stops the agent.
     orders: mpsc::WeakUnboundedSender<Order>,
@@ -303,6 +311,9 @@ impl Shared {
     }
 
     fn update(&self, notification: SessionNotification) {
+        if self.session.get().is_some_and(|id| id != &notification.session_id) {
+            return;
+        }
         let update = notification.update;
         if let SessionUpdate::AvailableCommandsUpdate(list) = update {
             let mut seen = HashSet::new();
@@ -389,6 +400,7 @@ impl Agent {
         let (orders, order_queue) = mpsc::unbounded_channel();
         let (ready, is_ready) = oneshot::channel();
         let shared = Arc::new(Shared {
+            session: OnceLock::new(),
             events,
             orders: orders.downgrade(),
             in_turn: AtomicBool::new(false),
@@ -566,6 +578,9 @@ async fn converse(
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _connection| {
+                if on_permission.session.get() != Some(&request.session_id) {
+                    return responder.respond(permission_answer(&request, None));
+                }
                 let call = to_json(&request.tool_call);
                 if is_empty(&call["rawInput"]) && is_empty(&call["content"]) {
                     // Nobody could tell what they would be approving.
@@ -598,6 +613,11 @@ async fn converse(
                 let ElicitationMode::Form(form) = request.mode else {
                     return responder.respond(CreateElicitationResponse::new(ElicitationAction::Decline));
                 };
+                if let ElicitationScope::Session(scope) = &form.scope
+                    && on_question.session.get() != Some(&scope.session_id)
+                {
+                    return responder.respond(CreateElicitationResponse::new(ElicitationAction::Decline));
+                }
                 let answer = Box::new(move |answers: Option<Answers>| {
                     let action = match answers {
                         Some(answers) => ElicitationAcceptAction::new().content(answers).into(),
@@ -673,22 +693,73 @@ async fn list_chats(
         .connect_with(transport, async move |agent| {
             let able = agent.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
             let able = able.agent_capabilities;
-            if !able.load_session || able.session_capabilities.list.is_none() {
+            if !able.load_session {
                 return Err(failure("this agent can't continue saved chats".into()));
             }
-            let list = agent.send_request(ListSessionsRequest::new().cwd(folder)).block_task().await?;
-            let now = chrono::Utc::now();
-            Ok(list.sessions.into_iter().map(|chat| SavedChat {
-                id: chat.session_id.to_string(),
-                title: chat.title.unwrap_or_default(),
+            if able.session_capabilities.list.is_none() {
+                return Err(failure("this agent can't list saved chats".into()));
+            }
+            scoped_chats(&agent, &folder).await
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Some adapters return every project despite the cwd filter. Follow only
+/// bounded, distinct cursors and check each row locally, including on resume.
+async fn scoped_chats(
+    agent: &ConnectionTo<agent_client_protocol::Agent>,
+    folder: &Path,
+) -> Result<Vec<SavedChat>, Error> {
+    const MAX_PAGES: usize = 32;
+    const MAX_ROWS: usize = 4096;
+    let now = chrono::Utc::now();
+    let mut chats = Vec::new();
+    let mut seen = HashSet::new();
+    let mut foreign = HashSet::new();
+    let mut cursors = HashSet::new();
+    let mut cursor: Option<String> = None;
+    let mut remaining = MAX_ROWS;
+    let limit = || failure("The agent returned too many saved chats to check this folder.".into());
+    for _ in 0..MAX_PAGES {
+        let request = ListSessionsRequest::new().cwd(folder.to_owned()).cursor(cursor);
+        let page = agent.send_request(request).block_task().await?;
+        remaining = remaining.checked_sub(page.sessions.len()).ok_or_else(limit)?;
+        for chat in page.sessions {
+            let id = chat.session_id.to_string();
+            if !saved_id(&id) {
+                continue;
+            }
+            // Accept aliases of this exact folder, never a subdirectory or a relative path.
+            if chat.cwd != folder && !(chat.cwd.is_absolute()
+                && tokio::fs::canonicalize(&chat.cwd).await.is_ok_and(|path| path == folder))
+            {
+                foreign.insert(id);
+                continue;
+            }
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            chats.push(SavedChat {
+                id,
+                title: chat.title.unwrap_or_default().chars().filter(|c| !c.is_control()).take(256).collect(),
                 age: chat.updated_at.and_then(|at| {
                     let at = chrono::DateTime::parse_from_rfc3339(&at).ok()?;
                     Some((now - at.to_utc()).num_seconds().max(0) as u64)
                 }),
-            }).collect())
-        })
-        .await
-        .map_err(|e| e.to_string())
+            });
+        }
+        let Some(next) = page.next_cursor else {
+            // A duplicated ID with conflicting locations cannot be routed unambiguously.
+            chats.retain(|chat| !foreign.contains(&chat.id));
+            return Ok(chats);
+        };
+        if next.is_empty() || next.len() > 8192 || !cursors.insert(next.clone()) {
+            return Err(failure("The agent returned an invalid saved chat cursor.".into()));
+        }
+        cursor = Some(next);
+    }
+    Err(limit())
 }
 
 /// Says in plain words that Claude Code still runs this chat in the background.
@@ -718,13 +789,23 @@ async fn open_session(
     let able = agent.send_request(hello).block_task().await?.agent_capabilities;
     let continued = matches!(session, Opening::Saved(_));
     let session = match session {
-        Opening::New(session) => agent.send_request(session).block_task().await?.session_id,
+        Opening::New(session) => {
+            let id = agent.send_request(session).block_task().await?.session_id;
+            let _ = shared.session.set(id.clone());
+            id
+        }
         Opening::Saved(_) if !able.load_session => {
             return Err(failure("this agent can't continue saved chats".into()));
         }
         Opening::Saved(chat) => {
-            *lock(&shared.earlier) = Some(VecDeque::new());
             let id = chat.session_id.clone();
+            let _ = shared.session.set(id.clone());
+            if able.session_capabilities.list.is_some()
+                && !scoped_chats(agent, &chat.cwd).await?.iter().any(|row| row.id == id.0.as_ref())
+            {
+                return Err(failure("This saved chat is unavailable in this folder. Refresh the list.".into()));
+            }
+            *lock(&shared.earlier) = Some(VecDeque::new());
             agent.send_request(chat).block_task().await.map_err(|e| explain(e, &id))?;
             id
         }

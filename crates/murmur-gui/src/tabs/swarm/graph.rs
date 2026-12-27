@@ -1415,6 +1415,17 @@ impl SwarmGraph {
                         .or_insert_with(|| canon_id.clone());
                 }
 
+                // Follow-up work reuses a native worker ID. A newer dispatch
+                // reopens the worker, while replaying its old dispatch must not.
+                if task_type.as_deref() == Some("subagent")
+                    && self.runs.get(&canon_id).is_some_and(|old|
+                        old.phase.is_terminal() && old.ended_at_ms.is_some_and(|end| *ts_ms > end))
+                {
+                    self.runs.remove(&canon_id);
+                    self.petals.remove(&canon_id);
+                    self.wire_anims.remove(&canon_id);
+                }
+
                 if let Some(existing) = self.runs.get_mut(&canon_id) {
                     if existing.node.eq_ignore_ascii_case("local")
                         && !node.trim().is_empty()
@@ -1449,7 +1460,13 @@ impl SwarmGraph {
                     model.trim().to_string()
                 };
                 let owner_core_key = Self::normalize_orch_key(&resolved_dispatch_orch);
-                let ep_id = pod_key_for_core(&owner_core_key, &clean_node, &clean_model);
+                let mut ep_id = pod_key_for_core(&owner_core_key, &clean_node, &clean_model);
+                // A native worker has its own identity. Sharing a model with
+                // another worker does not mean it was spawned by that worker.
+                if task_type.as_deref() == Some("subagent") && parent_request_id.is_none() {
+                    ep_id.push_str("::worker:");
+                    ep_id.push_str(&canon_id);
+                }
                 let order = self.alloc_order();
 
                 let remote_url = snapshot.and_then(|s| {
@@ -1858,6 +1875,9 @@ impl SwarmGraph {
                 let Some(run) = self.runs.get_mut(&canon_id) else {
                     return;
                 };
+                if run.task_type.as_deref() == Some("subagent") && *ts_ms > 0 && *ts_ms < run.started_at_ms {
+                    return;
+                }
                 let was_tool_calling = run.phase == SwarmPhase::ToolCalling;
                 let was_petal = run.is_petal;
                 run.phase = if *ok {
@@ -1946,7 +1966,22 @@ impl SwarmGraph {
         summaries: &[SwarmRunSummary],
         snapshot: Option<&DashboardSnapshot>,
     ) {
-        for s in summaries {
+        // Snapshots arrive newest first. Walk each parent chain once so even
+        // simultaneous launches hydrate in parent-first order. Bound cycles.
+        let by_id: HashMap<_, _> = summaries.iter().map(|s| (s.request_id.as_str(), s)).collect();
+        let mut seen = HashSet::new();
+        let mut ordered = Vec::with_capacity(summaries.len());
+        for summary in summaries.iter().rev() {
+            let start = ordered.len();
+            let mut next = Some(summary);
+            while let Some(s) = next {
+                if !seen.insert(s.request_id.as_str()) { break; }
+                ordered.push(s);
+                next = s.parent_request_id.as_deref().and_then(|id| by_id.get(id).copied());
+            }
+            ordered[start..].reverse();
+        }
+        for s in ordered {
             let existing_canon =
                 self.resolve_canonical_req_id(&s.request_id, s.correlation_id.as_deref());
             // Do not spawn brand-new pods/petals on GUI open for runs that already finished

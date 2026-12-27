@@ -133,6 +133,8 @@ through the HTTP chat gateway.
 
 ## Control Agents from Murmur
 
+See the [vendor compatibility guide](docs/vendor-compatibility.md) for launch commands, live chat support and test coverage.
+
 For activity from a terminal or IDE, open **Providers → Agent activity** and follow the [hook setup guide](docs/hooks.md). Viewing activity and controlling a chat are separate permissions.
 
 Turn on **Models → Agent Control**, select a project node in **Swarm**, then open **Chat**. A single open conversation is selected automatically. For multiple conversations, use the title and ID suffix to choose one. **New / Saved** starts a separate session or continues a closed chat using an installed ACP adapter. The adapter determines whether it can list and load chats. Murmur only sends slash commands advertised for that session. Run other commands in the vendor client.

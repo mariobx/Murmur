@@ -28,9 +28,39 @@ async fn fake_agent(transport: impl ConnectTo<agent_client_protocol::Agent> + 's
         )
         .on_receive_request(
             async move |request: ListSessionsRequest, responder, _| {
-                let chat = SessionInfo::new("old", request.cwd.unwrap()).title("Blue".to_string());
+                let folder = request.cwd.unwrap();
+                if folder == Path::new("/empty") {
+                    return responder.respond(ListSessionsResponse::new(vec![]));
+                }
+                if folder == Path::new("/cycle") {
+                    return responder.respond(ListSessionsResponse::new(vec![]).next_cursor("again".to_owned()));
+                }
+                if folder == Path::new("/endless") {
+                    let cursor = request.cursor.unwrap_or_default() + "x";
+                    return responder.respond(ListSessionsResponse::new(vec![]).next_cursor(cursor));
+                }
+                if request.cursor.is_none() {
+                    let rows = vec![
+                        SessionInfo::new("foreign", folder.join("subfolder")),
+                        SessionInfo::new("relative", "."),
+                        SessionInfo::new("ambiguous", folder.clone()),
+                        SessionInfo::new("../invalid", folder),
+                    ];
+                    return responder.respond(ListSessionsResponse::new(rows).next_cursor("more".to_string()));
+                }
+                assert_eq!(request.cursor.as_deref(), Some("more"));
+                let chat = SessionInfo::new("old", folder.clone()).title("Blue".to_string());
                 let chat = chat.updated_at("2020-01-01T00:00:00Z".to_string());
-                responder.respond(ListSessionsResponse::new(vec![chat]))
+                let mut rows = vec![
+                    chat.clone(), chat,
+                    SessionInfo::new("ambiguous", folder.join("subfolder")),
+                ];
+                if folder == Path::new("/") {
+                    for id in ["0123456789", "broken", "ses_cursor"] {
+                        rows.push(SessionInfo::new(id, folder.clone()));
+                    }
+                }
+                responder.respond(ListSessionsResponse::new(rows))
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -56,6 +86,8 @@ async fn fake_agent(transport: impl ConnectTo<agent_client_protocol::Agent> + 's
                 for update in updates {
                     client.send_notification(SessionNotification::new(request.session_id.clone(), update))?;
                 }
+                let foreign = SessionUpdate::AgentMessageChunk(chunk("other chat".into()));
+                client.send_notification(SessionNotification::new("another", foreign))?;
                 responder.respond(LoadSessionResponse::new())
             },
             agent_client_protocol::on_receive_request!(),
@@ -121,6 +153,22 @@ async fn fake_agent(transport: impl ConnectTo<agent_client_protocol::Agent> + 's
                         return responder.respond(PromptResponse::new(reason));
                     }
                     match prompt.text.as_str() {
+                        "another session" => {
+                            let text = ContentBlock::Text(TextContent::new("other chat".to_string()));
+                            let update = SessionUpdate::AgentMessageChunk(ContentChunk::new(text));
+                            to.send_notification(SessionNotification::new("another", update))?;
+                            let fields = ToolCallUpdateFields::new().raw_input(json!({ "command": "make" }));
+                            let call = ToolCallUpdate::new("t1", fields);
+                            let request = RequestPermissionRequest::new("another", call, vec![once, no]);
+                            let response = to.send_request(request).block_task().await?;
+                            say(to_json(response.outcome).to_string())?;
+                            let form = ElicitationFormMode::new(
+                                ElicitationSessionScope::new("another"), ElicitationSchema::new().string("colour", true),
+                            );
+                            let question = CreateElicitationRequest::new(form, "Which colour?");
+                            let response = to.send_request(question).block_task().await?;
+                            say(to_json(response).to_string())?;
+                        }
                         "run" => {
                             let answer = permission(vec![always, once, no]).block_task().await?;
                             say(to_json(answer.outcome).to_string())?;
@@ -374,16 +422,47 @@ async fn a_chat_running_in_the_background_is_explained() {
     assert!(error.contains("other") && !error.contains("claude stop"), "{error}");
 }
 
-#[tokio::test]
-async fn saved_chats_are_listed() {
+async fn saved_in(folder: &str) -> Result<Vec<SavedChat>, String> {
     let (ours, theirs) = tokio::io::duplex(64 * 1024);
     let (read, write) = tokio::io::split(theirs);
     tokio::spawn(fake_agent(ByteStreams::new(write.compat_write(), read.compat()), "default"));
     let (read, write) = tokio::io::split(ours);
-    let chats = list_chats(ByteStreams::new(write.compat_write(), read.compat()), "/x".into()).await.unwrap();
+    list_chats(ByteStreams::new(write.compat_write(), read.compat()), folder.into()).await
+}
+
+#[tokio::test]
+async fn saved_chats_are_project_scoped_across_pages() {
+    assert!(saved_in("/empty").await.unwrap().is_empty());
+    let chats = saved_in("/x").await.unwrap();
     let [SavedChat { id, title, age: Some(age) }] = &chats[..] else { panic!("{chats:?}") };
     assert_eq!((id.as_str(), title.as_str()), ("old", "Blue"));
     assert!(*age > 6 * 365 * 24 * 3600);
+}
+
+#[tokio::test]
+async fn saved_chat_cursors_must_advance_and_end() {
+    assert!(saved_in("/cycle").await.unwrap_err().contains("cursor"));
+    assert!(saved_in("/endless").await.unwrap_err().contains("too many"));
+}
+
+#[tokio::test]
+async fn resume_rechecks_the_project_before_loading() {
+    for id in ["foreign", "relative", "ambiguous", "missing"] {
+        let error = open_with("default", Some(id.into())).await.err().expect("must not start");
+        assert!(error.contains("unavailable in this folder"), "{error}");
+    }
+    let (agent, _) = open_with("default", Some("ses_cursor".into())).await.unwrap();
+    assert_eq!(agent.session_id, "ses_cursor");
+}
+
+#[tokio::test]
+async fn another_sessions_messages_permissions_and_questions_are_ignored() {
+    let (agent, mut events) = start_with("default").await.unwrap();
+    agent.prompt("another session").unwrap();
+    let AgentEvent::Text(answer) = next(&mut events).await else { panic!("expected a refusal") };
+    assert!(answer.contains(r#""optionId":"no""#), "{answer}");
+    let AgentEvent::Text(answer) = next(&mut events).await else { panic!("expected a declined question") };
+    assert!(answer.contains("decline"), "{answer}");
 }
 
 #[tokio::test]

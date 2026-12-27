@@ -54,7 +54,7 @@ async fn get(client: &Client, url: Url) -> Result<Value, String> {
     match response.status().as_u16() {
         200 => {}
         401 | 403 => return Err("OpenCode requires authentication. Use its own client.".into()),
-        404 => return Err("This OpenCode server lacks the live session API.".into()),
+        404 => return Err("OpenCode live discovery needs the /api/session API. Use the original client on v1.".into()),
         _ => return Err(UNAVAILABLE.into()),
     }
     let mut body = Vec::new();
@@ -95,9 +95,11 @@ async fn opencode(address: &str, folder: &Path) -> Result<Vec<Value>, String> {
         running.insert(id.as_str());
     }
     let mut result = Vec::new();
+    let mut cursors = HashSet::new();
     let mut page = url.clone();
     page.query_pairs_mut()
         .append_pair("directory", directory)
+        .append_pair("parentID", "null")
         .append_pair("archived", "false");
     for _ in 0..8 {
         if running.is_empty() {
@@ -106,7 +108,9 @@ async fn opencode(address: &str, folder: &Path) -> Result<Vec<Value>, String> {
         let response = get(&client, page).await?;
         for row in response["data"].as_array().ok_or(INVALID)? {
             let id = row["id"].as_str().ok_or(INVALID)?;
-            if !running.contains(id) || !row["time"]["archived"].is_null() {
+            // A working subagent shares its parent's directory. Check every
+            // page even if the server ignores the root-only filter.
+            if !running.contains(id) || !row["parentID"].is_null() || !row["time"]["archived"].is_null() {
                 continue;
             }
             // A cursor carries its own filter. Recheck every returned location
@@ -128,7 +132,7 @@ async fn opencode(address: &str, folder: &Path) -> Result<Vec<Value>, String> {
         }
         match &response["cursor"]["next"] {
             Value::Null => return Ok(result),
-            Value::String(cursor) if !cursor.is_empty() => {
+            Value::String(cursor) if !cursor.is_empty() && cursors.insert(cursor.clone()) => {
                 page = url.clone();
                 page.query_pairs_mut().append_pair("cursor", cursor);
             }
@@ -143,6 +147,15 @@ mod tests {
     use super::*;
     use axum::{Json, Router, extract::Query, routing::get};
     use std::collections::HashMap;
+
+    async fn query(server: Router, folder: &Path) -> Result<Vec<Value>, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let result = opencode(&address, folder).await;
+        handle.abort();
+        result
+    }
 
     #[test]
     fn server_must_be_explicit_local_address() {
@@ -174,6 +187,7 @@ mod tests {
             .route("/api/session/active", get(|| async {
                 Json(json!({"data":{
                     "ses_here":{"type":"running"}, "ses_other":{"type":"running"},
+                    "ses_worker":{"type":"running"},
                     "ses_archived":{"type":"running"}, "ses_relative":{"type":"running"}
                 }}))
             }))
@@ -182,14 +196,18 @@ mod tests {
                 let child = other.clone();
                 async move {
                     if q.contains_key("cursor") {
+                        assert_eq!(q.len(), 1);
                         assert_eq!(q["cursor"], "second/?&");
                         return Json(json!({"data":[
+                            {"id":"ses_worker","parentID":"ses_here","title":"Worker","location":{"directory":dir}},
                             {"id":"ses_here","title":"Work","location":{"directory":dir},
-                             "metadata":{"preview":"discard"}}
+                             "metadata":{"preview":"discard"}},
+                            {"id":"ses_here","title":"Duplicate","location":{"directory":dir}}
                         ],"cursor":{"next":null}}));
                     }
                     assert_eq!(q["directory"], dir.to_str().unwrap());
                     assert_eq!(q["archived"], "false");
+                    assert_eq!(q["parentID"], "null");
                     Json(json!({"data":[
                         {"id":"ses_other","location":{"directory":child}},
                         {"id":"ses_idle","location":{"directory":dir}},
@@ -198,13 +216,59 @@ mod tests {
                     ],"cursor":{"next":"second/?&"}}))
                 }
             }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
-        let rows = opencode(&address, &folder).await.unwrap();
-        handle.abort();
+        let rows = query(server, &folder).await.unwrap();
         assert_eq!(rows, vec![json!({
             "id":"ses_here", "title":"Work", "folder":canonical, "status":"running"
         })]);
+    }
+
+    #[tokio::test]
+    async fn a_running_child_does_not_make_its_idle_parent_selectable() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().canonicalize().unwrap();
+        let server = Router::new()
+            .route("/api/session/active", get(|| async {
+                Json(json!({"data":{"ses_child":{"type":"running"}}}))
+            }))
+            .route("/api/session", get(move || async move {
+                Json(json!({"data":[
+                    {"id":"ses_child","parentID":"ses_root","location":{"directory":path}},
+                    {"id":"ses_root","location":{"directory":path}}
+                ],"cursor":{"next":null,"previous":null}}))
+            }));
+        assert!(query(server, folder.path()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn repeated_cursor_cannot_loop_or_return_an_incomplete_list() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().canonicalize().unwrap();
+        let server = Router::new()
+            .route("/api/session/active", get(|| async {
+                Json(json!({"data":{"ses_one":{"type":"running"},"ses_two":{"type":"running"}}}))
+            }))
+            .route("/api/session", get(move || async move {
+                Json(json!({"data":[{"id":"ses_one","location":{"directory":path}}],
+                    "cursor":{"next":"same","previous":null}}))
+            }));
+        assert_eq!(query(server, folder.path()).await.unwrap_err(), INVALID);
+    }
+
+    #[tokio::test]
+    async fn missing_or_restricted_live_api_stays_read_only_and_omits_response_bodies() {
+        use axum::http::StatusCode;
+        let folder = tempfile::tempdir().unwrap();
+        for (status, expected) in [
+            (StatusCode::NOT_FOUND, "/api/session"),
+            (StatusCode::UNAUTHORIZED, "authentication"),
+            (StatusCode::FORBIDDEN, "authentication"),
+            (StatusCode::OK, INVALID),
+        ] {
+            let server = Router::new()
+                .route("/api/session/active", get(move || async move { (status, "private server detail") }));
+            let error = query(server, folder.path()).await.unwrap_err();
+            assert!(error.contains(expected));
+            assert!(!error.contains("private"));
+        }
     }
 }

@@ -133,7 +133,7 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         vendor: "Poe",
         adapter_bins: &["opencode"],
         args: &["acp"],
-        install_hint: "npm install -g opencode-ai, then run opencode auth login and choose Poe",
+        install_hint: "npm install -g opencode-ai, then use /connect in OpenCode and select Poe",
     },
     HarnessSpec {
         id: "hermes",
@@ -157,7 +157,7 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         vendor: "Aider",
         adapter_bins: &["aider-acp"],
         args: &[],
-        install_hint: "Install Aider ACP adapter",
+        install_hint: "Use Custom ACP for a local Aider bridge, or provide an aider-acp executable.",
     },
     HarnessSpec {
         id: "cline",
@@ -173,7 +173,7 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         vendor: "Roo",
         adapter_bins: &["roo-acp"],
         args: &[],
-        install_hint: "Install Roo Code ACP adapter",
+        install_hint: "Legacy entry. No maintained Roo ACP adapter verified.",
     },
     HarnessSpec {
         id: "amp",
@@ -181,14 +181,14 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         vendor: "Sourcegraph",
         adapter_bins: &["amp-acp"],
         args: &[],
-        install_hint: "npm install -g amp-acp",
+        install_hint: "Install Amp and the community amp-acp binary from github.com/tao12345666333/amp-acp",
     },
     HarnessSpec {
         id: "droid",
         name: "Droid",
         vendor: "Factory",
         adapter_bins: &["droid"],
-        args: &["exec", "--output-format", "acp"],
+        args: &["exec", "--output-format", "acp-daemon"],
         install_hint: "npm install -g droid",
     },
     HarnessSpec {
@@ -241,6 +241,11 @@ fn opencode_config(only_poe: bool) -> String {
     config.to_string()
 }
 
+fn available(spec: &HarnessSpec, find: fn(&str) -> Option<PathBuf>) -> bool {
+    spec.adapter_bins.iter().any(|bin| find(bin).is_some())
+        && (spec.id != "claude-code" || find("claude").is_some())
+}
+
 pub fn list_harnesses(custom_cmd: Option<&str>) -> Vec<HarnessInfo> {
     list_harnesses_with(custom_cmd, find_in_path)
 }
@@ -252,10 +257,7 @@ fn list_harnesses_with(
     let mut out: Vec<HarnessInfo> = BUILTIN_HARNESSES
         .iter()
         .map(|spec| {
-            let installed = spec
-                .adapter_bins
-                .iter()
-                .any(|bin| find(bin).is_some());
+            let installed = available(spec, find);
             HarnessInfo {
                 id: spec.id,
                 name: spec.name,
@@ -273,8 +275,8 @@ fn list_harnesses_with(
             id: "custom",
             name: "Custom ACP",
             vendor: "Custom",
-            installed: true,
-            install_hint: "Configured via custom_acp_command in config.toml",
+            installed: cmd.split_whitespace().next().and_then(find).is_some(),
+            install_hint: "Check the executable in custom_acp_command in config.toml",
         });
     }
 
@@ -309,7 +311,9 @@ fn build_launch_with(
                 .next()
                 .ok_or_else(|| "custom_acp_command is empty".to_string())?;
             let args: Vec<String> = parts.map(str::to_string).collect();
-            let program = find(prog).unwrap_or_else(|| PathBuf::from(prog));
+            let program = find(prog).ok_or_else(|| {
+                "Custom ACP executable not found. Check custom_acp_command in config.toml.".to_string()
+            })?;
             let env_remove = list_secret_env_keys(secrets_env);
 
             Ok(Launch {
@@ -370,11 +374,7 @@ fn build_launch_with(
         }
         None => {
             for spec in BUILTIN_HARNESSES {
-                if spec
-                    .adapter_bins
-                    .iter()
-                    .any(|bin| find(bin).is_some())
-                {
+                if available(spec, find) {
                     return build_launch_with(Some(spec.id), custom_cmd, secrets_env, find);
                 }
             }
@@ -468,7 +468,10 @@ mod tests {
             ("goose", "goose acp"),
             ("cline", "cline --acp"),
             ("amp", "amp-acp"),
-            ("droid", "droid exec --output-format acp"),
+            ("aider", "aider-acp"),
+            ("roo", "roo-acp"),
+            ("claude-code", "claude-agent-acp"),
+            ("droid", "droid exec --output-format acp-daemon"),
             ("auggie", "auggie --acp"),
             ("kiro", "kiro-cli acp"),
         ] {
@@ -477,6 +480,39 @@ mod tests {
             assert_eq!(launch.program, Path::new("bin").join(words.next().unwrap()), "{id}");
             assert_eq!(launch.args, words.collect::<Vec<_>>(), "{id}");
         }
+    }
+
+    #[test]
+    fn listing_matches_launch_for_every_adapter() {
+        let mut ids = std::collections::HashSet::new();
+        for spec in BUILTIN_HARNESSES {
+            assert!(!spec.id.is_empty() && ids.insert(spec.id));
+            assert!(!spec.adapter_bins.is_empty() && spec.adapter_bins.iter().all(|bin| !bin.is_empty()));
+            assert!(spec.args.iter().all(|arg| !arg.is_empty()));
+        }
+        for find in [any as fn(&str) -> Option<PathBuf>, cli_only, adapter_only, opencode_only, lookalikes_only] {
+            for row in list_harnesses_with(None, find) {
+                let launch = build_launch_with(Some(row.id), None, Path::new(""), find);
+                assert_eq!(launch.is_ok(), row.installed, "{}", row.id);
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_claude_install_and_missing_custom_command_are_unavailable() {
+        fn partial(bin: &str) -> Option<PathBuf> {
+            (bin == "claude-agent-acp").then(|| PathBuf::from(bin))
+        }
+        let cmd = Some("missing-adapter --acp");
+        let rows = list_harnesses_with(cmd, partial);
+        for id in ["claude-code", "custom"] {
+            assert!(!rows.iter().find(|row| row.id == id).unwrap().installed);
+            assert!(build_launch_with(Some(id), cmd, Path::new(""), partial).is_err());
+        }
+        assert!(build_launch_with(None, cmd, Path::new(""), partial).is_err());
+        let launch = build_launch_with(Some("custom"), Some("  bridge   --acp  stdio "), Path::new(""), any).unwrap();
+        assert_eq!(launch.program, Path::new("bin").join("bridge"));
+        assert_eq!(launch.args, ["--acp", "stdio"]);
     }
 
     #[test]

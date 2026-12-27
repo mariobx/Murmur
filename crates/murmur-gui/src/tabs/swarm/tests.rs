@@ -411,6 +411,66 @@ use super::*;
     }
 
     #[test]
+    fn native_siblings_wire_to_the_core_and_only_real_children_branch_off() {
+        let mut graph = SwarmGraph::default();
+        for (id, parent) in [("alpha", None), ("beta", None), ("gamma", None), ("child", Some("beta"))] {
+            let mut event = sample_dispatch(id, "openai", "same", parent, Some("default"));
+            if let SwarmEvent::Dispatch { task_type, orchestrator, .. } = &mut event {
+                *task_type = Some("subagent".into());
+                *orchestrator = "Codex · site".into();
+            }
+            graph.ingest_event(&event, None);
+            graph.ingest_event(&event, None);
+        }
+        assert_eq!(graph.pods.len(), 3);
+        assert_eq!(graph.petals.len(), 1);
+        for id in ["alpha", "beta", "gamma"] {
+            let (from, size, _, _, nested) = graph.wire_endpoints_world(id).unwrap();
+            assert_eq!(from, graph.core_pos_for_orchestrator("Codex · site"));
+            assert_eq!(size, CORE_SIZE);
+            assert!(!nested);
+            assert_eq!(graph.pods[&graph.runs[id].endpoint_id].primary_run_id, id);
+        }
+        let beta = &graph.runs["beta"].endpoint_id;
+        assert_eq!(graph.petals["child"].parent, PetalParent::Pod(beta.clone()));
+        graph.ingest_event(&SwarmEvent::Token {
+            ts_ms: 1_700_000_000_010, request_id:"gamma".into(), correlation_id:None,
+            node:"openai".into(), model:"same".into(), token_kind:SwarmTokenKind::ToolCall,
+            text:"read_file(src/main.rs)".into(), decode_tps:0.0,
+        }, None);
+        let owner = SparkAnchor::Pod(graph.runs["gamma"].endpoint_id.clone());
+        assert!(graph.sparks.values().any(|s| s.anchor == owner));
+    }
+
+    #[test]
+    fn a_resumed_native_worker_reappears_and_stale_completion_cannot_close_it() {
+        let mut graph = SwarmGraph::default();
+        let mut worker = sample_dispatch("worker", "openai", "same", None, Some("default"));
+        if let SwarmEvent::Dispatch { task_type, .. } = &mut worker {
+            *task_type = Some("subagent".into());
+        }
+        graph.ingest_event(&worker, None);
+        let end = SwarmEvent::Complete {
+            ts_ms: 1_700_000_000_050, request_id:"worker".into(), correlation_id:None,
+            node:"openai".into(), model:"same".into(), ok:true, status_code:200,
+            latency_ms:50., ttft_ms:None, decode_tps:0., prompt_tokens:0, completion_tokens:0,
+            reasoning_tokens:0, error:None, trace_id:None,
+        };
+        graph.ingest_event(&end, None);
+        for frame in 1..120 {
+            graph.tick(0.05, frame as f32 * 0.05, 1.0, None, &HitTarget::Background, &mut None, &mut None);
+        }
+        assert!(graph.pods.is_empty());
+        graph.ingest_event(&worker, None);
+        assert!(graph.pods.is_empty());
+        if let SwarmEvent::Dispatch { ts_ms, .. } = &mut worker { *ts_ms += 100; }
+        graph.ingest_event(&worker, None);
+        graph.ingest_event(&end, None);
+        assert_eq!(graph.runs["worker"].phase, SwarmPhase::Prompting);
+        assert_eq!(graph.pods.len(), 1);
+    }
+
+    #[test]
     fn four_concurrent_calls_on_same_endpoint_spawn_one_pod_and_three_petals_even_after_first_finishes() {
         let mut state = SwarmCanvasState::default();
         for i in 1..=4 {
@@ -1666,7 +1726,7 @@ use super::*;
             None,
         );
 
-        let gem_pod_id = pod_key_for_core("antigravity", "google", "gemini-2.5-pro");
+        let gem_pod_id = graph.runs["gem-sub"].endpoint_id.clone();
         let ds_petal = graph.petals.get("ds-child").expect("grandchild petal missing");
         assert_eq!(
             ds_petal.parent,
@@ -2240,7 +2300,14 @@ fn startup_hydration_skips_already_finished_ephemeral_commands_and_terminal_runs
     live_run.phase = SwarmPhase::Streaming;
     live_run.ended_at_ms = None;
 
-    graph.hydrate_from_summaries(&[done_run, live_run], None);
+    let mut child = live_run.clone();
+    child.request_id = "child".into();
+    child.parent_request_id = Some("req-live".into());
+    let mut nested = child.clone();
+    nested.request_id = "nested".into();
+    nested.parent_request_id = Some("child".into());
+    graph.hydrate_from_summaries(&[child, live_run, nested, done_run], None);
+    assert_eq!(graph.petals["nested"].parent, PetalParent::Petal("child".into()));
     assert!(
         !graph.runs.contains_key("req-old-done"),
         "already-finished run must not materialize as a fresh pod on GUI open"

@@ -287,10 +287,7 @@ impl Agents {
         StartRequest { folder, chat, harness, approve_all }: StartRequest,
     ) -> Result<Value, Refusal> {
         Self::check_folder(&folder)?;
-        // The agent looks for a file with this name.
-        let is_id =
-            |chat: &str| !chat.is_empty() && chat.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        if chat.as_deref().is_some_and(|chat| !is_id(chat)) {
+        if chat.as_deref().is_some_and(|chat| !super::saved_id(chat)) {
             return Err((StatusCode::BAD_REQUEST, "this is not the id of a chat".into()));
         }
         Self::room(&lock(&self.running), chat.as_deref())?;
