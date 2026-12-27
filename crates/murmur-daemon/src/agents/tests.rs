@@ -322,12 +322,12 @@ async fn a_stopped_turn_asks_again() {
     finish(&mut events).await;
 
     let allowed = Allowance::WebSearches;
-    assert!(!agent.shared.is_allowed(&allowed), "no turn is running");
+    assert!(!agent.shared.is_allowed(Some(&allowed)), "no turn is running");
     agent.prompt("wait").unwrap();
     permission(&mut events).await;
-    assert!(agent.shared.is_allowed(&allowed));
+    assert!(agent.shared.is_allowed(Some(&allowed)));
     agent.cancel();
-    assert!(!agent.shared.is_allowed(&allowed));
+    assert!(!agent.shared.is_allowed(Some(&allowed)));
     finish(&mut events).await;
     agent.prompt(SEARCH).unwrap();
     assert_eq!(asked(&mut events).await, None);

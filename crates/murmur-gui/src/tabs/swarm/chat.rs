@@ -23,6 +23,8 @@ pub(super) struct ChatState {
     harness: Option<String>,
     /// Show all built-in harnesses in the picker, not only installed ones.
     show_all_harnesses: bool,
+    /// Approve everything the next agent asks. Off again after each start.
+    approve_all: bool,
     draft: String,
     /// The node the view was last drawn for.
     core: String,
@@ -260,6 +262,10 @@ pub(super) fn draw_chat(
     }
     match live.agents.agents.iter().find(|agent| Some(&agent.id) == chat.agent.as_ref()) {
         Some(agent) => {
+            if agent.approve_all && !agent.ended {
+                draw_rfc_pill(ui, "APPROVES EVERYTHING", Some(SEMANTIC_AMBER), false);
+                ui.space(6.0);
+            }
             draw_allowed(ui, agent, &mut chat.allowed_open, &mut chat.allowed_h, &mut command);
             draw_conversation(ui, agent, chat, &mut command);
             let top = ui.used().max.y;
@@ -415,11 +421,15 @@ fn draw_start(
 ) {
     draw_recessed_card(ui, |ui| {
         eyebrow(ui, "START AGENT", TEXT_MUTED);
-        ui.styled_text(
-            "It works in this folder and asks before it changes anything.",
-            small(11.0),
-            TEXT_SECONDARY,
-        );
+        // Murmur can only make Claude Code ask.
+        let (about, color) = if chat.approve_all {
+            ("It runs commands and changes files without asking you.", SEMANTIC_AMBER)
+        } else if chat.harness.as_deref().is_none_or(|harness| harness == "claude-code") {
+            ("It works in this folder and asks before it changes anything.", TEXT_SECONDARY)
+        } else {
+            ("Its own settings decide what it asks you first.", TEXT_SECONDARY)
+        };
+        ui.styled_text(about, small(11.0), color);
         if !live.agents.harnesses.is_empty() {
             ui.space(8.0);
             let installed_count = live.agents.harnesses.iter().filter(|h| h.installed).count();
@@ -495,7 +505,12 @@ fn draw_start(
                 .width(width);
             chat.typing |= ui.add(field).focused;
         }
-        ui.space(8.0);
+        ui.space(6.0);
+        // A warning, and the tick is white, like the accent of one theme.
+        let accent = std::mem::replace(&mut ui.ctx.theme.accent, SEMANTIC_AMBER);
+        ui.add(Checkbox::new(&mut chat.approve_all, "Approve everything"));
+        ui.ctx.theme.accent = accent;
+        ui.space(6.0);
         let label = if live.agents.starting { "Starting…" } else { "Start" };
         let ready = !live.agents.starting && !chat.folder.trim().is_empty();
         ui.horizontal(|ui| {
@@ -505,6 +520,7 @@ fn draw_start(
                     folder: chat.folder.trim().to_string(),
                     chat: None,
                     harness: chat.harness.clone(),
+                    approve_all: std::mem::take(&mut chat.approve_all),
                 });
             }
             if swarm_hud_button(ui, "Saved chats", None, 98.0, ready, false) {
@@ -523,7 +539,7 @@ fn draw_start(
 }
 
 /// The chosen harness's saved chats of the folder in the field, to continue one of them.
-fn draw_saved_chats(ui: &mut Ui, chat: &ChatState, live: &LiveDataState, command: &mut Option<AgentCommand>) {
+fn draw_saved_chats(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataState, command: &mut Option<AgentCommand>) {
     let folder = chat.folder.trim();
     let shown = |chats: &&crate::agents::SavedChats| chats.folder == folder && chats.harness == chat.harness;
     let Some(chats) = live.agents.chats.as_ref().filter(shown) else { return };
@@ -556,6 +572,7 @@ fn draw_saved_chats(ui: &mut Ui, chat: &ChatState, live: &LiveDataState, command
                         folder,
                         chat: chat_id,
                         harness: chat.harness.clone(),
+                        approve_all: std::mem::take(&mut chat.approve_all),
                     });
                 }
             });
@@ -859,6 +876,7 @@ mod tests {
             folder: "/home/me/site".into(),
             chat: Some("old".into()),
             harness: harness.clone(),
+            approve_all: false,
         });
         let click_all = |screen: &mut Screen| {
             screen.wait();
@@ -886,6 +904,31 @@ mod tests {
         assert_eq!(last_active(Some(7200)).0, "2 HOURS AGO");
         assert_eq!(last_active(Some(86400)).0, "1 DAY AGO");
         assert_eq!(last_active(Some(30)).1, SEMANTIC_AMBER);
+    }
+
+    #[test]
+    fn everything_is_approved_only_for_the_agent_started_with_that() {
+        let mut screen = Screen::new();
+        screen.state.chat.folder = "/home/me/site".into();
+        screen.wait();
+        // Clicks down the left edge of the card: the box, then Start.
+        let mut started = Vec::new();
+        for _ in 0..2 {
+            for y in (300..640).step_by(8) {
+                screen.frame(&[Event::PointerMoved(vec2(905.0, y as f32))]);
+                screen.frame(&[Event::PointerDown]);
+                if let SwarmAction::Agent(AgentCommand::Start { approve_all, .. }) = screen.frame(&[Event::PointerUp]) {
+                    started.push(approve_all);
+                    assert!(!screen.state.chat.approve_all, "off again after a start");
+                    break;
+                }
+                // The second time, the box stays as it is.
+                if started.len() == 1 {
+                    screen.state.chat.approve_all = false;
+                }
+            }
+        }
+        assert_eq!(started, [true, false]);
     }
 
     #[test]

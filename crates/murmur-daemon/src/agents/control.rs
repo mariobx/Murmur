@@ -87,6 +87,7 @@ pub(super) struct Entry {
     pub(super) node: String,
     pub(super) session_id: String,
     folder: PathBuf,
+    approve_all: bool,
     /// The agent's own hooks report this session too, so they write its traces.
     pub(super) hooked: AtomicBool,
     /// Taken when the agent is told to stop.
@@ -193,6 +194,7 @@ impl Entry {
             "node": self.node,
             "session_id": self.session_id,
             "folder": self.folder,
+            "approve_all": self.approve_all,
             "working": working,
             "waiting": log.waiting.values().collect::<Vec<_>>(),
             "allowed": allowed,
@@ -280,7 +282,7 @@ impl Agents {
     async fn start(
         &self,
         state: &Arc<DaemonState>,
-        StartRequest { folder, chat, harness }: StartRequest,
+        StartRequest { folder, chat, harness, approve_all }: StartRequest,
     ) -> Result<Value, Refusal> {
         Self::check_folder(&folder)?;
         // The agent looks for a file with this name.
@@ -296,7 +298,8 @@ impl Agents {
         let id = format!("{:016x}", u64::from_be_bytes(id));
 
         let folder = folder.canonicalize().map_err(|e| failed(e.to_string()))?;
-        let launch = self.launch_for(harness.as_deref(), &state.config).map_err(failed)?;
+        let mut launch = self.launch_for(harness.as_deref(), &state.config).map_err(failed)?;
+        launch.approve_all = approve_all;
         let name = launch.name;
         let (agent, events) = Agent::start(launch, &folder, chat.clone()).await.map_err(failed)?;
         let entry = Arc::new(Entry {
@@ -304,6 +307,7 @@ impl Agents {
             node: compose_orchestrator_id(name, folder.to_str(), None),
             session_id: agent.session_id.clone(),
             folder,
+            approve_all,
             hooked: AtomicBool::new(false),
             agent: Mutex::new(Some(agent)),
             log: Mutex::default(),
@@ -470,9 +474,20 @@ struct StartRequest {
     chat: Option<String>,
     /// Optional harness ID from `/api/v1/agents/harnesses`.
     harness: Option<String>,
+    /// Approve everything the agent asks. Only possible on this machine.
+    #[serde(default)]
+    approve_all: bool,
 }
 
-async fn start(State(state): State<Arc<DaemonState>>, Json(request): Json<StartRequest>) -> Response {
+async fn start(
+    State(state): State<Arc<DaemonState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(request): Json<StartRequest>,
+) -> Response {
+    if request.approve_all && !peer.ip().is_loopback() {
+        let error = "an agent that never asks can only be started on the machine murmurd runs on";
+        return refuse((StatusCode::FORBIDDEN, error.into()));
+    }
     match state.agents.start(&state, request).await {
         Ok(agent) => Json(agent).into_response(),
         Err(refusal) => refuse(refusal),

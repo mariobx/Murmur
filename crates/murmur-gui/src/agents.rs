@@ -36,7 +36,8 @@ pub enum AgentCommand {
     /// Fetch the saved chats of one harness in a folder.
     ListChats { folder: String, harness: Option<String> },
     /// Start an agent, or continue the saved chat with this id.
-    Start { folder: String, chat: Option<String>, harness: Option<String> },
+    /// `approve_all` answers everything it asks with yes.
+    Start { folder: String, chat: Option<String>, harness: Option<String>, approve_all: bool },
     /// Follow this agent's conversation. Only one is followed at a time, because browsers allow
     /// few connections.
     Show(String),
@@ -122,6 +123,8 @@ pub struct AgentView {
     /// The agent's node in the swarm view.
     pub node: String,
     pub folder: String,
+    /// Everything it asks is approved.
+    pub approve_all: bool,
     pub working: bool,
     /// It waits for the user to answer.
     pub waiting: bool,
@@ -159,6 +162,8 @@ struct Listed {
     working: bool,
     waiting: Vec<IgnoredAny>,
     #[serde(default)]
+    approve_all: bool,
+    #[serde(default)]
     allowed: Vec<Value>,
     ended: bool,
 }
@@ -189,6 +194,7 @@ impl AgentsState {
                     node: new.node,
                     folder: new.folder,
                     working: new.working,
+                    approve_all: new.approve_all,
                     waiting: !new.waiting.is_empty(),
                     allowed: allowed.collect(),
                     ended: new.ended,
@@ -257,7 +263,10 @@ impl AgentView {
                 self.settle(data["id"].as_u64(), &data["answer"]);
                 self.waiting = self.chat.iter().any(|line| line.is_open());
             }
-            "auto_approved" => self.note(format!("Allowed by you before: {}", describe(data))),
+            "auto_approved" => {
+                let why = if self.approve_all { "Approved without asking" } else { "Allowed by you before" };
+                self.note(format!("{why}: {}", describe(data)));
+            },
             "refused" => self.note(format!("Refused: {}", describe(data))),
             "turn_ended" => {
                 self.working = false;
@@ -540,13 +549,15 @@ impl Session {
                 });
                 listed
             }
-            AgentCommand::Start { folder, chat, harness } => {
+            AgentCommand::Start { folder, chat, harness, approve_all } => {
                 self.update(|agents| agents.starting = true);
                 let started = self
                     .call(
                         Method::POST,
                         "",
-                        Some(json!({ "folder": folder, "chat": chat, "harness": harness })),
+                        Some(json!({
+                            "folder": folder, "chat": chat, "harness": harness, "approve_all": approve_all,
+                        })),
                     )
                     .await;
                 // The new agent has to be in the list before it can be shown.
