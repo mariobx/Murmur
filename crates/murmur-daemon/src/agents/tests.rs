@@ -36,6 +36,12 @@ async fn fake_agent(transport: impl ConnectTo<agent_client_protocol::Agent> + 's
         )
         .on_receive_request(
             async move |request: LoadSessionRequest, responder, client| {
+                let refused = |reason| Error::internal_error().data(json!({ "startupFailureReason": reason }));
+                match request.session_id.to_string().as_str() {
+                    "0123456789" => return responder.respond_with_error(refused("session_held_by_background")),
+                    "broken" => return responder.respond_with_error(refused("other")),
+                    _ => {}
+                }
                 let chunk = |text: String| ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
                 let mut updates = vec![
                     // The mode it was in before, which must not matter.
@@ -357,6 +363,15 @@ async fn a_saved_chat_can_be_continued() {
 
     let error = open_with("auto", Some("old".into())).await.err().expect("must not start");
     assert!(error.contains("auto"), "{error}");
+}
+
+#[tokio::test]
+async fn a_chat_running_in_the_background_is_explained() {
+    let error = open_with("default", Some("0123456789".into())).await.err().unwrap();
+    assert!(error.starts_with("This chat is still running in the background."), "{error}");
+    assert!(error.contains("`claude stop 01234567`"), "{error}");
+    let error = open_with("default", Some("broken".into())).await.err().unwrap();
+    assert!(error.contains("other") && !error.contains("claude stop"), "{error}");
 }
 
 #[tokio::test]
