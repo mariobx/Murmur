@@ -212,7 +212,8 @@ pub(super) fn draw_external(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataSt
         ui.styled_text("Loading recent messages…", small(11.0), TEXT_SECONDARY);
         return;
     }
-    let agent = AgentView { id:id.clone(), chat:view.lines.clone(), cut:true, ..Default::default() };
+    let agent = AgentView { id:id.clone(), chat:view.lines.clone(), cut:true,
+        ..view.questions.as_deref().cloned().unwrap_or_default() };
     if view.instance.is_none() {
         if view.harness == "antigravity" {
             chat.handoff = Some((view.folder.clone(), id));
@@ -235,7 +236,7 @@ pub(super) fn draw_external(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataSt
     let slash = slash_name(&chat.draft).is_some();
     let active = view.threads.iter().any(|t| t.id == id && t.status == "active");
     let sending = view.sending || chat.queueing.is_some();
-    let ready = !sending && !chat.draft.trim().is_empty() && !slash;
+    let ready = command.is_none() && !sending && !chat.draft.trim().is_empty() && !slash;
     let msg = if slash { "Run this in Codex." }
         else if sending { "Sending…" }
         else if active { "Send steers this turn" }

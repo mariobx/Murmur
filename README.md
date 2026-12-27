@@ -168,6 +168,8 @@ Turn on **Models → Agent Control**, select a project node in **Swarm**, then o
 
 Swarm Chat renders user and agent messages with rust-glass, including lists, tables and fenced code with a **Copy** button. Hover over a web link to see its destination and click to open it. Tool details and approval prompts stay literal. Chat expands the inspector on wider screens. Select text to copy the rendered prose, or choose **Copy** on a message for its original Markdown.
 
+When an ACP agent sends a structured question, open **Ask** next to its card or answer in **Chat**. Both views share the same draft and page. Use **Back** and **Next** to review a set, then **Answer** to send it once. Type a custom answer when the form allows it. The selected live Codex conversation also supports async questions while its turn is active. Murmur rechecks question IDs and titles before sending and never queues stale answers. Ordinary messages stay in Chat.
+
 Swarm mixes action colors with the worker’s provider colors on cards, connections and sparks. Local engines keep their assigned hardware colors. New output moves a highlight around the card from its connection. It settles when output stops. An amber notch marks a pending ACP permission request.
 
 Fleet availability comes from model-list checks. A missed check removes a node from the online count and shows **Unconfirmed**. A second failure shows **Offline**. Hover for the last success. A valid empty catalog means the service answered with no usable models. A model listing alone cannot establish that inference will succeed.

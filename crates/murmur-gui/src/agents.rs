@@ -4,6 +4,7 @@
 //!
 //! The token stays in memory and is only ever sent to this machine.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -93,7 +94,10 @@ pub struct AccountOption {
 #[derive(Debug, Clone, Default)]
 pub struct AgentsState {
     /// Counts sign-ins, so that nothing from an earlier one is shown.
-    session: u64,
+    pub(crate) session: u64,
+    /// The periodic poll can overlap an explicit refresh after a command.
+    list_started: u64,
+    list_applied: u64,
     pub access: Access,
     /// No key is known here, so the user has to enter it.
     pub needs_key: bool,
@@ -142,6 +146,8 @@ pub struct SavedChat {
 pub struct AgentView {
     pub account: Option<String>,
     pub session_id: String,
+    /// Only a verified, selected live thread can carry a native question.
+    pub(crate) live_instance: Option<String>,
     pub commands: Vec<SlashCommand>,
     pub id: String,
     /// The agent's node in the swarm view.
@@ -152,6 +158,13 @@ pub struct AgentView {
     pub working: bool,
     /// It waits for the user to answer.
     pub waiting: bool,
+    /// Forms awaiting an answer, including in chats whose events we aren't following.
+    pub pending_questions: Vec<(u64, Request)>,
+    /// Request IDs are unique for one agent's lifetime. Keep outcomes, never the answers.
+    pub(crate) closed_questions: VecDeque<(u64, &'static str)>,
+    pub(crate) pending_permissions: Vec<u64>,
+    /// Ignore waiting snapshots already in flight when a newer event arrived.
+    pub(crate) waiting_after: u64,
     /// A permission prompt, distinct from a question that also sets waiting.
     pub permission_pending: bool,
     pub permission_answered: Option<web_time::Instant>,
@@ -159,6 +172,7 @@ pub struct AgentView {
     pub sending: bool,
     /// An answer to a request is on its way.
     pub answering: bool,
+    pub(crate) answer_attempts: u64,
     /// How many messages the agent has taken from here.
     pub sent: u64,
     /// Includes refused attempts so the composer can unlock without losing a draft.
@@ -196,6 +210,8 @@ pub struct SlashCommand {
 struct WaitingEvent {
     #[serde(rename = "type", default)]
     kind: String,
+    #[serde(default)]
+    data: Value,
 }
 
 #[derive(Deserialize)]
@@ -230,35 +246,115 @@ impl AgentsState {
         self.agents.iter_mut().find(|agent| agent.id == id)
     }
 
-    fn update_list(&mut self, listed: Vec<Listed>) {
+    fn start_list(&mut self) -> u64 {
+        self.list_started += 1;
+        self.list_started
+    }
+
+    fn update_list(&mut self, serial: u64, listed: Vec<Listed>) {
+        self.list_applied = serial;
         let mut old = std::mem::take(&mut self.agents);
         self.agents = listed
             .into_iter()
             .map(|new| {
                 let allowed = new.allowed.iter();
                 let allowed = allowed.filter_map(|one| Some((one["id"].as_u64()?, Allowance::read(one)?)));
-                let known = old.iter().position(|agent| agent.id == new.id);
-                AgentView {
+                let known = old.iter().position(|agent| agent.id == new.id && agent.session_id == new.session_id && agent.folder == new.folder);
+                let mut agent = AgentView {
                     id: new.id,
                     account: new.account,
                     node: new.node,
                     session_id: new.session_id,
                     commands: new.commands,
                     folder: new.folder,
-                    working: new.working,
                     approve_all: new.approve_all,
-                    waiting: !new.waiting.is_empty(),
-                    permission_pending: new.waiting.iter().any(|e| e.kind == "permission"),
                     allowed: allowed.collect(),
-                    ended: new.ended,
                     ..known.map(|at| old.swap_remove(at)).unwrap_or_default()
+                };
+                if new.ended {
+                    agent.end();
+                } else if !agent.ended && serial > agent.waiting_after {
+                    agent.working = new.working;
+                    agent.sync_waiting(new.waiting);
                 }
+                agent
             })
             .collect();
+    }
+
+    fn update_page(&mut self, id: &str, after: u64, page: Page) {
+        let started = self.list_started;
+        let Some(agent) = self.agent(id) else { return };
+        if after == agent.next && page.events.iter().any(|event| matches!(
+            event["type"].as_str(), Some("question" | "permission" | "settled" | "turn_ended" | "ended")
+        )) {
+            agent.waiting_after = started;
+        }
+        agent.add_page(after, page);
     }
 }
 
 impl AgentView {
+    fn sync_waiting(&mut self, waiting: Vec<WaitingEvent>) {
+        let previous = std::mem::take(&mut self.pending_questions);
+        self.pending_permissions.clear();
+        for event in waiting {
+            let Some(id) = event.data["id"].as_u64() else { continue };
+            match event.kind.as_str() {
+                "question" => { self.question(id, &Request::question(&event.data)); }
+                "permission" => self.pending_permissions.push(id),
+                _ => {}
+            }
+        }
+        for (id, _) in previous {
+            if !self.pending_questions.iter().any(|(key, _)| *key == id) {
+                // Another client answered. The event stream will supply the precise outcome.
+                self.close_question(id, "Closed");
+            }
+        }
+        self.sync_flags();
+    }
+
+    fn sync_flags(&mut self) {
+        self.permission_pending = !self.pending_permissions.is_empty();
+        self.waiting = self.permission_pending || !self.pending_questions.is_empty();
+    }
+
+    fn question(&mut self, id: u64, request: &Request) -> Option<&'static str> {
+        if let Some((_, outcome)) = self.closed_questions.iter().find(|(key, _)| *key == id) {
+            return Some(*outcome);
+        }
+        if let Some((_, current)) = self.pending_questions.iter_mut().find(|(key, _)| *key == id) {
+            current.clone_from(request);
+        } else {
+            self.pending_questions.push((id, request.clone()));
+        }
+        None
+    }
+
+    fn close_question(&mut self, id: u64, result: &'static str) {
+        self.pending_questions.retain(|(key, _)| *key != id);
+        self.closed_questions.retain(|(key, _)| *key != id);
+        self.closed_questions.push_back((id, result));
+        if self.closed_questions.len() > MAX_LINES {
+            self.closed_questions.pop_front();
+        }
+        for line in &mut self.chat {
+            if matches!(&**line, ChatLine::Asks { id: key, request: Request::Question { .. }, .. } if *key == id)
+                && let ChatLine::Asks { outcome, .. } = Arc::make_mut(line)
+            {
+                *outcome = Some(result);
+            }
+        }
+        self.sync_flags();
+    }
+
+    fn end(&mut self) {
+        self.ended = true;
+        self.working = false;
+        self.settle(None, &Value::Null);
+    }
+
     fn add_page(&mut self, after: u64, page: Page) {
         // Another request may have fetched the same events.
         if after != self.next {
@@ -271,7 +367,9 @@ impl AgentView {
             self.add(event);
         }
         self.next = page.next;
-        self.ended = page.ended;
+        if page.ended || self.ended {
+            self.end();
+        }
         if self.chat.len() > MAX_LINES {
             // What still needs an answer stays.
             let old = self.chat.drain(..self.chat.len() - MAX_LINES);
@@ -306,7 +404,6 @@ impl AgentView {
             "thought" => self.say(text(), ChatLine::Thought),
             "tool" => self.add_tool(data),
             "permission" => {
-                self.permission_pending = true;
                 self.ask(data, describe(&data["call"]), Request::permission(data));
             }
             "question" => {
@@ -315,9 +412,6 @@ impl AgentView {
             }
             "settled" => {
                 self.settle(data["id"].as_u64(), &data["answer"]);
-                self.waiting = self.chat.iter().any(|line| line.is_open());
-                self.permission_pending = self.chat.iter().any(|line| matches!(&**line,
-                    ChatLine::Asks { request: Request::Permission { .. }, outcome: None, .. }));
             }
             "auto_approved" => {
                 let why = if self.approve_all { "Approved without asking" } else { "Allowed by you before" };
@@ -328,14 +422,22 @@ impl AgentView {
                 self.working = false;
                 match data["reason"].as_str().unwrap_or_default() {
                     "end_turn" => {}
-                    "cancelled" => self.note("Stopped.".into()),
+                    "cancelled" => {
+                        // A replay can span an older cancellation and a newer, listed question.
+                        let open: Vec<_> = self.chat.iter().filter_map(|line| match &**line {
+                            ChatLine::Asks { id, request: Request::Question { .. }, outcome: None, .. } => Some(*id),
+                            _ => None,
+                        }).collect();
+                        for id in open {
+                            self.close_question(id, "Skipped");
+                        }
+                        self.note("Stopped.".into());
+                    }
                     reason => self.note(format!("The turn ended: {reason}")),
                 }
             }
             "ended" => {
-                (self.working, self.waiting) = (false, false);
-                self.permission_pending = false;
-                self.settle(None, &Value::Null);
+                self.end();
                 self.note(match data["error"].as_str() {
                     Some(error) => format!("The agent stopped: {error}"),
                     None => "The agent stopped.".into(),
@@ -382,20 +484,41 @@ impl AgentView {
     }
 
     fn ask(&mut self, data: &Value, what: String, request: Request) {
-        self.waiting = true;
-        let id = data["id"].as_u64().unwrap_or_default();
-        self.push(ChatLine::Asks { id, what, request, outcome: None });
+        let Some(id) = data["id"].as_u64() else { return };
+        let outcome = match &request {
+            Request::Question { .. } => self.question(id, &request),
+            Request::Permission { .. } => {
+                if !self.pending_permissions.contains(&id) {
+                    self.pending_permissions.push(id);
+                }
+                None
+            }
+        };
+        self.sync_flags();
+        self.push(ChatLine::Asks { id, what, request, outcome });
     }
 
     /// Notes how a request ended, or every open one if there is no id.
     fn settle(&mut self, settled: Option<u64>, answer: &Value) {
+        let result = if answer.is_null() { "Skipped" } else { "Answered" };
+        if let Some(id) = settled {
+            if !self.pending_permissions.contains(&id) {
+                self.close_question(id, result);
+            }
+            self.pending_permissions.retain(|key| *key != id);
+        } else {
+            self.pending_permissions.clear();
+            for (id, _) in std::mem::take(&mut self.pending_questions) {
+                self.close_question(id, result);
+            }
+        }
+        self.sync_flags();
         for line in self.chat.iter_mut().filter(|line| line.is_open()) {
             if let ChatLine::Asks { id, request, outcome, .. } = Arc::make_mut(line)
                 && settled.is_none_or(|settled| settled == *id)
             {
                 *outcome = Some(match request {
-                    Request::Question { .. } if answer.is_null() => "Skipped",
-                    Request::Question { .. } => "Answered",
+                    Request::Question { .. } => result,
                     Request::Permission { options, .. } => {
                         let allowed = options.iter().any(|o| o.allows && *answer == *o.id);
                         if allowed { "Approved" } else { "Refused" }
@@ -486,10 +609,12 @@ impl Session {
     }
 
     async fn refresh(&self) -> Result<(), Failure> {
+        let Some((serial, need_harnesses)) = self.update(|agents| {
+            (agents.start_list(), agents.harnesses.is_empty())
+        }) else { return Ok(()) };
         let mut reply = self.call(Method::GET, "", None).await?;
         let listed = serde_json::from_value(reply["agents"].take())
             .map_err(|_| Failure { status: None, error: "this murmurd has no agent control".into() })?;
-        let need_harnesses = self.update(|agents| agents.harnesses.is_empty()).unwrap_or(false);
         let fetched_harnesses = if need_harnesses {
             self.call(Method::GET, "/harnesses", None)
                 .await
@@ -499,6 +624,9 @@ impl Session {
             None
         };
         self.update(|agents| {
+            if serial <= agents.list_applied {
+                return;
+            }
             if self.entered && agents.access != Access::In {
                 platform::remember_agent_key(Some(self.token.expose()));
             }
@@ -512,7 +640,7 @@ impl Session {
             }
             agents.accounts = serde_json::from_value(reply["accounts"].take()).unwrap_or_default();
             agents.account_error = reply["account_error"].as_str().map(String::from);
-            agents.update_list(listed);
+            agents.update_list(serial, listed);
         });
         Ok(())
     }
@@ -551,7 +679,7 @@ impl Session {
                     let page = self.call(Method::GET, &format!("/{id}/events?after={after}"), None).await;
                     if let Some(page) = page.ok().and_then(|page| serde_json::from_value::<Page>(page).ok()) {
                         let ended = page.ended;
-                        self.update(|agents| agents.agent(&id).map(|agent| agent.add_page(after, page)));
+                        self.update(|agents| agents.update_page(&id, after, page));
                         if ended {
                             return;
                         }
@@ -565,13 +693,38 @@ impl Session {
         }
     }
 
-    async fn answer(&self, id: &str, request: String, answer: Value) -> Result<Value, Failure> {
-        let set = |answering| {
-            self.update(|agents| agents.agent(id).map(|agent| agent.answering = answering));
-        };
-        set(true);
-        let answered = self.call(Method::POST, &format!("/{id}/{request}"), Some(answer)).await;
-        set(false);
+    async fn answer(&self, id: &str, kind: &str, request: u64, answer: Value) -> Result<Value, Failure> {
+        let result = answer.get("answers").map(|value| if value.is_null() { "Skipped" } else { "Answered" });
+        let started = self.update(|agents| {
+            let Some(agent) = agents.agent(id) else { return false };
+            if agent.answering || agent.ended || (result.is_some()
+                && !agent.pending_questions.iter().any(|(key, _)| *key == request))
+            {
+                return false;
+            }
+            agent.answering = true;
+            true
+        });
+        if started != Some(true) {
+            return Err(Failure { status: None, error: "This request is no longer available.".into() });
+        }
+        let path = format!("/{id}/{kind}/{request}");
+        let answered = self.call(Method::POST, &path, Some(answer)).await.and_then(|reply| {
+            if reply["ok"] == true {
+                Ok(reply)
+            } else {
+                Err(Failure { status: None, error: "murmurd did not confirm the answer.".into() })
+            }
+        });
+        self.update(|agents| {
+            if let Some(agent) = agents.agent(id) {
+                agent.answering = false;
+                agent.answer_attempts = agent.answer_attempts.wrapping_add(1);
+                if let Some(result) = result.filter(|_| answered.is_ok()) {
+                    agent.close_question(request, result);
+                }
+            }
+        });
         answered
     }
 
@@ -656,7 +809,7 @@ impl Session {
             }
             AgentCommand::Choose { id, request, option, for_agent } => {
                 let answer = json!({ "option": option, "for_agent": for_agent });
-                let answered = self.answer(&id, format!("permissions/{request}"), answer).await;
+                let answered = self.answer(&id, "permissions", request, answer).await;
                 // Only a successful user action here can flash the card. Replayed
                 // history, cancellation and automated decisions cannot trigger it.
                 if answered.is_ok() {
@@ -677,13 +830,31 @@ impl Session {
                 taken
             }
             AgentCommand::Answer { id, request, answers } => {
-                self.answer(&id, format!("questions/{request}"), json!({ "answers": answers })).await
+                self.answer(&id, "questions", request, json!({ "answers": answers })).await
             }
             AgentCommand::Cancel(id) => {
-                self.call(Method::POST, &format!("/{id}/cancel"), Some(json!({}))).await
+                let open = self.update(|agents| agents.agent(&id).map(|agent| {
+                    agent.pending_questions.iter().map(|(key, _)| *key).collect::<Vec<_>>()
+                })).flatten().unwrap_or_default();
+                let cancelled = self.call(Method::POST, &format!("/{id}/cancel"), Some(json!({}))).await;
+                if cancelled.is_ok() {
+                    self.update(|agents| {
+                        if let Some(agent) = agents.agent(&id) {
+                            for key in open {
+                                if agent.pending_questions.iter().any(|(id, _)| *id == key) {
+                                    agent.close_question(key, "Skipped");
+                                }
+                            }
+                        }
+                    });
+                }
+                cancelled
             }
             AgentCommand::End(id) => {
                 let ended = self.call(Method::DELETE, &format!("/{id}"), None).await;
+                if ended.is_ok() {
+                    self.update(|agents| agents.agent(&id).map(AgentView::end));
+                }
                 let _ = self.refresh().await;
                 ended
             }
@@ -815,6 +986,93 @@ mod tests {
         agent.chat.iter().map(|line| (**line).clone()).collect()
     }
 
+    fn question(id: u64) -> Value {
+        json!({"type":"question", "data":{"id":id, "message":"Choose a file", "form":{
+            "properties":{"file":{"type":"string"}}, "required":["file"]
+        }}})
+    }
+
+    fn listed(waiting: Value) -> Vec<Listed> {
+        serde_json::from_value(json!([{
+            "id":"a", "node":"n", "folder":"/x", "working":true, "waiting":waiting, "ended":false
+        }])).unwrap()
+    }
+
+    fn refresh(agents: &mut AgentsState, waiting: Value) {
+        let serial = agents.start_list();
+        agents.update_list(serial, listed(waiting));
+    }
+
+    #[test]
+    fn unseen_questions_keep_the_form_without_inventing_chat_history() {
+        let mut agents = AgentsState::default();
+        let permission = json!({"type":"permission", "data":{"id":3,"options":[],"call":{}}});
+        let form = question(7);
+        refresh(&mut agents, json!([permission, form, form, question(8)]));
+        let agent = &mut agents.agents[0];
+        assert!(agent.waiting && agent.permission_pending && agent.chat.is_empty());
+        assert_eq!(agent.pending_questions.len(), 2);
+        assert_eq!(agent.pending_questions[0], (7, Request::question(&form["data"])));
+        // Following the chat adds the history once without duplicating the popup.
+        agent.add(&form);
+        assert_eq!((agent.chat.len(), agent.pending_questions.len()), (1, 2));
+        agent.add(&json!({"type":"settled", "data":{"id":7, "answer":{"file":"x"}}}));
+        assert!(agent.permission_pending && agent.waiting);
+        assert_eq!(agent.pending_questions[0].0, 8);
+        refresh(&mut agents, json!([permission, form]));
+        let agent = &agents.agents[0];
+        assert!(agent.permission_pending && agent.waiting && agent.pending_questions.is_empty());
+        assert!(matches!(&*agent.chat[0], ChatLine::Asks { outcome: Some("Answered"), .. }));
+    }
+
+    #[test]
+    fn older_lists_cannot_close_new_forms_or_reopen_settled_ones() {
+        let mut agents = AgentsState::default();
+        refresh(&mut agents, json!([]));
+        let late = agents.start_list();
+        agents.update_page("a", 0, Page {
+            missed:false, events:vec![question(7)], next:1, ended:false,
+        });
+        agents.update_list(late, listed(json!([])));
+        assert_eq!(agents.agents[0].pending_questions.len(), 1);
+        let late = agents.start_list();
+        agents.update_page("a", 1, Page {
+            missed:false, next:2, ended:false,
+            events:vec![json!({"type":"settled", "data":{"id":7, "answer":null}})],
+        });
+        agents.update_list(late, listed(json!([question(7)])));
+        assert!(!agents.agents[0].waiting);
+        refresh(&mut agents, json!([question(7), question(9)]));
+        assert_eq!(agents.agents[0].pending_questions.len(), 1);
+        assert_eq!(agents.agents[0].pending_questions[0].0, 9);
+        // Another client settled the question before the event stream caught up.
+        refresh(&mut agents, json!([]));
+        let agent = &mut agents.agents[0];
+        agent.add(&question(9));
+        assert!(!agent.waiting && !agent.chat[1].is_open());
+        agent.add(&json!({"type":"settled","data":{"id":9,"answer":{"file":"y"}}}));
+        assert!(matches!(&*agent.chat[1], ChatLine::Asks { outcome: Some("Answered"), .. }));
+    }
+
+    #[test]
+    fn cancellation_and_ending_close_questions_without_losing_later_turns() {
+        let mut agents = AgentsState::default();
+        refresh(&mut agents, json!([question(9)]));
+        let agent = &mut agents.agents[0];
+        agent.add(&question(7));
+        agent.add(&json!({"type":"turn_ended","data":{"reason":"cancelled"}}));
+        assert_eq!(agent.pending_questions.len(), 1);
+        assert_eq!(agent.pending_questions[0].0, 9);
+        assert!(matches!(&*agent.chat[0], ChatLine::Asks { outcome: Some("Skipped"), .. }));
+        let mut ended = listed(json!([question(9)]));
+        ended[0].ended = true;
+        let serial = agents.start_list();
+        agents.update_list(serial, ended);
+        refresh(&mut agents, json!([question(9)]));
+        let agent = &agents.agents[0];
+        assert!(agent.ended && !agent.waiting && agent.pending_questions.is_empty());
+    }
+
     #[test]
     fn pieces_become_lines() {
         let mut agent = after(json!([
@@ -893,7 +1151,7 @@ mod tests {
         let listed = json!([{ "id": "a", "node": "n", "folder": "/x", "working": false, "waiting": [],
             "allowed": [{ "id": 4, "kind": "edits" }], "ended": false }]);
         let mut agents = AgentsState::default();
-        agents.update_list(serde_json::from_value(listed).unwrap());
+        agents.update_list(1, serde_json::from_value(listed).unwrap());
         assert_eq!(agents.agents[0].allowed, [(4, Allowance::Edits)]);
     }
 
@@ -947,7 +1205,12 @@ mod tests {
                     let request = String::from_utf8_lossy(&buffer[..n]).to_string();
                     let line = request.lines().next().unwrap_or_default().to_string();
                     let known = request.to_lowercase().contains("authorization: bearer right");
-                    log.lock().unwrap().push(line.clone());
+                    let retried = {
+                        let mut seen = log.lock().unwrap();
+                        let retried = seen.contains(&line);
+                        seen.push(line.clone());
+                        retried
+                    };
                     let (status, body) = if !known {
                         ("401 Unauthorized", json!({ "ok": false, "error": "wrong token" }))
                     } else if line.contains("events?after=0") {
@@ -961,6 +1224,8 @@ mod tests {
                         ("200 OK", json!({ "ok": true }))
                     } else if off.load(Ordering::Relaxed) {
                         ("200 OK", json!({ "on": false, "agents": [] }))
+                    } else if retried && line.starts_with("POST /api/v1/agents/a/questions/7 ") {
+                        ("200 OK", json!({ "ok": true }))
                     } else if line.starts_with("POST") {
                         ("409 Conflict", json!({ "ok": false, "error": "the agent is still working" }))
                     } else {
@@ -984,6 +1249,35 @@ mod tests {
     fn link() -> (AgentLink, Arc<Mutex<LiveDataState>>) {
         let state = Arc::new(Mutex::new(LiveDataState::default()));
         (AgentLink::new(&state, &Arc::new(Mutex::new(None))), state)
+    }
+
+    #[tokio::test]
+    async fn unfollowed_question_can_retry_then_stays_closed_on_replay() {
+        let (url, _) = fake_daemon();
+        let (link, state) = link();
+        let session = Session {
+            number: 0, url, token: SecretString::new("right"), entered: true,
+            http: link.http.clone(), state: Arc::clone(&state), waker: Arc::clone(&link.waker),
+        };
+        refresh(&mut state.lock().unwrap().agents, json!([question(7)]));
+        let reply = AgentCommand::Answer {
+            id: "a".into(), request: 7, answers: Some(json!({"file":"x"})),
+        };
+        session.clone().run(reply.clone()).await;
+        {
+            let live = state.lock().unwrap();
+            let agent = &live.agents.agents[0];
+            assert!(live.agents.error.is_some());
+            assert!(agent.waiting && !agent.answering && agent.pending_questions.len() == 1);
+        }
+        session.run(reply).await;
+        let mut live = state.lock().unwrap();
+        assert!(live.agents.error.is_none());
+        refresh(&mut live.agents, json!([question(7)]));
+        let agent = &mut live.agents.agents[0];
+        agent.add(&question(7));
+        assert!(!agent.waiting && !agent.answering && agent.pending_questions.is_empty());
+        assert!(matches!(&*agent.chat[0], ChatLine::Asks { outcome: Some("Answered"), .. }));
     }
 
     async fn until(state: &Mutex<LiveDataState>, done: impl Fn(&AgentsState) -> bool) -> AgentsState {

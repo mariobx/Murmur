@@ -38,6 +38,8 @@ pub struct LiveChats {
     /// A send can finish before the read it superseded. Wait for that read
     /// to exit before starting another, and ignore its stale contents.
     pub(crate) pending_poll: Option<u64>,
+    pub(crate) questions: Option<Arc<AgentView>>,
+    pub(crate) sent_questions: Vec<String>,
 }
 
 impl LiveChats {
@@ -89,6 +91,9 @@ impl LiveChats {
         if !sending { self.pending_poll = Some(self.attempts); }
         self.busy = true;
         self.sending = sending;
+        if sending && let Some(agent) = self.questions.as_mut() {
+            Arc::make_mut(agent).answering = true;
+        }
         Some(self.attempts)
     }
 
@@ -98,6 +103,11 @@ impl LiveChats {
             self.sending = false;
             self.busy = self.pending_poll.is_some();
             self.attempts += 1;
+            if let Some(agent) = self.questions.as_mut() {
+                let agent = Arc::make_mut(agent);
+                agent.answer_attempts = self.attempts;
+                agent.answering = false;
+            }
             self.receipt = None;
             self.sent_at = None;
         } else {
@@ -136,6 +146,9 @@ impl LiveChats {
             self.threads = threads;
         }
         let shown = requested.filter(|id| self.threads.iter().any(|t| t.id == *id));
+        if instance != self.instance || shown != self.shown {
+            self.sent_questions.clear();
+        }
         if instance != self.instance {
             self.sent_at = None;
             self.receipt = None;
@@ -150,6 +163,54 @@ impl LiveChats {
         self.shown = shown;
         self.notice = reply["notice"].as_str().map(String::from);
         self.lines = lines;
+        self.questions = self.question_agent(&reply).map(Arc::new);
+    }
+
+    fn question_agent(&self, reply: &Value) -> Option<AgentView> {
+        use crate::requests::{Field, FieldKind, PickOption};
+        let id = self.shown.as_ref()?;
+        let instance = self.instance.as_ref()?;
+        if self.harness != "codex" || !self.active(id) { return None; }
+        let mut fields = Vec::new();
+        for q in reply["questions"].as_array()? {
+            let key = q["questionItemId"].as_str()?.to_owned();
+            if self.sent_questions.contains(&key) { continue; }
+            let options: Vec<PickOption> = q["options"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str)
+                .map(|s| PickOption { value: s.to_owned(), label: plain(s), description: String::new() }).collect();
+            let kind = if options.is_empty() { FieldKind::Text } else {
+                FieldKind::Pick { options, many: false, allow_custom: true }
+            };
+            fields.push(Field { key, title: q["title"].as_str()?.to_owned(), description: String::new(), required: true, kind });
+        }
+        if fields.is_empty() { return None; }
+        let project = std::path::Path::new(&self.folder).file_name()?.to_str()?;
+        Some(AgentView {
+            id: id.clone(), session_id: id.clone(), live_instance: Some(instance.clone()),
+            folder: self.folder.clone(), node: format!("Codex · {project}"),
+            pending_questions: vec![(0, Request::Question { message: String::new(), fields })],
+            answer_attempts: self.attempts, ..Default::default()
+        })
+    }
+
+    fn confirm_questions(&mut self, text: Option<&str>) {
+        let Some(body) = text.and_then(|s| s.trim().strip_prefix("<send_user_message_question_reply>"))
+            .and_then(|s| s.strip_suffix("</send_user_message_question_reply>")) else { return };
+        let Ok(rows) = serde_json::from_str::<Vec<Value>>(body) else { return };
+        let Some(agent) = &mut self.questions else { return };
+        let pending = &mut Arc::make_mut(agent).pending_questions;
+        pending.retain_mut(|(_, request)| {
+            let Request::Question { fields, .. } = request else { return true };
+            fields.retain(|field| {
+                if rows.iter().any(|r| r["questionItemId"] == field.key && r["question"] == field.title) {
+                    self.sent_questions.push(field.key.clone());
+                    return false;
+                }
+                true
+            });
+            !fields.is_empty()
+        });
+        if pending.is_empty() { self.questions = None; }
     }
 }
 
@@ -179,6 +240,9 @@ impl Session {
                     live.apply(id, value);
                 }
                 Ok(value) if value["queued"] == true || (delivery == LiveDelivery::Auto && value["steered"] == true) => {
+                    if live.shown == id && live.instance == instance {
+                        live.confirm_questions(text.as_deref());
+                    }
                     live.receipt = id;
                     live.sent_at = Some(Instant::now());
                     state.error = None;
@@ -194,6 +258,7 @@ impl Session {
                     live.threads.clear();
                     live.shown = None;
                     live.lines.clear();
+                    live.questions = None;
                     live.instance = None;
                     live.discovered_at = None;
                     live.sent_at = None;
@@ -284,6 +349,33 @@ mod tests {
             "lines":[{"role":"agent","text":"hello"}]
         }));
         view
+    }
+
+    #[test]
+    fn question_receipts_only_hide_matching_fields_in_the_selected_active_chat() {
+        let mut view = discovered();
+        let mut snapshot = json!({"instance":"server", "focused":true,
+            "threads":[{"id":"one","folder":"/p","status":"active"}],
+            "questions":[{"questionItemId":"a","title":"Which?","options":["First","Second"]},
+                         {"questionItemId":"b","title":"Why?","options":null}]});
+        let read = |view: &mut LiveChats, snapshot: &Value| view.apply(Some("one".into()), snapshot.clone());
+        read(&mut view, &snapshot);
+        let keys = |view: &LiveChats| {
+            let agent = view.questions.as_deref().unwrap();
+            assert_eq!(agent.id, "one");
+            assert_eq!(agent.live_instance.as_deref(), Some("server"));
+            let Request::Question { fields, .. } = &agent.pending_questions[0].1 else { panic!() };
+            fields.iter().map(|f| f.key.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&view), ["a","b"]);
+        view.confirm_questions(Some("normal message"));
+        view.confirm_questions(Some(r#"<send_user_message_question_reply>[{"questionItemId":"a","question":"Which?","answer":"Custom"}]</send_user_message_question_reply>"#));
+        assert_eq!(keys(&view), ["b"]);
+        read(&mut view, &snapshot);
+        assert_eq!(keys(&view), ["b"]);
+        snapshot["threads"][0]["status"] = json!("idle");
+        read(&mut view, &snapshot);
+        assert!(view.questions.is_none());
     }
 
     #[test]

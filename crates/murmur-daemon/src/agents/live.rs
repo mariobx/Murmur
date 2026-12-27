@@ -156,6 +156,7 @@ pub(super) async fn already_open(
 
 #[cfg(unix)]
 mod codex {
+    mod questions;
     #[cfg(test)]
     mod tests;
     use super::*;
@@ -217,24 +218,51 @@ mod codex {
             .collect::<Vec<_>>().join("\n")
     }
 
+    fn visible(item: &Value) -> bool {
+        let moderation = &item["moderation"];
+        !["hidden", "isHidden", "private", "blocked", "isBlocked", "moderated", "secret", "isSecret", "is_secret"]
+            .iter().any(|key| item[*key] == true)
+            && moderation["blocked"] != true && moderation["moderated"] != true
+            && (item["type"] != "userMessage" || item["content"].as_array().is_none_or(|parts| parts.iter().all(visible)))
+            && (moderation["display"]["mode"].is_null() || moderation["display"]["mode"] == "show")
+            && (item["phase"].is_null() || matches!(item["phase"].as_str(),
+                Some("commentary" | "partial_answer" | "final_answer" | "finalAnswer")))
+    }
+
     fn pending(queue: &Value) -> Vec<String> {
         queue["data"].as_array().into_iter().flatten()
             .map(|entry| user_text(&entry["input"]))
-            .filter(|text| !text.trim().is_empty())
+            .filter(|text| !text.trim().is_empty() && !questions::tagged(text))
             .take(64).map(|text| text.chars().take(8192).collect()).collect()
     }
 
     fn lines(turns: &Value) -> Vec<Value> {
+        fn push(lines: &mut Vec<Value>, role: &str, text: &str) {
+            if lines.len() < 64 && !text.is_empty() {
+                lines.push(json!({"role":role,"text":text.chars().take(8192).collect::<String>()}));
+            }
+        }
+
         let mut lines = Vec::new();
         for turn in turns["data"].as_array().into_iter().flatten() {
-            for item in turn["items"].as_array().into_iter().flatten().rev() {
-                let (role, text) = match item["type"].as_str() {
-                    Some("userMessage") => ("user", user_text(&item["content"])),
-                    Some("agentMessage") => ("agent", item["text"].as_str().unwrap_or_default().to_owned()),
+            let Some(items) = turn["items"].as_array() else { continue };
+            let questions = questions::collect(turn);
+            for (i, item) in items.iter().enumerate().rev() {
+                if !visible(item) || questions::is_question(item) { continue; }
+                match item["type"].as_str() {
+                    Some("userMessage") => {
+                        let text = user_text(&item["content"]);
+                        if !questions::tagged(&text) {
+                            push(&mut lines, "user", &text);
+                        } else if let Some(replies) = questions.answered.get(&i) {
+                            for reply in replies.iter().rev() {
+                                push(&mut lines, "user", &reply.answer);
+                                push(&mut lines, "agent", &reply.question);
+                            }
+                        }
+                    }
+                    Some("agentMessage") => push(&mut lines, "agent", item["text"].as_str().unwrap_or_default()),
                     _ => continue,
-                };
-                if !text.is_empty() {
-                    lines.push(json!({"role":role,"text":text.chars().take(8192).collect::<String>()}));
                 }
                 if lines.len() >= 64 { break; }
             }
@@ -281,6 +309,41 @@ mod codex {
         None
     }
 
+    // Read only a currently loaded child of this exact parent. Never resume a
+    // conversation or fall back to the parent's messages or an earlier turn.
+    pub(super) async fn public_output(path: &Path, parent: &str, child: &str) -> Option<(String, String)> {
+        if parent == child || parent.is_empty() || child.is_empty() { return None; }
+        let server = instance(path).ok()?;
+        let (mut ws, ids) = connect(path, &server).await.ok()?;
+        if ![parent, child].iter().all(|id| ids.iter().any(|loaded| loaded == id)) { return None; }
+        // The hook cache groups nested workers under the root conversation.
+        // Check every intermediate relationship before reading any turn.
+        let mut id = child.to_owned();
+        for depth in 0..8 {
+            if id == parent { break; }
+            if !ids.contains(&id) { return None; }
+            let info = rpc(&mut ws, "thread/read", json!({"threadId":id,"includeTurns":false})).await.ok()?;
+            let thread = &info["thread"];
+            if thread["id"] != id || (depth == 0 && thread["status"]["type"] != "active") { return None; }
+            id = thread["parentThreadId"].as_str()?.to_owned();
+        }
+        if id != parent { return None; }
+        let turns = rpc(&mut ws, "thread/turns/list",
+            json!({"threadId":child,"limit":1,"itemsView":"full","deferImages":true})).await.ok()?;
+        if instance(path).ok()? != server { return None; }
+        public_message(&turns["data"][0])
+    }
+
+    fn public_message(turn: &Value) -> Option<(String, String)> {
+        if turn["status"] != "inProgress" { return None; }
+        let message = turn["items"].as_array()?.iter().rev()
+            .find(|item| item["type"] == "agentMessage")?;
+        if !visible(message) || questions::is_question(message) { return None; }
+        let id = message["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 256)?;
+        let text = message["text"].as_str().filter(|s| !s.is_empty() && s.len() <= 128 * 1024)?;
+        Some((id.into(), text.into()))
+    }
+
     pub(super) async fn query(req: &Request, path: &Path) -> Result<Value, String> {
         let server = instance(path)?;
         if req.id.is_some() && req.instance.as_ref() != Some(&server) { return Err(STALE.into()); }
@@ -299,17 +362,21 @@ mod codex {
         let selected = threads.iter().find(|t| t["id"] == id).ok_or(STALE)?;
         if instance(path)? != server { return Err(STALE.into()); }
         if let Some(text) = &req.text {
+            let answer = questions::tagged(text);
+            let steer = matches!(req.delivery, Delivery::Auto) && selected["status"] == "active";
+            if answer && !steer { return Err(questions::STALE.into()); }
             let mut bytes = [0u8; 16];
             getrandom::fill(&mut bytes).map_err(|_| DOWN)?;
             let key = format!("{:032x}", u128::from_be_bytes(bytes));
             let mut params = json!({"threadId":id,"clientUserMessageId":key,
                 "input":[{"type":"text","text":text,"text_elements":[]}]});
-            if matches!(req.delivery, Delivery::Auto) && selected["status"] == "active" {
+            if steer {
                 let turns = rpc(&mut ws, "thread/turns/list",
                     json!({"threadId":id,"limit":1,"itemsView":"full","deferImages":true})).await?;
                 let turn = &turns["data"][0];
                 let turn_id = turn["id"].as_str()
                     .filter(|s| !s.trim().is_empty() && turn["status"] == "inProgress").ok_or(NO_TURN)?;
+                if answer { questions::validate(turn, text)?; }
                 if instance(path)? != server { return Err(STALE.into()); }
                 // Codex enforces this precondition if the active turn changes mid-request.
                 params["expectedTurnId"] = json!(turn_id);
@@ -328,6 +395,10 @@ mod codex {
         result["pending"] = json!(pending(&queue));
         let turns = rpc(&mut ws, "thread/turns/list",
             json!({"threadId":id,"limit":8,"itemsView":"full","deferImages":true})).await?;
+        if instance(path)? != server { return Err(STALE.into()); }
+        if selected["status"] == "active" {
+            result["questions"] = json!(questions::pending(&turns["data"][0]));
+        }
         result["lines"] = json!(lines(&turns));
         Ok(result)
     }
@@ -337,4 +408,10 @@ mod codex {
 pub(crate) async fn codex_project(id: &str) -> Option<(String, PathBuf)> {
     let path = codex::socket().ok()?;
     tokio::time::timeout(Duration::from_millis(250), codex::project(&path, id)).await.ok()?
+}
+
+#[cfg(unix)]
+pub(crate) async fn codex_public_output(parent: &str, child: &str) -> Option<(String, String)> {
+    let path = codex::socket().ok()?;
+    tokio::time::timeout(Duration::from_millis(750), codex::public_output(&path, parent, child)).await.ok()?
 }

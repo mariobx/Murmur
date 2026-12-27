@@ -17,6 +17,12 @@ Open **Providers → Agent activity** on the machine running `murmurd`. Choose *
 
 Ask the agent to read a project file and watch its node in **Swarm**. If nothing appears, check that the hook points to the current local daemon port, that the agent can run `sh` and `curl`, and that the vendor has enabled that event. MCP access alone only exposes activity sent through MCP.
 
+## Subagent output
+
+Select a worker in **Swarm** to follow its output. Scroll up to pause following and return to the bottom to resume. The rate estimate starts with output and expires after three quiet seconds. Tool calls are separate events.
+
+Murmur shows text as the adapter supplies it. Some terminal hooks supply only a final assistant message or tool activity. With Agent Control enabled on Unix, Murmur can also check the installed Codex app server about once per second for public messages from a running worker. It verifies the loaded parent chain first. This additional hook output goes only to local live viewers and is omitted from shared snapshots and traces.
+
 ## ACP sessions in Murmur
 
 Enable **Models → Agent Control**. In **Swarm**, select a node, open **Chat**, choose an installed ACP adapter and enter the full project folder. **All** shows more adapters and installation hints. Use **Saved chats** if the adapter supports listing and loading sessions.

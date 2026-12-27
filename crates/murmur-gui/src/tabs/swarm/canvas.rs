@@ -2072,6 +2072,7 @@ pub fn show_swarm_fullscreen(
     );
 
     let mut action = SwarmAction::None;
+    state.chat.answers.questions.sync(ctx, live, state.mode == SwarmMode::Live);
     // While a text field has the keyboard, letters belong to it.
     let typing = std::mem::take(&mut state.chat.typing);
     let no_mods = !typing && !ctx.input.modifiers.ctrl && !ctx.input.modifiers.alt && !ctx.input.modifiers.command;
@@ -2555,6 +2556,18 @@ pub fn show_swarm_fullscreen(
         );
         if insp_action != SwarmAction::None {
             action = insp_action;
+        }
+    }
+
+    if state.mode == SwarmMode::Live && !live.agents.lost {
+        let bounds = Rect {
+            min: vec2(area.min.x + inset_x, hud_rect.max.y + 10.0),
+            max: vec2(area.min.x + usable_w - inset_x, area.max.y - 52.0),
+        };
+        if let Some(command) = draw_questions(ctx, bounds, viewport_center, state, live) {
+            action = SwarmAction::Agent(command);
+        } else if action == SwarmAction::None && let Some(refresh) = state.chat.question_refresh(live) {
+            action = SwarmAction::Agent(refresh);
         }
     }
 

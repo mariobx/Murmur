@@ -1405,6 +1405,7 @@ impl SwarmGraph {
                 attempt,
                 prompt_preview,
                 system_preview,
+                stream,
                 trace_id,
                 ..
             } => {
@@ -1598,7 +1599,8 @@ impl SwarmGraph {
                     is_petal: spawn_as_petal,
                     order_idx: order,
                     started_instant: now,
-                    first_token_instant: None,
+                    streaming: *stream,
+                    burst: None,
                     last_activity: now,
                 };
                 self.runs.insert(canon_id.clone(), run);
@@ -1667,6 +1669,7 @@ impl SwarmGraph {
                     );
                 } else if let Some(pod) = self.pods.get_mut(&ep_id) {
                     pod.primary_run_id = canon_id.clone();
+                    pod.selected_run_override = None;
                     if !pod.run_ids.contains(&canon_id) {
                         pod.run_ids.push(canon_id.clone());
                     }
@@ -1772,6 +1775,9 @@ impl SwarmGraph {
                 text,
                 decode_tps,
             } => {
+                if text.is_empty() {
+                    return;
+                }
                 let canon_id =
                     self.resolve_canonical_req_id(request_id, correlation_id.as_deref());
                 if !self.runs.contains_key(&canon_id) {
@@ -1808,26 +1814,30 @@ impl SwarmGraph {
 
                 let mut spark_spawn: Option<(SparkAnchor, SparkKind, String, String)> = None;
                 if let Some(run) = self.runs.get_mut(&canon_id) {
-                    if run.first_token_instant.is_none() {
-                        run.first_token_instant = Some(now);
-                        if run.ttft_ms.is_none() {
-                            let dt_ms = (*ts_ms - run.started_at_ms).max(0) as f64;
-                            run.ttft_ms = Some(if dt_ms > 0.0 {
-                                dt_ms
-                            } else {
-                                run.started_instant.elapsed().as_secs_f64() * 1000.0
-                            });
-                        }
+                    if run.task_type.as_deref() == Some("subagent") && *ts_ms > 0 && *ts_ms < run.started_at_ms {
+                        return;
+                    }
+                    // A vendor may publish final text after the completion event.
+                    // Preserve the result and metrics without reopening the worker.
+                    if run.phase.is_terminal() {
+                        let target = match token_kind {
+                            SwarmTokenKind::Thinking => &mut run.thinking_buf,
+                            SwarmTokenKind::Output => &mut run.output_buf,
+                            SwarmTokenKind::ToolCall => &mut run.tool_buf,
+                        };
+                        append_bounded_tail(target, text, MAX_STREAM_BUF_BYTES);
+                        return;
                     }
                     run.last_activity = now;
-                    if *decode_tps > 0.0 {
-                        run.decode_tps = *decode_tps;
+                    if *token_kind == SwarmTokenKind::ToolCall {
+                        run.burst = None;
+                        run.decode_tps = 0.0;
+                    } else {
+                        run.note_text(*ts_ms, now, text.len(), *decode_tps);
+                        if let Some(wire) = self.wire_anims.get_mut(&canon_id) {
+                            wire.sweep.push(text.len());
+                        }
                     }
-                    if let Some(wire) = self.wire_anims.get_mut(&canon_id) {
-                        wire.sweep.push(text.len());
-                    }
-                    run.streamed_bytes_acc += text.len() as f64;
-                    run.streamed_chunks = (run.streamed_bytes_acc / 3.6).round().max(1.0) as u64;
 
                     match token_kind {
                         SwarmTokenKind::Thinking => {
@@ -1933,9 +1943,9 @@ impl SwarmGraph {
                 if ttft_ms.is_some() {
                     run.ttft_ms = *ttft_ms;
                 }
-                if *decode_tps > 0.0 {
-                    run.decode_tps = *decode_tps;
-                }
+                // A completed run can only claim the rate supplied at completion.
+                run.burst = None;
+                run.decode_tps = *decode_tps;
                 if *prompt_tokens > 0 {
                     run.prompt_tokens = *prompt_tokens;
                 }
@@ -2067,6 +2077,8 @@ impl SwarmGraph {
                 if !s.tool_preview.is_empty() {
                     run.tool_buf = s.tool_preview.clone();
                 }
+                // A summary has no last-token timestamp. Wait for live text before showing speed.
+                run.burst = None;
                 run.decode_tps = s.decode_tps;
                 run.latency_ms = s.latency_ms;
                 run.ttft_ms = s.ttft_ms;
@@ -2164,9 +2176,9 @@ impl SwarmGraph {
             }
         }
         for pt in self.petals.values() {
-            let belongs = pt.endpoint_id == pod.id
-                || matches!(&pt.parent, PetalParent::Pod(ep) if ep == &pod.id);
-            if belongs
+            // The parent can delegate to a different endpoint. That worker
+            // contributes to the fleet total, never to its parent's speed.
+            if pt.endpoint_id == pod.id
                 && seen.insert(pt.request_id.as_str())
                 && let Some(r) = self.runs.get(&pt.request_id)
                 && !r.phase.is_terminal()
@@ -2638,7 +2650,7 @@ impl SwarmGraph {
                         .map(|r| r.phase)
                         .unwrap_or(SwarmPhase::Done)
                 };
-                let tps = if combined_tps > 0.0 {
+                let tps = if active_threads > 0 {
                     combined_tps
                 } else {
                     self.runs
@@ -3357,7 +3369,7 @@ impl SwarmGraph {
                         .map(|r| r.phase)
                         .unwrap_or(SwarmPhase::Done)
                 };
-                let tps = if combined_tps > 0.0 {
+                let tps = if active_threads > 0 {
                     combined_tps
                 } else {
                     self.runs

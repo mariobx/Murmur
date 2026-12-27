@@ -334,11 +334,51 @@ pub(super) struct SwarmRun {
     pub(super) is_petal: bool,
     pub(super) order_idx: u64,
     pub(super) started_instant: Instant,
-    pub(super) first_token_instant: Option<Instant>,
+    pub(super) streaming: bool,
+    pub(super) burst: Option<StreamBurst>,
     pub(super) last_activity: Instant,
 }
 
+/// Arrival time expires live telemetry. Source timestamps measure the stream
+/// itself, even when several chunks reach the GUI during a single frame.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StreamBurst {
+    start_ms: i64,
+    last_ms: i64,
+    baseline_bytes: f64,
+    pub(super) received: Instant,
+}
+
+const STREAM_IDLE: Duration = Duration::from_secs(3);
+
 impl SwarmRun {
+    pub(super) fn note_text(&mut self, ts_ms: i64, now: Instant, bytes: usize, tps: f64) {
+        self.streamed_bytes_acc += bytes as f64;
+        self.streamed_chunks = (self.streamed_bytes_acc / 3.6).round().max(1.0) as u64;
+        if !self.streaming {
+            return;
+        }
+        if self.ttft_ms.is_none() && ts_ms > self.started_at_ms {
+            self.ttft_ms = Some(ts_ms.saturating_sub(self.started_at_ms) as f64);
+        }
+        if self.burst.is_none_or(|b| {
+            now.saturating_duration_since(b.received) >= STREAM_IDLE
+                || ts_ms.saturating_sub(b.last_ms) >= STREAM_IDLE.as_millis() as i64
+                || ts_ms < b.last_ms
+        }) {
+            self.burst = Some(StreamBurst {
+                start_ms: ts_ms,
+                last_ms: ts_ms,
+                baseline_bytes: self.streamed_bytes_acc,
+                received: now,
+            });
+        } else if let Some(burst) = &mut self.burst {
+            burst.last_ms = ts_ms;
+            burst.received = now;
+        }
+        self.decode_tps = tps;
+    }
+
     pub(super) fn effective_completion_tokens(&self) -> u64 {
         if self.phase.is_terminal() && self.completion_tokens > 0 {
             self.completion_tokens
@@ -358,14 +398,21 @@ impl SwarmRun {
     }
 
     pub(super) fn effective_tps(&self) -> f64 {
-        if self.decode_tps > 0.0 && self.decode_tps.is_finite() {
-            self.decode_tps
-        } else if self.streamed_chunks > 0 {
-            let elapsed = self.started_instant.elapsed().as_secs_f64().max(0.25);
-            self.streamed_chunks as f64 / elapsed
-        } else {
-            0.0
+        let reported = self.decode_tps.is_finite() && self.decode_tps > 0.0;
+        if self.phase.is_terminal() {
+            return if reported { self.decode_tps } else { 0.0 };
         }
+        let Some(burst) = self.burst else { return 0.0 };
+        if burst.received.elapsed() >= STREAM_IDLE {
+            return 0.0;
+        }
+        if reported {
+            return self.decode_tps;
+        }
+        // A single final message, or a batch with the same timestamp, has no rate.
+        let elapsed_ms = burst.last_ms.saturating_sub(burst.start_ms);
+        if elapsed_ms < 100 { return 0.0; }
+        (self.streamed_bytes_acc - burst.baseline_bytes).max(0.0) / 3.6 * 1000.0 / elapsed_ms as f64
     }
 }
 

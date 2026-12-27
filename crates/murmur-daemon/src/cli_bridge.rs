@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -292,6 +294,28 @@ fn parse_claude_line(line: &str, include_result_text: bool) -> Vec<CliStreamEven
 
 /// Parses JSONL output from `codex exec --json`.
 pub fn parse_codex_jsonl_line(line: &str) -> Vec<CliStreamEvent> {
+    parse_codex_line(line, &mut CodexMessages::default())
+}
+
+/// Track public text per item so a cumulative update or completion does not
+/// repeat already streamed text. A new item can legitimately say the same thing.
+#[derive(Default)]
+struct CodexMessages {
+    by_id: HashMap<String, usize>,
+    text: Vec<String>,
+}
+
+impl CodexMessages {
+    fn message(&mut self, id: &str) -> &mut String {
+        let index = *self.by_id.entry(id.into()).or_insert_with(|| {
+            self.text.push(String::new());
+            self.text.len() - 1
+        });
+        &mut self.text[index]
+    }
+}
+
+fn parse_codex_line(line: &str, messages: &mut CodexMessages) -> Vec<CliStreamEvent> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -304,7 +328,24 @@ pub fn parse_codex_jsonl_line(line: &str) -> Vec<CliStreamEvent> {
 
     let mut events = Vec::new();
 
-    match value.get("type").and_then(|t| t.as_str()) {
+    let kind = value["type"].as_str();
+    // Only the public text delta events carry assistant output. Other delta
+    // payloads may contain reasoning, tool arguments, or command output.
+    let public_delta = match kind {
+        Some("response.output_text.delta") => Some((&value["item_id"], &value["delta"])),
+        None if value["method"] == "item/agentMessage/delta" => {
+            Some((&value["params"]["itemId"], &value["params"]["delta"]))
+        }
+        _ => None,
+    };
+    if let Some((id, delta)) = public_delta
+        && let Some(text) = delta.as_str().filter(|s| !s.is_empty())
+    {
+        messages.message(id.as_str().unwrap_or_default()).push_str(text);
+        events.push(CliStreamEvent::Output(text.into()));
+    }
+
+    match kind {
         Some("item.completed") | Some("item.updated") => {
             if let Some(item) = value.get("item") {
                 match item.get("type").and_then(|t| t.as_str()) {
@@ -314,8 +355,23 @@ pub fn parse_codex_jsonl_line(line: &str) -> Vec<CliStreamEvent> {
                         }
                     }
                     Some("agent_message") => {
-                        if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
-                            events.push(CliStreamEvent::Output(text.to_string()));
+                        if let Some(text) = item["text"].as_str() {
+                            let id = item["id"].as_str().unwrap_or_default();
+                            let previous = messages.message(id);
+                            if let Some(suffix) = text.strip_prefix(previous.as_str()) {
+                                if !suffix.is_empty() {
+                                    events.push(CliStreamEvent::Output(suffix.into()));
+                                    previous.push_str(suffix);
+                                }
+                            } else {
+                                // An edit is not a delta. Keep the authoritative answer
+                                // without appending the replacement to the live stream.
+                                text.clone_into(previous);
+                            }
+                            // Legacy bridges may omit IDs. Scope those updates to one message.
+                            if id.is_empty() && kind == Some("item.completed") {
+                                messages.by_id.remove(id);
+                            }
                         }
                     }
                     Some("command_execution") => {
@@ -339,6 +395,7 @@ pub fn parse_codex_jsonl_line(line: &str) -> Vec<CliStreamEvent> {
             }
         }
         Some("turn.completed") => {
+            messages.by_id.clear();
             if let Some(usage) = value.get("usage") {
                 let prompt_tokens = usage
                     .get("input_tokens")
@@ -511,6 +568,42 @@ fn prompt_args(
 
 const MAX_AGY_OUTPUT: usize = 1024 * 1024;
 
+/// Print mode is plain text, including JSON-looking answers. Emit complete
+/// UTF-8 prefixes as they arrive without waiting for a newline or EOF.
+async fn read_agy_output(
+    stdout: impl tokio::io::AsyncRead + Unpin,
+    content: &mut String,
+    mut on_event: impl FnMut(SwarmTokenKind, &str),
+) -> io::Result<()> {
+    let mut stdout = stdout.take(MAX_AGY_OUTPUT as u64 + 1);
+    let mut buf = [0u8; 4096];
+    let mut pending = 0;
+    loop {
+        let read = stdout.read(&mut buf[pending..]).await?;
+        if read == 0 && pending == 0 {
+            return Ok(());
+        }
+        let len = pending + read;
+        if content.len() + len > MAX_AGY_OUTPUT {
+            return Err(io::Error::other("output exceeds 1 MiB"));
+        }
+        let text = match std::str::from_utf8(&buf[..len]) {
+            Ok(text) => text,
+            Err(error) if read != 0 && error.error_len().is_none() => {
+                std::str::from_utf8(&buf[..error.valid_up_to()]).expect("valid UTF-8 prefix")
+            }
+            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+        };
+        if !text.is_empty() {
+            content.push_str(text);
+            on_event(SwarmTokenKind::Output, text);
+        }
+        let consumed = text.len();
+        pending = len - consumed;
+        buf.copy_within(consumed..len, 0);
+    }
+}
+
 async fn run_bridge_command(
     mut cmd: Command,
     kind: SubscriptionBridgeKind,
@@ -543,25 +636,17 @@ async fn run_bridge_command(
     };
 
     let read_stdout = async {
-        // Limit the pipe before buffering so one unterminated line cannot grow without bound.
-        let limit = if kind == SubscriptionBridgeKind::AntigravityCli {
-            MAX_AGY_OUTPUT as u64 + 1
-        } else {
-            u64::MAX
-        };
-        let mut lines = BufReader::new(stdout.take(limit));
+        if kind == SubscriptionBridgeKind::AntigravityCli {
+            return read_agy_output(stdout, &mut result.content, &mut on_event).await;
+        }
+        let mut lines = BufReader::new(stdout);
         let mut line = String::new();
+        let mut messages = CodexMessages::default();
         while lines.read_line(&mut line).await? != 0 {
-            let events = match kind {
-                SubscriptionBridgeKind::ClaudeCli => parse_claude_line(&line, result.content.is_empty()),
-                SubscriptionBridgeKind::CodexCli => parse_codex_jsonl_line(&line),
-                SubscriptionBridgeKind::AntigravityCli => {
-                    if result.content.len() + line.len() > MAX_AGY_OUTPUT {
-                        return Err(std::io::Error::other("output exceeds 1 MiB"));
-                    }
-                    // Print mode returns plain text. Preserve newlines and JSON-looking answers.
-                    vec![CliStreamEvent::Output(std::mem::take(&mut line))]
-                }
+            let events = if kind == SubscriptionBridgeKind::CodexCli {
+                parse_codex_line(&line, &mut messages)
+            } else {
+                parse_claude_line(&line, result.content.is_empty())
             };
             line.clear();
             for event in events {
@@ -571,7 +656,9 @@ async fn run_bridge_command(
                         on_event(SwarmTokenKind::Thinking, &text);
                     }
                     CliStreamEvent::Output(text) => {
-                        result.content.push_str(&text);
+                        if kind == SubscriptionBridgeKind::ClaudeCli {
+                            result.content.push_str(&text);
+                        }
                         on_event(SwarmTokenKind::Output, &text);
                     }
                     CliStreamEvent::ToolCall(text) => on_event(SwarmTokenKind::ToolCall, &text),
@@ -582,6 +669,9 @@ async fn run_bridge_command(
                     CliStreamEvent::Error(err) => result.error = Some(err),
                 }
             }
+        }
+        if kind == SubscriptionBridgeKind::CodexCli {
+            result.content = messages.text.concat();
         }
         Ok::<_, std::io::Error>(())
     };
@@ -628,6 +718,76 @@ mod tests {
         cmd.args(["-ec", body, "agy"]);
         cmd.current_dir(dir);
         cmd
+    }
+
+    #[tokio::test]
+    async fn agy_streams_before_newline_and_keeps_split_utf8_intact() {
+        use tokio::io::AsyncWriteExt;
+        let (reader, mut writer) = tokio::io::duplex(32);
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut content = String::new();
+        let read = read_agy_output(reader, &mut content, |kind, chunk| {
+            assert_eq!(kind, SwarmTokenKind::Output);
+            sent.send(chunk.to_owned()).unwrap();
+        });
+        let write = async {
+            writer.write_all(b"Caf\xc3").await.unwrap();
+            assert_eq!(received.recv().await.as_deref(), Some("Caf"));
+            writer.write_all(b"\xa9\n").await.unwrap();
+            writer.shutdown().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (result, ()) = tokio::join!(read, write);
+            result.unwrap();
+        }).await.unwrap();
+        assert_eq!(received.try_recv().unwrap(), "é\n");
+        assert!(received.try_recv().is_err());
+        assert_eq!(content, "Café\n");
+    }
+
+    #[tokio::test]
+    async fn agy_rejects_invalid_or_incomplete_utf8_without_replacement_text() {
+        for bytes in [b"\xff", b"\xc3"] {
+            let error = read_agy_output(&bytes[..], &mut String::new(), |_, _| panic!("invalid text"))
+                .await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_sends_only_new_public_output_from_deltas_and_snapshots() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(r#"
+            echo '{"type":"response.reasoning_summary_text.delta","delta":"private"}'
+            echo '{"method":"item/reasoning/textDelta","params":{"itemId":"m","delta":"private"}}'
+            echo '{"type":"response.output_text.delta","item_id":"m","delta":"Hi"}'
+            echo '{"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"!"}}'
+            echo '{"type":"item.updated","item":{"type":"agent_message","id":"m","text":"Hi! More"}}'
+            echo '{"type":"item.completed","item":{"type":"agent_message","id":"m","text":"Hi! More"}}'
+            echo '{"type":"item.completed","item":{"type":"agent_message","id":"n","text":" More"}}'
+            echo '{"type":"turn.completed","usage":{"output_tokens":7}}'
+        "#);
+        let mut streamed = Vec::new();
+        let result = run_bridge_command(cmd, SubscriptionBridgeKind::CodexCli, 5, |event, chunk| {
+            assert_eq!(event, SwarmTokenKind::Output);
+            streamed.push(chunk.to_owned());
+        }).await.unwrap();
+        assert!(result.ok);
+        assert_eq!(streamed, ["Hi", "!", " More", " More"]);
+        assert_eq!(result.content, streamed.concat());
+        assert_eq!(result.completion_tokens, 7);
+    }
+
+    #[test]
+    fn codex_revisions_keep_the_final_answer_without_replaying_the_item() {
+        let mut messages = CodexMessages::default();
+        let update = r#"{"type":"item.updated","item":{"type":"agent_message","text":"Draft"}}"#;
+        let final_line = r#"{"type":"item.completed","item":{"type":"agent_message","text":"Final"}}"#;
+        assert_eq!(parse_codex_line(update, &mut messages), [CliStreamEvent::Output("Draft".into())]);
+        assert!(parse_codex_line(final_line, &mut messages).is_empty());
+        assert_eq!(messages.text, ["Final"]);
+        assert_eq!(parse_codex_line(final_line, &mut messages), [CliStreamEvent::Output("Final".into())]);
     }
 
     #[cfg(unix)]

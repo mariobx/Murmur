@@ -2,11 +2,12 @@
 
 //! The part of the Chat view that answers an agent's requests.
 
-use std::collections::BTreeMap;
+mod questions;
+pub(super) use questions::draw_questions;
 
 use super::*;
 use crate::agents::{AgentCommand, AgentView, ChatLine};
-use crate::requests::{Allowance, Choice, Entry, Field, FieldKind, PartKind, Request, answers};
+use crate::requests::{Allowance, Choice, PartKind, Request};
 
 /// Buttons ignore clicks for this long after a request came or went, because one may have moved
 /// under the pointer.
@@ -17,13 +18,19 @@ pub(super) struct AnswerState {
     /// A text field in a form had the keyboard in this frame.
     pub(super) typing: bool,
     /// What was filled in so far, by request and field.
-    forms: BTreeMap<u64, BTreeMap<String, Entry>>,
+    pub(super) questions: questions::Questions,
     open: Vec<u64>,
     /// When the buttons start to work.
     ready_at: f64,
 }
 
 impl AnswerState {
+    pub(super) fn reset_chat(&mut self) {
+        self.open.clear();
+        self.ready_at = 0.0;
+        self.typing = false;
+    }
+
     pub(super) fn note_open(&mut self, agent: &AgentView, now: f64) {
         let open: Vec<u64> = agent
             .chat
@@ -34,7 +41,6 @@ impl AnswerState {
             })
             .collect();
         if open != self.open {
-            self.forms.retain(|id, _| open.contains(id));
             self.open = open;
             self.ready_at = now + SETTLE_SECS;
         }
@@ -49,6 +55,10 @@ pub(super) fn draw_request(
     state: &mut AnswerState,
     command: &mut Option<AgentCommand>,
 ) {
+    if matches!(request, Request::Question { .. }) {
+        state.questions.draw(ui, agent, id, request, &mut state.typing, command);
+        return;
+    }
     let settling = ui.ctx.time < state.ready_at;
     if settling {
         ui.ctx.request_repaint_after(Duration::from_millis(100));
@@ -89,35 +99,7 @@ pub(super) fn draw_request(
                     }
                 }
             }
-            Request::Question { message, fields } => {
-                eyebrow(ui, "ASKS YOU", SEMANTIC_AMBER);
-                ui.styled_text(message, small(12.0), TEXT_PRIMARY);
-                let form = state.forms.entry(id).or_default();
-                for field in fields {
-                    ui.space(4.0);
-                    state.typing |= draw_field(ui, field, form.entry(field.key.clone()).or_default());
-                }
-                let filled = answers(fields, form);
-                let mut reply = |answers| {
-                    *command = Some(AgentCommand::Answer { id: agent.clone(), request: id, answers });
-                };
-                ui.space(4.0);
-                ui.horizontal(|ui| {
-                    ui.spacing = 6.0;
-                    let can_send = ready && filled.is_ok();
-                    if swarm_hud_button(ui, "Answer", Some(DOT_OK), 84.0, can_send, can_send)
-                        && let Ok(answers) = &filled
-                    {
-                        reply(Some(answers.clone()));
-                    }
-                    if swarm_hud_button(ui, "Skip", None, 60.0, ready, false) {
-                        reply(None);
-                    }
-                });
-                if let Err(missing) = &filled {
-                    ui.styled_text(missing, small(10.5), TEXT_MUTED);
-                }
-            }
+            Request::Question { .. } => unreachable!("questions have their own shared form"),
         }
     });
 }
@@ -217,60 +199,4 @@ fn draw_choices(ui: &mut Ui, options: &[Choice], ready: bool) -> Option<Option<S
         }
     }
     clicked
-}
-
-/// Returns whether a text field has the keyboard.
-fn draw_field(ui: &mut Ui, field: &Field, entry: &mut Entry) -> bool {
-    let needed = if field.required { " · REQUIRED" } else { "" };
-    eyebrow(ui, &format!("{}{needed}", field.title), TEXT_MUTED);
-    if !field.description.is_empty() {
-        ui.styled_text(&field.description, small(11.0), TEXT_SECONDARY);
-    }
-    match &field.kind {
-        FieldKind::Pick { options, many } => {
-            for option in options {
-                draw_pick(ui, &option.value, &option.label, *many, entry);
-                if !option.description.is_empty() {
-                    ui.styled_text(&option.description, small(10.5), TEXT_SECONDARY);
-                }
-            }
-            false
-        }
-        FieldKind::YesNo => {
-            ui.horizontal(|ui| {
-                ui.spacing = 6.0;
-                draw_pick(ui, "yes", "Yes", false, entry);
-                draw_pick(ui, "no", "No", false, entry);
-            });
-            false
-        }
-        FieldKind::Text | FieldKind::Number { .. } => {
-            let width = ui.available_width();
-            ui.add(TextEdit::new(&mut entry.text).hint("Type here").width(width)).focused
-        }
-        FieldKind::Unknown => {
-            ui.styled_text("Murmur cannot show this field.", small(11.0), TEXT_MUTED);
-            false
-        }
-    }
-}
-
-fn draw_pick(ui: &mut Ui, value: &str, label: &str, many: bool, entry: &mut Entry) {
-    let picked = entry.picks.iter().any(|pick| pick == value);
-    let shown = truncate_chars(label, 38);
-    if shown != label {
-        ui.styled_text(label, small(11.0), TEXT_PRIMARY);
-    }
-    let style = small(10.5).weight(Weight::Semibold).mono();
-    let width = ui.layout_text(&shown, &style).size.x + 32.0;
-    if swarm_compact_pill_btn(ui, &shown, width, picked, picked.then_some(DOT_OK)) {
-        if !many {
-            entry.picks.clear();
-        }
-        if picked {
-            entry.picks.retain(|pick| pick != value);
-        } else {
-            entry.picks.push(value.to_string());
-        }
-    }
 }

@@ -1102,7 +1102,12 @@ impl SwarmTracker {
                 if run.correlation_id.is_none() && correlation_id.is_some() {
                     run.correlation_id = correlation_id.clone();
                 }
-                let tok_weight = estimate_stream_token_weight(text);
+                // Tool labels and arguments from hooks are not generated output.
+                let tok_weight = if matches!(token_kind, SwarmTokenKind::ToolCall) {
+                    0.0
+                } else {
+                    estimate_stream_token_weight(text)
+                };
                 let acc = self
                     .live_token_acc
                     .entry(request_id.clone())
@@ -1130,7 +1135,7 @@ impl SwarmTracker {
                     }
                 }
                 if !run.phase.is_terminal() {
-                    run.completion_tokens = acc.0.round().max(1.0) as u64;
+                    run.completion_tokens = if acc.0 > 0.0 { acc.0.round().max(1.0) as u64 } else { 0 };
                     if acc.1 > 0.0 {
                         run.reasoning_tokens = acc.1.round().max(1.0) as u64;
                     }
@@ -1726,11 +1731,14 @@ pub struct DaemonState {
     pub host_profile: HostProfile,
     pub wake_lock: WakeLockManager,
     pub events_tx: broadcast::Sender<StreamEvent>,
+    /// Ordered local feed for live hook output. Never hydrate private snippets into shared state.
+    pub(crate) local_swarm_tx: broadcast::Sender<SwarmEvent>,
     pub trace_tx: mpsc::Sender<LlmSpanRecord>,
     pub latest_hardware: Arc<RwLock<HardwareSnapshot>>,
     pub latest_snapshot: Arc<RwLock<Option<DashboardSnapshot>>>,
     pub runtime: Arc<Mutex<RuntimeMetrics>>,
     hive: Mutex<SwarmTracker>,
+    pub(crate) hook_output: Mutex<crate::hooks::HookOutput>,
     pub(crate) codex_projects: Mutex<crate::hooks::CodexProjects>,
     coding_eval_cache: Mutex<CodingEvalCache>,
     /// Tracks Antigravity background `invoke_subagent`/`swarm`/`run_workflow` launches until the
@@ -1861,11 +1869,13 @@ impl DaemonState {
             host_profile,
             wake_lock,
             events_tx,
+            local_swarm_tx: broadcast::channel(EVENT_CHANNEL_CAPACITY).0,
             trace_tx,
             latest_hardware: Arc::new(RwLock::new(initial_hw)),
             latest_snapshot: Arc::new(RwLock::new(None)),
             runtime: Arc::new(Mutex::new(RuntimeMetrics::default())),
             hive: Mutex::new(initial_hive),
+            hook_output: Mutex::default(),
             codex_projects: Mutex::default(),
             coding_eval_cache: Mutex::new(CodingEvalCache::default()),
             pending_subagent_launches: Mutex::new(Vec::new()),
@@ -2323,7 +2333,21 @@ impl DaemonState {
             tracker.apply(&event, now_ms)
         };
         if let Some(ev) = canonical {
+            if self.local_swarm_tx.receiver_count() > 0 {
+                let _ = self.local_swarm_tx.send(ev.clone());
+            }
             let _ = self.events_tx.send(StreamEvent::Swarm { event: ev });
+        }
+    }
+
+    pub(crate) fn record_local_output(&self, event: SwarmEvent) {
+        let SwarmEvent::Token { request_id, token_kind: SwarmTokenKind::Output, text, .. } = &event else { return };
+        if text.is_empty() || self.local_swarm_tx.receiver_count() == 0 { return; }
+        let Ok(hive) = self.hive.lock() else { return };
+        if hive.runs.get(request_id).is_some_and(|run| !run.phase.is_terminal()
+            && run.peer_access.is_none() && run.task_type.as_deref() == Some("subagent"))
+        {
+            let _ = self.local_swarm_tx.send(event);
         }
     }
 

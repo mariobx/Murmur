@@ -1491,7 +1491,7 @@ pub(super) fn draw_endpoint_pods(
         } else {
             run.map(|r| r.phase).unwrap_or(SwarmPhase::Done)
         };
-        let tps = if combined_tps > 0.0 {
+        let tps = if active_threads > 0 {
             combined_tps
         } else {
             run.map(SwarmRun::effective_tps).unwrap_or(0.0)
@@ -1676,7 +1676,11 @@ pub(super) fn draw_endpoint_pods(
             truncate_chars(&pod.model, 15)
         };
         let phase_label = phase.label();
-        let tps_label = if tps > 0.0 {
+        let tps_label = if let Some(r) = run
+            && active_threads == 1 && !r.phase.is_terminal() && tps > 0.0
+        {
+            run_speed_label(r)
+        } else if tps > 0.0 {
             format_compact_tps(tps)
         } else if phase == SwarmPhase::Prompting {
             "prefill".to_string()
@@ -2219,8 +2223,8 @@ pub(super) fn draw_subagent_petals(
         let task_tag = run
             .and_then(|r| r.task_type.as_deref())
             .map(|t| truncate_chars(t, 10));
-        let tps_str = if tps > 0.0 {
-            format_compact_tps(tps)
+        let tps_str = if let Some(r) = run && tps > 0.0 {
+            run_speed_label(r)
         } else {
             phase.label().to_ascii_lowercase()
         };

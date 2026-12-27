@@ -12,17 +12,19 @@ pub(crate) fn named_worker_installed(vendor: &str, config: &AppConfig) -> bool {
 
 pub(crate) async fn run_worker(
     config: &AppConfig, account: &AgentAccount, prompt: &str, delegate_id: &str,
+    on_text: impl FnMut(&str),
 ) -> Result<String, String> {
     let custom = config.custom_acp_command.as_deref();
     let (_, id) = harnesses::account_harnesses(custom)
         .find(|(vendor, _)| *vendor == account.vendor)
         .ok_or("Unsupported named ACP worker.")?;
     let launch = harnesses::build_launch(Some(id), custom, &config.secrets_env_path)?;
-    one_turn(launch, account, prompt, delegate_id).await
+    one_turn(launch, account, prompt, delegate_id, on_text).await
 }
 
 async fn one_turn(
     mut launch: Launch, account: &AgentAccount, prompt: &str, delegate_id: &str,
+    on_text: impl FnMut(&str),
 ) -> Result<String, String> {
     if prompt.trim().is_empty() {
         return Err("A worker needs a prompt.".into());
@@ -34,7 +36,7 @@ async fn one_turn(
     let (agent, mut events) = Agent::start(launch, &account.project, None).await
         .map_err(|_| "Cannot start this worker. Check the adapter and sign in to the selected profile.")?;
     let result = match agent.prompt(prompt) {
-        Ok(()) => completed_text(&mut events).await,
+        Ok(()) => completed_text(&mut events, on_text).await,
         Err(error) => Err(error),
     };
     // stop closes the order channel, cancels an unfinished turn and reaps the process.
@@ -42,16 +44,19 @@ async fn one_turn(
     result
 }
 
-async fn completed_text(events: &mut Events) -> Result<String, String> {
+async fn completed_text(events: &mut Events, mut on_text: impl FnMut(&str)) -> Result<String, String> {
     let mut started = false;
     let mut answer = String::new();
     while let Some(event) = events.recv().await {
         match event {
             AgentEvent::User(_) => started = true,
-            AgentEvent::Text(chunk) if started => {
+            AgentEvent::Text(chunk) if started && !chunk.is_empty() => {
                 if answer.len().saturating_add(chunk.len()) > MAX_OUTPUT {
                     return Err("Worker output too large. Request a shorter answer.".into());
                 }
+                // Stream only live assistant text. Completion returns the same answer to
+                // the caller without replaying it as a second Swarm event.
+                on_text(&chunk);
                 answer.push_str(&chunk);
             }
             AgentEvent::Permission { .. } | AgentEvent::Refused(_)
@@ -79,7 +84,45 @@ mod tests {
             sender.send(event).unwrap();
         }
         drop(sender);
-        completed_text(&mut receiver).await
+        completed_text(&mut receiver, |_| {}).await
+    }
+
+    #[tokio::test]
+    async fn streams_public_text_once_before_the_turn_ends() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        for event in [
+            AgentEvent::Text("Startup".into()),
+            AgentEvent::User("Private prompt".into()),
+            AgentEvent::Earlier { from_user: false, text: "History".into() },
+            AgentEvent::Thought("Private".into()),
+            AgentEvent::Tool(serde_json::json!({"command":"private"})),
+            AgentEvent::Text(String::new()),
+            AgentEvent::Text("First".into()),
+        ] {
+            sender.send(event).unwrap();
+        }
+        let mut chunks = Vec::new();
+        // The fixture only finishes after the callback has received the first delta.
+        let turn = completed_text(&mut receiver, |chunk| {
+            chunks.push(chunk.to_owned());
+            if chunks.len() == 1 {
+                sender.send(AgentEvent::Text(" part".into())).unwrap();
+                sender.send(AgentEvent::TurnEnded { reason: "end_turn".into() }).unwrap();
+            }
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), turn).await.unwrap();
+        assert_eq!(result.unwrap(), "First part");
+        assert_eq!(chunks, ["First", " part"]);
+    }
+
+    #[tokio::test]
+    async fn oversized_text_is_rejected_before_the_callback() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        sender.send(AgentEvent::User("Input".into())).unwrap();
+        sender.send(AgentEvent::Text("x".repeat(MAX_OUTPUT + 1))).unwrap();
+        drop(sender);
+        let error = completed_text(&mut receiver, |_| panic!("oversized chunk")).await.unwrap_err();
+        assert!(error.contains("too large"));
     }
 
     #[tokio::test]
@@ -167,9 +210,11 @@ done
                 args: vec!["-c".into(), FIXTURE.into(), "mock-acp".into(), vendor.into()],
                 ..Launch::default()
             };
-            let result = one_turn(launch.clone(), &account, "review", "cli-42").await;
+            let mut output = String::new();
+            let result = one_turn(launch.clone(), &account, "review", "cli-42", |text| output.push_str(text)).await;
+            assert_eq!(output, "Reviewed");
             assert_eq!(result.unwrap_or_else(|e| panic!("{vendor}: {e}")), "Reviewed");
-            let error = one_turn(launch, &account, "edit", "cli-42").await.unwrap_err();
+            let error = one_turn(launch, &account, "edit", "cli-42", |_| panic!("permission is not output")).await.unwrap_err();
             assert_eq!(error, INTERACTIVE);
             assert_eq!(std::fs::read_to_string(account.project.join("decision")).unwrap(), "rejected\n");
         }

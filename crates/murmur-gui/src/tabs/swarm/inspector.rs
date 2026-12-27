@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_right_inspector_panel(
@@ -91,6 +92,12 @@ pub(super) fn draw_right_inspector_panel(
                 }
             }
 
+            let last = ui.make_id("swarm_inspector_selection");
+            if ui.ctx.try_get::<SwarmSelection>(last).as_ref() != Some(&active_sel) {
+                set_scroll_offset(ui, "swarm_inspector_scroll", Vec2::ZERO);
+                ui.ctx.set(last, active_sel.clone());
+                state.inspector_stream_filter = InspectorStreamFilter::Split;
+            }
             let graph = state.active_graph();
 
             ScrollArea::new()
@@ -897,7 +904,7 @@ pub(super) fn draw_core_inspector_body(
                 "{} · {}",
                 run.phase.label(),
                 if run.effective_tps() > 0.0 {
-                    format_compact_tps(run.effective_tps())
+                    run_speed_label(run)
                 } else {
                     format!("{:.0}ms", run.effective_latency_ms())
                 }
@@ -1217,7 +1224,7 @@ pub(super) fn draw_wire_inspector_body(
         0 => draw_inspector_kpi_tile(
             ui,
             "DECODE SPEED",
-            &format_tps(run.effective_tps()),
+            &run_speed_label(run),
             if run.effective_tps() > 0.0 {
                 DOT_OK
             } else {
@@ -1232,19 +1239,7 @@ pub(super) fn draw_wire_inspector_body(
         _ => draw_inspector_kpi_tile(ui, "TOKENS", &tok_str, SWARM_OUTPUT_INK),
     });
 
-    // Clean Timing & Flow Breakdown (TTFT vs Decode stacked bar — NO $ saved ticker!)
     ui.space(10.0);
-    let ttft_ms = run.ttft_ms.unwrap_or(0.0).max(0.0);
-    let total_ms = run.effective_latency_ms().max(ttft_ms).max(1.0);
-    let decode_ms = (total_ms - ttft_ms).max(0.0);
-    let ttft_frac = if run.ttft_ms.is_some() {
-        (ttft_ms / total_ms).clamp(0.04, 0.96) as f32
-    } else if run.phase == SwarmPhase::Prompting {
-        1.0
-    } else {
-        0.12
-    };
-
     draw_recessed_card(ui, |ui| {
         ui.styled_text(
             "TIMING & FLOW BREAKDOWN",
@@ -1252,35 +1247,7 @@ pub(super) fn draw_wire_inspector_body(
             TEXT_MUTED,
         );
         ui.space(6.0);
-
-        let bar_w = ui.available_width();
-        let bar_rect = ui.allocate(vec2(bar_w, 8.0));
-        {
-            let mut p = ui.painter();
-            p.fill(bar_rect, Corner::Capsule, BG_BLACK.alpha(0.75));
-            let ttft_w = (bar_rect.width() * ttft_frac).clamp(4.0, bar_rect.width());
-            let ttft_rect = Rect::from_min_size(bar_rect.min, vec2(ttft_w, bar_rect.height()));
-            p.fill(ttft_rect, Corner::Capsule, SEMANTIC_TEAL.alpha(0.92));
-            let dec_w = (bar_rect.width() - ttft_w - 2.0).max(0.0);
-            if dec_w >= 3.0 && run.phase != SwarmPhase::Prompting {
-                let dec_rect = Rect::from_min_size(
-                    vec2(bar_rect.min.x + ttft_w + 2.0, bar_rect.min.y),
-                    vec2(dec_w, bar_rect.height()),
-                );
-                p.fill(
-                    dec_rect,
-                    Corner::Capsule,
-                    node_col.lerp(DOT_OK, 0.35).alpha(0.92),
-                );
-            }
-        }
-
-        ui.space(6.0);
-        let timing_line = format!(
-            "TTFT {:.0}ms  ·  Decode {:.0}ms  ·  Total {:.0}ms",
-            ttft_ms, decode_ms, total_ms
-        );
-        ui.styled_text(&timing_line, TextStyle::new(10.5).mono(), TEXT_SECONDARY);
+        draw_stream_timing(ui, run, node_col);
     });
 
     if let Some(ref err) = run.error {
@@ -1459,6 +1426,211 @@ pub(super) fn endpoint_inspector_copy_text(run: &SwarmRun, filter: InspectorStre
     (!text.is_empty()).then_some(text)
 }
 
+fn draw_stream_timing(ui: &mut Ui, run: &SwarmRun, node_col: Color) {
+    let total = run.effective_latency_ms().max(0.0);
+    let style = TextStyle::new(10.0).mono();
+    let Some(first) = run.ttft_ms.filter(|v| v.is_finite() && *v >= 0.0) else {
+        ui.styled_text(&format!("TTFT —  ·  Total {total:.0}ms"), style, TEXT_MUTED);
+        return;
+    };
+    let total = total.max(first);
+    let width = ui.available_width();
+    let bar = ui.allocate(vec2(width, 7.0));
+    let before = width * (first / total.max(1.0)) as f32;
+    {
+        let mut p = ui.painter();
+        p.fill(bar, Corner::Capsule, BG_BLACK.alpha(0.76));
+        if before > 0.0 {
+            p.fill(Rect::from_min_size(bar.min, vec2(before, bar.height())), Corner::Capsule, SEMANTIC_TEAL);
+        }
+        let after = width - before - 2.0;
+        if after > 0.0 {
+            p.fill(
+                Rect::from_min_size(bar.min + vec2(before + 2.0, 0.0), vec2(after, bar.height())),
+                Corner::Capsule,
+                node_col.lerp(DOT_OK, 0.35).alpha(0.92),
+            );
+        }
+    }
+    ui.space(4.0);
+    // The time after the first text can include tool calls and pauses.
+    ui.styled_text(&format!("TTFT {first:.0}ms  ·  Total {total:.0}ms"), style, TEXT_MUTED);
+}
+
+#[derive(Clone)]
+struct StreamReader {
+    request: String,
+    started_at_ms: i64,
+    end: f32,
+    /// Keep the reader's place even as the bounded stream drops its oldest bytes.
+    paused: Option<Rc<str>>,
+}
+
+impl StreamReader {
+    fn follow(&mut self, offset: f32, end: f32, text: &str) -> bool {
+        let near_tail = offset >= self.end.min(end) - 8.0;
+        self.end = end;
+        if near_tail {
+            self.paused = None;
+        } else if self.paused.is_none() {
+            self.paused = Some(Rc::from(text));
+        }
+        near_tail
+    }
+}
+
+#[test]
+fn worker_reader_follows_growth_until_the_reader_scrolls_up() {
+    let mut reader = StreamReader {
+        request: "worker".into(), started_at_ms: 42, end: 0.0, paused: None,
+    };
+    assert!(reader.follow(0.0, 250.0, "first"));
+    assert!(reader.follow(250.0, 400.0, "second"));
+    assert!(!reader.follow(100.0, 400.0, "second"));
+    assert!(!reader.follow(100.0, 400.0, "third"));
+    assert_eq!(reader.paused.as_deref(), Some("second"));
+    assert!(reader.follow(399.0, 400.0, "third"));
+    assert!(reader.paused.is_none());
+}
+
+fn draw_stream_text(
+    ui: &mut Ui, run: &SwarmRun, id: &'static str, text: &str, color: Color, max_height: f32,
+) {
+    let key = ui.make_id((id, "tail"));
+    let mut reader = ui.ctx.try_get::<StreamReader>(key)
+        .filter(|r| r.request == run.request_id && r.started_at_ms == run.started_at_ms)
+        .unwrap_or_else(|| StreamReader {
+            request: run.request_id.clone(), started_at_ms: run.started_at_ms, end: 0.0, paused: None,
+        });
+    let visible = reader.paused.as_deref().unwrap_or(text);
+    let style = TextStyle::new(11.6).mono().wrap((ui.available_width() - 12.0).max(10.0));
+    let content = ui.layout_text(visible, &style).size.y;
+    let end = (content - max_height).max(0.0);
+    if end > 0.0 {
+        ScrollArea::new().id(id).height(max_height).fade(6.0, 6.0).show(ui, |ui| {
+            ui.styled_text(visible, style, color);
+        });
+    } else {
+        ui.styled_text(visible, style, color);
+    }
+    let offset = scroll_offset(ui, id).y;
+    let paused = reader.paused.is_some();
+    if reader.follow(offset, end, text) && (paused || (end - offset).abs() > 0.5) {
+        set_scroll_offset(ui, id, vec2(0.0, end));
+        ui.ctx.request_repaint();
+    }
+    ui.ctx.set(key, reader);
+}
+
+fn draw_worker_stream(
+    ui: &mut Ui, run: &SwarmRun, stream_filter: InspectorStreamFilter,
+    next_stream_filter: &mut Option<InspectorStreamFilter>, copy_payload: &mut Option<String>,
+) {
+    let has_text = match stream_filter {
+        InspectorStreamFilter::Thinking => !run.thinking_buf.trim().is_empty(),
+        InspectorStreamFilter::Output => !run.output_buf.trim().is_empty(),
+        InspectorStreamFilter::Split => !run.output_buf.trim().is_empty() || !run.thinking_buf.trim().is_empty(),
+    };
+    ui.space(10.0);
+    let filt_w = ui.available_width();
+    let filt_rect = ui.allocate(vec2(filt_w, 28.0));
+    ui.row_in_rect("pod_stream_filter_row", filt_rect, |ui| {
+        ui.spacing = 6.0;
+        if swarm_hud_button(
+            ui,
+            "Split",
+            None,
+            58.0,
+            true,
+            stream_filter == InspectorStreamFilter::Split,
+        ) {
+            *next_stream_filter = Some(InspectorStreamFilter::Split);
+        }
+        if swarm_hud_button(
+            ui,
+            "<think>",
+            Some(SEMANTIC_PURPLE),
+            74.0,
+            true,
+            stream_filter == InspectorStreamFilter::Thinking,
+        ) {
+            *next_stream_filter = Some(InspectorStreamFilter::Thinking);
+        }
+        if swarm_hud_button(
+            ui,
+            "Output",
+            Some(DOT_OK),
+            70.0,
+            true,
+            stream_filter == InspectorStreamFilter::Output,
+        ) {
+            *next_stream_filter = Some(InspectorStreamFilter::Output);
+        }
+        let copy_w = 50.0;
+        let spacer = (ui.available_width() - copy_w).max(0.0);
+        if spacer > 0.0 {
+            ui.space(spacer);
+        }
+        if swarm_hud_button(
+            ui,
+            "Copy",
+            None,
+            copy_w,
+            has_text,
+            false,
+        ) {
+            *copy_payload = endpoint_inspector_copy_text(run, stream_filter);
+        }
+    });
+
+    let show_think = matches!(
+        stream_filter,
+        InspectorStreamFilter::Split | InspectorStreamFilter::Thinking
+    );
+    let show_out = matches!(
+        stream_filter,
+        InspectorStreamFilter::Split | InspectorStreamFilter::Output
+    );
+
+    if show_out {
+        ui.space(8.0);
+        draw_recessed_card(ui, |ui| {
+            ui.styled_text(
+                if run.phase.is_terminal() || !run.streaming { "OUTPUT" } else { "LIVE OUTPUT" },
+                TextStyle::new(9.5).weight(Weight::Semibold).mono(),
+                DOT_OK,
+            );
+            ui.space(5.0);
+            if run.output_buf.trim().is_empty() {
+                ui.styled_text(output_placeholder(run), TextStyle::new(11.5), TEXT_MUTED);
+            } else {
+                draw_stream_text(ui, run, "worker_output", &run.output_buf, SWARM_OUTPUT_INK, 210.0);
+            }
+        });
+    }
+    if show_think && (!run.thinking_buf.is_empty() || stream_filter == InspectorStreamFilter::Thinking) {
+        ui.space(8.0);
+        draw_tinted_card(ui, SEMANTIC_PURPLE, |ui| {
+            ui.styled_text("REASONING", TextStyle::new(9.5).weight(Weight::Semibold).mono(), SWARM_THINK_INK);
+            ui.space(5.0);
+            if run.thinking_buf.trim().is_empty() {
+                ui.styled_text("No reasoning text shared.", TextStyle::new(11.0), TEXT_MUTED);
+            } else {
+                draw_stream_text(ui, run, "worker_reasoning", &run.thinking_buf,
+                    SWARM_THINK_INK.lerp(TEXT_PRIMARY, 0.28), 150.0);
+            }
+        });
+    }
+    if stream_filter == InspectorStreamFilter::Split && !run.tool_buf.trim().is_empty() {
+        ui.space(8.0);
+        draw_tinted_card(ui, SEMANTIC_TEAL, |ui| {
+            ui.styled_text("TOOL CALLS", TextStyle::new(9.5).weight(Weight::Semibold).mono(), SWARM_TOOL_INK);
+            ui.space(4.0);
+            draw_stream_text(ui, run, "worker_tools", &run.tool_buf, SWARM_TOOL_INK, 100.0);
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_endpoint_inspector_body(
     ui: &mut Ui,
@@ -1568,6 +1740,8 @@ pub(super) fn draw_endpoint_inspector_body(
         );
     }
 
+    draw_worker_stream(ui, run, stream_filter, next_stream_filter, copy_payload);
+
     // Live Local GPU Thermal / Power / VRAM Card when inspecting a local GPU pod
     if let Some(snap) = live.snapshot.as_ref()
         && is_local_gpu_node(&run.node, snap)
@@ -1620,7 +1794,7 @@ pub(super) fn draw_endpoint_inspector_body(
     }
 
     // Combined Endpoint Speed Banner, Live Waveform & 2-Column Concurrent Thread Selector
-    if let Some(p) = pod {
+    if let Some(p) = pod.filter(|_| forced_run_id.is_none()) {
         let (active_threads, combined_tps, _) = graph.pod_endpoint_stats(p);
         let has_wave = p.tps_history.len() >= 2 && p.tps_history.iter().any(|&v| v > 0.5);
         if p.run_ids.len() > 1 || active_threads > 1 || has_wave {
@@ -1633,7 +1807,7 @@ pub(super) fn draw_endpoint_inspector_body(
                     format_compact_tps(combined_tps)
                 )
             } else {
-                format_compact_tps(combined_tps.max(run.effective_tps()))
+                run_speed_label(run)
             };
             let title_lbl = if p.run_ids.len() > 1 || active_threads > 1 {
                 "COMBINED ENDPOINT THROUGHPUT"
@@ -1739,7 +1913,7 @@ pub(super) fn draw_endpoint_inspector_body(
             &format!(
                 "{} · {}",
                 run.phase.label(),
-                format_compact_tps(run.effective_tps())
+                run_speed_label(run)
             ),
             ph_col,
         ),
@@ -1780,19 +1954,8 @@ pub(super) fn draw_endpoint_inspector_body(
         });
     }
 
-    // Best-of-breed TTFT vs Decode Timing Breakdown + Causal Lineage & Prompt preview
     ui.space(8.0);
     {
-        let ttft_ms = run.ttft_ms.unwrap_or(0.0).max(0.0);
-        let total_ms = run.effective_latency_ms().max(ttft_ms).max(1.0);
-        let decode_ms = (total_ms - ttft_ms).max(0.0);
-        let ttft_frac = if run.ttft_ms.is_some() {
-            (ttft_ms / total_ms).clamp(0.04, 0.96) as f32
-        } else if run.phase == SwarmPhase::Prompting {
-            1.0
-        } else {
-            0.14
-        };
         draw_recessed_card(ui, |ui| {
             let lineage = if let Some(ref parent_id) = run.parent_request_id {
                 format!(
@@ -1815,35 +1978,7 @@ pub(super) fn draw_endpoint_inspector_body(
                 TEXT_SECONDARY,
             );
             ui.space(5.0);
-            let bar_w = ui.available_width();
-            let bar_rect = ui.allocate(vec2(bar_w, 7.0));
-            {
-                let mut p = ui.painter();
-                p.fill(bar_rect, Corner::Capsule, BG_BLACK.alpha(0.76));
-                let ttft_w = (bar_rect.width() * ttft_frac).clamp(4.0, bar_rect.width());
-                p.fill(
-                    Rect::from_min_size(bar_rect.min, vec2(ttft_w, bar_rect.height())),
-                    Corner::Capsule,
-                    SEMANTIC_TEAL.alpha(0.92),
-                );
-                let dec_w = (bar_rect.width() - ttft_w - 2.0).max(0.0);
-                if dec_w >= 3.0 && run.phase != SwarmPhase::Prompting {
-                    p.fill(
-                        Rect::from_min_size(
-                            vec2(bar_rect.min.x + ttft_w + 2.0, bar_rect.min.y),
-                            vec2(dec_w, bar_rect.height()),
-                        ),
-                        Corner::Capsule,
-                        node_col.lerp(DOT_OK, 0.35).alpha(0.92),
-                    );
-                }
-            }
-            ui.space(4.0);
-            ui.styled_text(
-                &format!("TTFT {ttft_ms:.0}ms · Decode {decode_ms:.0}ms · Total {total_ms:.0}ms"),
-                TextStyle::new(9.8).mono(),
-                TEXT_MUTED,
-            );
+            draw_stream_timing(ui, run, node_col);
             if !run.prompt_preview.trim().is_empty() {
                 ui.space(5.0);
                 ui.styled_text(
@@ -1864,142 +1999,6 @@ pub(super) fn draw_endpoint_inspector_body(
     {
         ui.space(8.0);
         draw_endpoint_reliability_scorecard(ui, eval_opt, bench_opt, node_col);
-    }
-
-    // Generous Scannable <think> & Live Output Reader (replaces retired standalone Reader tab!)
-    let copyable_output = endpoint_inspector_copy_text(run, stream_filter);
-    ui.space(10.0);
-    let filt_w = ui.available_width();
-    let filt_rect = ui.allocate(vec2(filt_w, 28.0));
-    ui.row_in_rect("pod_stream_filter_row", filt_rect, |ui| {
-        ui.spacing = 6.0;
-        if swarm_hud_button(
-            ui,
-            "Split",
-            None,
-            58.0,
-            true,
-            stream_filter == InspectorStreamFilter::Split,
-        ) {
-            *next_stream_filter = Some(InspectorStreamFilter::Split);
-        }
-        if swarm_hud_button(
-            ui,
-            "<think>",
-            Some(SEMANTIC_PURPLE),
-            74.0,
-            true,
-            stream_filter == InspectorStreamFilter::Thinking,
-        ) {
-            *next_stream_filter = Some(InspectorStreamFilter::Thinking);
-        }
-        if swarm_hud_button(
-            ui,
-            "Output",
-            Some(DOT_OK),
-            70.0,
-            true,
-            stream_filter == InspectorStreamFilter::Output,
-        ) {
-            *next_stream_filter = Some(InspectorStreamFilter::Output);
-        }
-        let copy_w = 50.0;
-        let spacer = (ui.available_width() - copy_w).max(0.0);
-        if spacer > 0.0 {
-            ui.space(spacer);
-        }
-        if swarm_hud_button(
-            ui,
-            "Copy",
-            None,
-            copy_w,
-            copyable_output.is_some(),
-            false,
-        ) && let Some(ref txt) = copyable_output
-        {
-            *copy_payload = Some(txt.clone());
-        }
-    });
-
-    let show_think = matches!(
-        stream_filter,
-        InspectorStreamFilter::Split | InspectorStreamFilter::Thinking
-    );
-    let show_out = matches!(
-        stream_filter,
-        InspectorStreamFilter::Split | InspectorStreamFilter::Output
-    );
-
-    if show_think
-        && (!run.thinking_buf.is_empty() || stream_filter == InspectorStreamFilter::Thinking)
-    {
-        ui.space(8.0);
-        draw_tinted_card(ui, SEMANTIC_PURPLE, |ui| {
-            ui.styled_text(
-                "<think> REASONING",
-                TextStyle::new(9.5).weight(Weight::Semibold).mono(),
-                SWARM_THINK_INK,
-            );
-            ui.space(5.0);
-            if run.thinking_buf.trim().is_empty() {
-                ui.styled_text(
-                    "No reasoning tokens emitted yet.",
-                    TextStyle::new(11.0),
-                    TEXT_MUTED,
-                );
-            } else {
-                ui.styled_text(
-                    tail_str(&run.thinking_buf, 3600),
-                    TextStyle::new(11.4).mono(),
-                    SWARM_THINK_INK.lerp(TEXT_PRIMARY, 0.28),
-                );
-            }
-        });
-    }
-
-    if !run.tool_buf.trim().is_empty() {
-        ui.space(8.0);
-        draw_tinted_card(ui, SEMANTIC_TEAL, |ui| {
-            ui.styled_text(
-                "TOOL CALL STREAM",
-                TextStyle::new(9.5).weight(Weight::Semibold).mono(),
-                SWARM_TOOL_INK,
-            );
-            ui.space(4.0);
-            ui.styled_text(
-                tail_str(&run.tool_buf, 1800),
-                TextStyle::new(11.2).mono(),
-                SWARM_TOOL_INK,
-            );
-        });
-    }
-
-    if show_out {
-        ui.space(8.0);
-        draw_recessed_card(ui, |ui| {
-            ui.styled_text(
-                "LIVE OUTPUT STREAM",
-                TextStyle::new(9.5).weight(Weight::Semibold).mono(),
-                DOT_OK,
-            );
-            ui.space(5.0);
-            if run.output_buf.trim().is_empty() {
-                let placeholder = match run.phase {
-                    SwarmPhase::Prompting => "Prefilling dispatched prompt…",
-                    SwarmPhase::Thinking => "Reasoning in <think> phase…",
-                    SwarmPhase::ToolCalling => "Executing tool call…",
-                    SwarmPhase::Error => run.error.as_deref().unwrap_or("Request failed."),
-                    _ => "Waiting for output tokens…",
-                };
-                ui.styled_text(placeholder, TextStyle::new(11.5), TEXT_MUTED);
-            } else {
-                ui.styled_text(
-                    tail_str(&run.output_buf, 4800),
-                    TextStyle::new(11.6).mono(),
-                    SWARM_OUTPUT_INK,
-                );
-            }
-        });
     }
 
     // Saved SQLite Traces on this Endpoint (1-click jump straight into Traces Waterfall)

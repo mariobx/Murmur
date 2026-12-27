@@ -1546,11 +1546,16 @@ async fn run_benchmark_handler(
 async fn stream_ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_ws_client(socket, state))
+    let local = peer.is_loopback()
+        && crate::agents::control::check_page(&axum::http::Method::GET, &headers).is_ok();
+    ws.on_upgrade(move |socket| handle_ws_client(socket, state, local))
 }
 
-async fn handle_ws_client(mut socket: WebSocket, state: Arc<DaemonState>) {
+async fn handle_ws_client(mut socket: WebSocket, state: Arc<DaemonState>, local: bool) {
+    let mut local_rx = local.then(|| state.local_swarm_tx.subscribe());
     let mut rx = state.events_tx.subscribe();
 
     let initial = state.current_snapshot().await;
@@ -1565,8 +1570,19 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<DaemonState>) {
 
     loop {
         tokio::select! {
+            result = async { local_rx.as_mut().unwrap().recv().await }, if local_rx.is_some() => {
+                match result {
+                    Ok(event) => {
+                        let Ok(json) = serde_json::to_string(&StreamEvent::Swarm { event }) else { continue };
+                        if socket.send(Message::Text(json.into())).await.is_err() { break; }
+                    }
+                    Err(RecvError::Lagged(skipped)) => debug!(skipped, "local swarm stream lagged"),
+                    Err(RecvError::Closed) => break,
+                }
+            }
             ev = rx.recv() => {
                 match ev {
+                    Ok(StreamEvent::Swarm { .. }) if local => continue,
                     Ok(event) => {
                         let Ok(json) = serde_json::to_string(&event) else {
                             continue;

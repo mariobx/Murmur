@@ -1308,7 +1308,9 @@ async fn delegate_once(
                 Some(s) => format!("{s}\n\n{prompt}{feedback}"),
                 None => format!("{prompt}{feedback}"),
             };
-            let worker = crate::agents::run_worker(&state.config, profile, &input, &request_id);
+            let worker = crate::agents::run_worker(&state.config, profile, &input, &request_id, |chunk| {
+                run.record_token(murmur_core::SwarmTokenKind::Output, chunk, 0.0);
+            });
             match timeout(Duration::from_secs(timeout_secs), worker).await {
                 Ok(answer) => answer.map(|content| crate::cli_bridge::CliBridgeResult {
                     ok: true, content, reasoning: String::new(), prompt_tokens: 0,

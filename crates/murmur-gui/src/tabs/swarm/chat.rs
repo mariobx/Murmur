@@ -74,6 +74,23 @@ impl std::fmt::Debug for ChatState {
 }
 
 impl ChatState {
+    pub(super) fn native_questions<'a>(&self, live: &'a LiveDataState) -> Option<&'a AgentView> {
+        let view = &live.agents.live;
+        let questions = view.questions.as_deref()?;
+        (view.shown == self.live_id(live) && !self.editing_folder).then_some(questions)
+    }
+
+    pub(super) fn question_refresh(&mut self, live: &LiveDataState) -> Option<AgentCommand> {
+        let view = &live.agents.live;
+        if !live.agents.on || live.agents.access != Access::In || self.editing_folder
+            || view.harness != "codex" || view.instance.is_none() || view.shown.is_none()
+            || view.shown != self.live_id(live) || !view.threads.iter().any(|t|
+                Some(&t.id) == view.shown.as_ref() && matches!(t.status.as_str(), "active" | "busy" | "running"))
+            || self.poll.is_some_and(|time| time.elapsed() < Duration::from_secs(1))
+        { return None; }
+        self.poll_live(live)
+    }
+
     fn show_agent(&mut self, agent: Option<String>) {
         if let Some(key) = self.agent.take() {
             self.drafts.insert(key, std::mem::take(&mut self.draft));
@@ -86,7 +103,7 @@ impl ChatState {
         self.agent = agent;
         self.ending = None;
         self.scrolled_up = false;
-        self.answers = AnswerState::default();
+        self.answers.reset_chat();
         self.seen_request = None;
         self.allowed_open = false;
     }
@@ -259,7 +276,7 @@ pub(super) fn draw_chat(
             draw_allowed(ui, agent, &mut chat.allowed_open, &mut chat.allowed_h, &mut command);
             draw_conversation(ui, agent, chat, &mut command);
             let top = ui.used().max.y;
-            draw_composer(ui, agent, chat, &mut command);
+            if command.is_none() { draw_composer(ui, agent, chat, &mut command); }
             let height = ui.used().max.y - top;
             if (height - chat.composer_h).abs() > 0.5 {
                 chat.composer_h = height;
@@ -707,7 +724,7 @@ fn draw_conversation(
                 ui.styled_text("Older messages are not shown.", small(10.5), TEXT_MUTED);
                 ui.space(8.0);
             }
-            if agent.chat.is_empty() {
+            if agent.chat.is_empty() && agent.pending_questions.is_empty() {
                 ui.styled_text("Send a message to begin.", small(11.5), TEXT_MUTED);
             }
             for line in &agent.chat {
@@ -718,6 +735,16 @@ fn draw_conversation(
                     draw_line(ui, line);
                 }
                 ui.space(12.0);
+            }
+            // Background agents can be waiting before this chat's event page arrives.
+            for (id, request) in &agent.pending_questions {
+                if !agent.chat.iter().any(|line| matches!(&**line,
+                    ChatLine::Asks { id: key, outcome: None, .. } if key == id))
+                {
+                    request_top = request_top.or(Some((*id, ui.next_pos().y - start.y)));
+                    draw_request(ui, agent, *id, request, &mut chat.answers, command);
+                    ui.space(12.0);
+                }
             }
         });
         ui.allocate(vec2(ui.available_width(), used.y));

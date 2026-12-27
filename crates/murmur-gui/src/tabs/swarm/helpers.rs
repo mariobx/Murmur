@@ -772,7 +772,7 @@ pub(super) fn format_wire_pill_label(run: Option<&SwarmRun>) -> String {
             None => "thinking…".to_string(),
         },
         SwarmPhase::Streaming => {
-            let spd = format_compact_tps(r.effective_tps());
+            let spd = run_speed_label(r);
             match prefix {
                 Some(p) => format!("{p} · {spd}"),
                 None => spd,
@@ -807,6 +807,27 @@ pub(super) fn format_compact_tps(tps: f64) -> String {
         format!("{tps:.0} t/s")
     } else {
         format!("{tps:.1} t/s")
+    }
+}
+
+pub(super) fn run_speed_label(run: &SwarmRun) -> String {
+    let tps = run.effective_tps();
+    let label = format_compact_tps(tps);
+    if tps > 0.0 && !(run.decode_tps.is_finite() && run.decode_tps > 0.0) {
+        format!("~{label}")
+    } else {
+        label
+    }
+}
+
+pub(super) fn output_placeholder(run: &SwarmRun) -> &str {
+    match run.phase {
+        SwarmPhase::Done => "No output text was shared.",
+        SwarmPhase::Error => run.error.as_deref().unwrap_or("Request failed."),
+        SwarmPhase::ToolCalling => "Tool call in progress.",
+        SwarmPhase::Thinking => "Waiting for output while the agent reasons.",
+        _ if !run.streaming => "Waiting for the final response.",
+        _ => "No output text yet. Some agents share only a final response.",
     }
 }
 
@@ -1026,6 +1047,12 @@ pub(super) fn run_rolling_preview(
         return (
             extract_rolling_lines(&r.tool_buf, max_lines, max_chars_per_line, true),
             SWARM_TOOL_INK,
+        );
+    }
+    if r.phase.is_terminal() {
+        return (
+            extract_rolling_lines(output_placeholder(r), max_lines, max_chars_per_line, false),
+            TEXT_MUTED,
         );
     }
     if !r.prompt_preview.trim().is_empty() {

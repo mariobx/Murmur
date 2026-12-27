@@ -90,8 +90,8 @@ pub struct Field {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldKind {
-    /// Pick one, or several if `many`.
-    Pick { options: Vec<PickOption>, many: bool },
+    /// Pick one, or several if `many`. Only open choices accept `Entry::text`.
+    Pick { options: Vec<PickOption>, many: bool, allow_custom: bool },
     Text,
     Number { whole: bool },
     YesNo,
@@ -147,15 +147,9 @@ fn string(value: &Value) -> String {
 }
 
 fn field_kind(schema: &Value) -> FieldKind {
-    if let Some(options) = pick_options(schema) {
-        return FieldKind::Pick { options, many: false };
-    }
     match schema["type"].as_str() {
-        Some("array") => match pick_options(&schema["items"]) {
-            Some(options) => FieldKind::Pick { options, many: true },
-            None => FieldKind::Unknown,
-        },
-        Some("string") => FieldKind::Text,
+        Some("array") => pick_kind(&schema["items"], true),
+        Some("string") | None => pick_kind(schema, false),
         Some("number") => FieldKind::Number { whole: false },
         Some("integer") => FieldKind::Number { whole: true },
         Some("boolean") => FieldKind::YesNo,
@@ -163,20 +157,72 @@ fn field_kind(schema: &Value) -> FieldKind {
     }
 }
 
-fn pick_options(schema: &Value) -> Option<Vec<PickOption>> {
-    let titled = schema["oneOf"].as_array().or(schema["anyOf"].as_array());
-    if let Some(titled) = titled {
-        return Some(titled.iter().map(|option| PickOption {
-            value: string(&option["const"]),
-            label: plain(option["title"].as_str().or(option["const"].as_str()).unwrap_or_default()),
-            description: plain(&string(&option["description"])),
-        }).collect());
+fn option(value: &str, label: Option<&str>, description: Option<&str>) -> PickOption {
+    PickOption {
+        value: value.into(),
+        label: plain(label.unwrap_or(value)),
+        description: plain(description.unwrap_or_default()),
     }
-    Some(schema["enum"].as_array()?.iter().map(|value| PickOption {
-        value: string(value),
-        label: plain(&string(value)),
-        description: String::new(),
-    }).collect())
+}
+
+/// Some agents send parallel labels, others annotate each value with a titled const.
+fn enum_options(schema: &Value, values: &[Value]) -> Vec<PickOption> {
+    let titled = schema["oneOf"].as_array().or(schema["anyOf"].as_array());
+    values.iter().enumerate().filter_map(|(i, value)| {
+        let value = value.as_str()?;
+        let details = titled.and_then(|items| items.iter().find(|item| item["const"] == value));
+        let label = details.and_then(|item| item["title"].as_str()).or(schema["enumNames"][i].as_str());
+        let description = details.and_then(|item| item["description"].as_str())
+            .or(schema["enumDescriptions"][i].as_str());
+        Some(option(value, label, description))
+    }).collect()
+}
+
+fn pick_kind(schema: &Value, many: bool) -> FieldKind {
+    let mut options = Vec::new();
+    let mut allow_custom = false;
+    // A declared enum remains authoritative even with examples or a more permissive anyOf.
+    if let Some(values) = schema["enum"].as_array() {
+        options = enum_options(schema, values);
+    } else if let Some(value) = schema["const"].as_str() {
+        options.push(option(value, schema["title"].as_str(), schema["description"].as_str()));
+    } else if let Some(items) = schema["oneOf"].as_array().or(schema["anyOf"].as_array()) {
+        for item in items {
+            if let Some(value) = item["const"].as_str() {
+                options.push(option(value, item["title"].as_str(), item["description"].as_str()));
+            } else if let Some(values) = item["enum"].as_array() {
+                if let [Value::String(value)] = values.as_slice() && item["title"].is_string() {
+                    options.push(option(value, item["title"].as_str(), item["description"].as_str()));
+                } else {
+                    options.extend(enum_options(item, values));
+                }
+            } else if schema["oneOf"].is_null() && open_string(item) && unrestricted(schema) {
+                allow_custom = true;
+            }
+        }
+    } else if schema["type"] == "string" {
+        if let Some(examples) = schema["examples"].as_array() && open_string(schema) {
+            options.extend(examples.iter().filter_map(Value::as_str).map(|s| option(s, None, None)));
+        }
+        allow_custom = true;
+    }
+    if !options.is_empty() {
+        FieldKind::Pick { options, many, allow_custom }
+    } else if allow_custom && !many {
+        FieldKind::Text
+    } else {
+        FieldKind::Unknown
+    }
+}
+
+/// An anyOf branch with an unrestricted string permits answers outside its sibling options.
+fn open_string(schema: &Value) -> bool {
+    schema["type"] == "string" && schema.get("anyOf").is_none() && unrestricted(schema)
+}
+
+fn unrestricted(schema: &Value) -> bool {
+    ["enum", "const", "oneOf", "allOf", "not", "$ref", "pattern", "minLength", "maxLength", "format"]
+        .iter().all(|key| schema.get(*key).is_none())
 }
 
 /// Everything a tool call would do. The command goes first and the agent's own wording last.
@@ -256,34 +302,65 @@ pub(crate) fn plain(text: &str) -> String {
     shown
 }
 
+/// Check one page without requiring answers to later questions.
+pub(crate) fn validate_field(field: &Field, entry: &Entry) -> Result<(), String> {
+    field_answer(field, entry).map(|_| ())
+}
+
+fn field_answer(field: &Field, entry: &Entry) -> Result<Option<Value>, String> {
+    let text = entry.text.trim();
+    let answer = match &field.kind {
+        FieldKind::Pick { options, many, allow_custom } => {
+            if (!*allow_custom && !text.is_empty())
+                || entry.picks.iter().any(|pick| !options.iter().any(|option| &option.value == pick))
+            {
+                return Err(format!("{} needs a listed option", field.title));
+            }
+            if *many {
+                let mut values: Vec<_> = entry.picks.iter().map(String::as_str).collect();
+                if !text.is_empty() && !values.contains(&text) {
+                    values.push(text);
+                }
+                (!values.is_empty()).then(|| json!(values))
+            } else {
+                match (entry.picks.as_slice(), text.is_empty()) {
+                    ([], true) => None,
+                    ([], false) => Some(json!(text)),
+                    ([pick], true) => Some(json!(pick)),
+                    _ => return Err(format!("{} needs only one answer", field.title)),
+                }
+            }
+        }
+        FieldKind::YesNo => match entry.picks.as_slice() {
+            [] => None,
+            [pick] if pick == "yes" || pick == "no" => Some(json!(pick == "yes")),
+            _ => return Err(format!("{} needs yes or no", field.title)),
+        },
+        FieldKind::Text if !text.is_empty() => Some(json!(text)),
+        FieldKind::Number { whole } if !text.is_empty() => {
+            let number = if *whole {
+                text.parse::<i64>().ok().map(|n| json!(n))
+            } else {
+                text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| json!(n))
+            };
+            Some(number.ok_or_else(|| format!("{} needs a number", field.title))?)
+        }
+        _ => None,
+    };
+    if answer.is_none() && field.required {
+        return Err(format!("{} needs an answer", field.title));
+    }
+    Ok(answer)
+}
+
 /// Turns what was filled in into the answer to send, or says what is missing.
 pub fn answers(fields: &[Field], entries: &BTreeMap<String, Entry>) -> Result<Value, String> {
     let mut answers = serde_json::Map::new();
     let empty = Entry::default();
     for field in fields {
         let entry = entries.get(&field.key).unwrap_or(&empty);
-        let text = entry.text.trim();
-        let answer = match &field.kind {
-            FieldKind::Pick { many: true, .. } if !entry.picks.is_empty() => Some(json!(entry.picks)),
-            FieldKind::Pick { many: false, .. } => entry.picks.first().map(|pick| json!(pick)),
-            FieldKind::YesNo => entry.picks.first().map(|pick| json!(pick == "yes")),
-            FieldKind::Text if !text.is_empty() => Some(json!(text)),
-            FieldKind::Number { whole } if !text.is_empty() => {
-                let number = if *whole {
-                    text.parse::<i64>().ok().map(|n| json!(n))
-                } else {
-                    text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| json!(n))
-                };
-                Some(number.ok_or_else(|| format!("{} needs a number", field.title))?)
-            }
-            _ => None,
-        };
-        match answer {
-            Some(answer) => {
-                answers.insert(field.key.clone(), answer);
-            }
-            None if field.required => return Err(format!("{} needs an answer", field.title)),
-            None => {}
+        if let Some(answer) = field_answer(field, entry)? {
+            answers.insert(field.key.clone(), answer);
         }
     }
     if answers.is_empty() {
@@ -346,6 +423,85 @@ mod tests {
         }
     }
 
+    fn field(schema: Value, required: bool) -> Field {
+        Field {
+            key: "task".into(),
+            title: "Task".into(),
+            description: String::new(),
+            required,
+            kind: field_kind(&schema),
+        }
+    }
+
+    fn entry(picks: &[&str], text: &str) -> Entry {
+        Entry { picks: picks.iter().map(|s| s.to_string()).collect(), text: text.into() }
+    }
+
+    #[test]
+    fn examples_are_suggestions_and_optional_blanks_can_advance() {
+        let mut task = field(json!({"type":"string", "examples":["build", "test"]}), false);
+        let FieldKind::Pick { options, many: false, allow_custom: true } = &task.kind else { panic!() };
+        assert_eq!(options, &[option("build", None, None), option("test", None, None)]);
+        assert_eq!(validate_field(&task, &Entry::default()), Ok(()));
+        task.required = true;
+        assert_eq!(validate_field(&task, &entry(&[], "  ")), Err("Task needs an answer".into()));
+        assert!(validate_field(&task, &entry(&["build"], "review")).is_err());
+        assert_eq!(field_answer(&task, &entry(&["test"], "")), Ok(Some(json!("test"))));
+        let entries = BTreeMap::from([("task".into(), entry(&[], " review changes "))]);
+        assert_eq!(answers(&[task], &entries), Ok(json!({"task":"review changes"})));
+    }
+
+    #[test]
+    fn open_any_of_appends_custom_text_to_multi_select_without_blank_options() {
+        let task = field(json!({"type":"array", "items":{"anyOf":[
+            {"const":"b", "title":"Build", "description":"Compile first"},
+            {"type":"string"}, {"type":"string", "enum":["test", "run"]}
+        ]}}), true);
+        let FieldKind::Pick { options, many: true, allow_custom: true } = &task.kind else { panic!() };
+        assert_eq!(options, &[
+            option("b", Some("Build"), Some("Compile first")),
+            option("test", None, None), option("run", None, None),
+        ]);
+        let filled = entry(&["run", "b"], "review");
+        assert_eq!(field_answer(&task, &filled), Ok(Some(json!(["run", "b", "review"]))));
+        assert_eq!(field_answer(&task, &entry(&[], "review")), Ok(Some(json!(["review"]))));
+        assert_eq!(field_answer(&task, &entry(&["b"], "b")), Ok(Some(json!(["b"]))));
+    }
+
+    #[test]
+    fn strict_enums_keep_wire_order_and_labels_and_reject_unlisted_answers() {
+        let task = field(json!({
+            "type":"string", "enum":["z", "a", "raw"], "enumNames":["Z", "A", "Raw"],
+            "enumDescriptions":["Last", "First"], "examples":["other"],
+            "anyOf":[{"const":"a", "title":"Alpha", "description":"First option"}, {"type":"string"}]
+        }), true);
+        let FieldKind::Pick { options, many: false, allow_custom: false } = &task.kind else { panic!() };
+        assert_eq!(options, &[
+            option("z", Some("Z"), Some("Last")),
+            option("a", Some("Alpha"), Some("First option")),
+            option("raw", Some("Raw"), None),
+        ]);
+        assert_eq!(field_answer(&task, &entry(&["a"], "")), Ok(Some(json!("a"))));
+        for invalid in [entry(&["other"], ""), entry(&[], "other"), entry(&["z","a"], "")] {
+            assert!(validate_field(&task, &invalid).is_err());
+            assert!(answers(std::slice::from_ref(&task), &BTreeMap::from([("task".into(), invalid)])).is_err());
+        }
+    }
+
+    #[test]
+    fn titled_choices_and_constrained_alternatives_stay_closed() {
+        for schema in [
+            json!({"type":"string", "oneOf":[{"const":"x", "title":"X", "description":"Details"}]}),
+            json!({"anyOf":[{"enum":["x"], "title":"X", "description":"Details"}, {"type":"number"}]}),
+            json!({"type":"array", "items":{"anyOf":[
+                {"const":"x", "title":"X", "description":"Details"}, {"type":"string", "pattern":"^x"}
+            ]}}),
+        ] {
+            let FieldKind::Pick { options, allow_custom: false, .. } = field_kind(&schema) else { panic!() };
+            assert_eq!(options, [option("x", Some("X"), Some("Details"))]);
+        }
+    }
+
     #[test]
     fn a_form_becomes_answers() {
         let request = Request::question(&json!({ "message": "Which?", "form": { "required": ["a"], "properties": {
@@ -356,10 +512,6 @@ mod tests {
             "e": { "type": "string" },
         } } }));
         let Request::Question { fields, .. } = request else { panic!("not a question") };
-        let entry = |picks: &[&str], text: &str| Entry {
-            picks: picks.iter().map(|pick| pick.to_string()).collect(),
-            text: text.into(),
-        };
         let mut entries = BTreeMap::from([("c".to_string(), entry(&[], "many"))]);
         assert_eq!(answers(&fields, &entries), Err("One needs an answer".into()));
         entries.insert("a".into(), entry(&["x"], ""));

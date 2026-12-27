@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod codex_projects;
+mod output;
+pub(crate) use output::HookOutput;
 mod delegated;
 pub use delegated::Delegation;
 mod schedules;
@@ -416,7 +418,9 @@ pub async fn antigravity_hook(
     // 1. Check whether this `conversationId` belongs to an active or newly spawned background
     //    Antigravity subagent!
     if let Some(ref cid) = conv_id {
-        let bound = state.touch_subagent_conversation(cid, now_ms).or_else(|| {
+        let known = state.touch_subagent_conversation(cid, now_ms);
+        let was_bound = known.is_some();
+        let bound = known.or_else(|| {
             if matches!(
                 hook_event,
                 "SessionStart" | "PreInvocation" | "PreToolUse" | "PostToolUse" | "Stop"
@@ -434,6 +438,10 @@ pub async fn antigravity_hook(
         });
 
         if let Some(sub) = bound {
+            // Never forward text from a Stop which only guessed its worker by FIFO.
+            if delegate.id().is_none() {
+                output::antigravity(&state, cid, &sub, &payload, was_bound, now_ms);
+            }
             match hook_event {
                 "PreToolUse" if is_antigravity_subagent_tool(&tool_name, args) => {
                     // Multi-hop: a background subagent is spawning its own child subagent!
@@ -467,6 +475,9 @@ pub async fn antigravity_hook(
                             now_ms,
                         ) {
                             trace_ids.insert(launch.request_id.clone(), ids);
+                        }
+                        if delegate.id().is_none() {
+                            output::antigravity_launch(&state, &launch, &payload);
                         }
                         state.register_pending_subagent_launch(launch);
                     }
@@ -714,6 +725,9 @@ pub async fn antigravity_hook(
                 now_ms,
             ) {
                 trace_ids.insert(launch.request_id.clone(), ids);
+            }
+            if delegate.id().is_none() {
+                output::antigravity_launch(&state, &launch, &payload);
             }
             state.register_pending_subagent_launch(launch);
         }
@@ -1048,6 +1062,11 @@ fn record_vendor_hook_traces(
         .or_else(|| non_empty_str(payload.get("subagentId")))
         .or_else(|| non_empty_str(payload.get("teammate_id")));
     let subagent_req_id = agent_id.as_deref().map(|id| format_prefixed_id(sub_prefix, id));
+    if delegate.id().is_none() {
+        output::vendor(
+            state, session_id.as_deref(), subagent_req_id.as_deref(), payload, events, now_ms,
+        );
+    }
     let error = non_empty_str(payload.get("error")).map(|e| truncate_utf8(&e, 512));
 
     let mut had_subagent_lifecycle = false;
@@ -1248,14 +1267,24 @@ pub(crate) async fn codex_endpoint(
     {
         cache.restore(id, root, &project);
     }
-    codex_hook(State(state), delegate, Json(payload)).await
+    let local = _peer.is_loopback() && delegate.id().is_none() && state.agents.is_on();
+    codex_hook_inner(state, delegate, payload, local)
 }
 
 /// `POST /api/v1/hooks/codex`
 pub async fn codex_hook(
     State(state): State<Arc<DaemonState>>,
     delegate: Delegation,
-    Json(mut payload): Json<Value>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    codex_hook_inner(state, delegate, payload, false)
+}
+
+fn codex_hook_inner(
+    state: Arc<DaemonState>,
+    delegate: Delegation,
+    mut payload: Value,
+    _local: bool,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
     delegate.scope(&mut payload);
@@ -1299,6 +1328,10 @@ pub async fn codex_hook(
         now_ms,
     );
     record_events_and_sync_external_subagents(&state, "codex", events, now_ms);
+    #[cfg(unix)]
+    if _local {
+        output::watch_codex(&state, &payload);
+    }
     (StatusCode::OK, Json(json!({})))
 }
 

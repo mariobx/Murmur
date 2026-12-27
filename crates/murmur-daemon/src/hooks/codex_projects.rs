@@ -51,7 +51,8 @@ impl CodexProjects {
         let dir = extract_workspace_path_from_payload(payload)
             .filter(|p| p.len() <= 4096 && Path::new(p).is_absolute());
         let known = self.0.iter().find(|p| Some(&p.id) == session.as_ref())
-            .or_else(|| self.0.iter().find(|p| p.parent.is_some() && Some(&p.id) == agent.as_ref()));
+            .or_else(|| self.0.iter().find(|p| p.parent.is_some() && Some(&p.id) == agent.as_ref()
+                && (session.is_none() || p.parent.as_ref() == session.as_ref())));
         let parent = known.and_then(|p| p.parent.clone());
         let path = known.filter(|_| parent.is_some() || !root || dir.is_none())
             .map(|p| p.path.clone()).or(dir);
@@ -61,7 +62,8 @@ impl CodexProjects {
         if let Some(owner) = parent {
             let child = known.unwrap().id.clone();
             payload["session_id"] = json!(owner);
-            if agent.is_none() && matches!(event.as_str(), "pretooluse" | "posttooluse" | "beforemcpexecution" | "subagentstop" | "stop") {
+            if agent.is_none() && matches!(event.as_str(), "pretooluse" | "posttooluse" | "beforemcpexecution"
+                | "subagentstop" | "stop" | "assistantmessage" | "subagentmessage" | "subagentoutput") {
                 payload["agent_id"] = json!(child);
             }
             if event == "stop" {
@@ -135,6 +137,20 @@ mod tests {
         scope(json!({"event":"SessionEnd","session_id":"a","cwd":"/tmp/work"}));
         assert_eq!(scope(tool), "/tmp/build");
         assert_eq!(scope(json!({"event":"PreToolUse","cwd":"/other"})), "/other");
+    }
+
+    #[test]
+    fn child_output_keeps_an_explicit_unrelated_session_separate() {
+        let mut projects = CodexProjects::default();
+        let project = std::env::temp_dir().join("project");
+        projects.scope(&mut json!({"event":"SubagentStart","session_id":"owner","agent_id":"child","cwd":project}));
+        let mut update = json!({"event":"AssistantMessage","session_id":"child"});
+        projects.scope(&mut update);
+        assert_eq!(update["session_id"], "owner");
+        assert_eq!(update["agent_id"], "child");
+        let mut foreign = json!({"event":"AssistantMessage","session_id":"other","agent_id":"child"});
+        projects.scope(&mut foreign);
+        assert_eq!(foreign["session_id"], "other");
     }
 
     #[test]

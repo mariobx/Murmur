@@ -2558,3 +2558,100 @@ fn cross_vendor_children_keep_their_own_wire_and_output_motion() {
     assert!(graph.wire_anims["child"].sweep.active());
     assert!(!graph.wire_anims["parent"].sweep.active());
 }
+
+fn worker_chunk(id: &str, delta_ms: i64, kind: SwarmTokenKind, text: &str, rate: f64) -> SwarmEvent {
+    SwarmEvent::Token {
+        ts_ms: 1_700_000_000_000 + delta_ms,
+        request_id: id.into(), correlation_id: None, node: "worker".into(), model: "m".into(),
+        token_kind: kind, text: text.into(), decode_tps: rate,
+    }
+}
+
+#[test]
+fn tools_and_idle_gaps_are_not_worker_decode_time() {
+    let mut graph = SwarmGraph::default();
+    graph.ingest_event(&sample_dispatch("worker", "worker", "m", None, None), None);
+    let chunk = |delta, kind, text: &str, rate| worker_chunk("worker", delta, kind, text, rate);
+    graph.ingest_event(&chunk(100, SwarmTokenKind::ToolCall, "read_file(file)", 23.0), None);
+    graph.ingest_event(&chunk(200, SwarmTokenKind::Thinking, "", 20.0), None);
+    let run = &graph.runs["worker"];
+    assert_eq!(run.effective_completion_tokens(), 0);
+    assert_eq!(run.ttft_ms, None);
+    assert_eq!(run.effective_tps(), 0.0);
+    assert_eq!(run.tool_buf, "read_file(file)");
+    graph.ingest_event(&chunk(60_000, SwarmTokenKind::Thinking, "reason", 0.0), None);
+    assert_eq!(graph.runs["worker"].ttft_ms, Some(60_000.0));
+    assert_eq!(graph.runs["worker"].effective_tps(), 0.0);
+    graph.ingest_event(&chunk(60_500, SwarmTokenKind::Output, &"x".repeat(36), 0.0), None);
+    let run = &graph.runs["worker"];
+    assert!((run.effective_tps() - 20.0).abs() < 0.01);
+    assert!(run_speed_label(run).starts_with('~'));
+    let tokens = run.effective_completion_tokens();
+    graph.ingest_event(&chunk(60_600, SwarmTokenKind::ToolCall, "write_file(x)", 80.0), None);
+    assert_eq!(graph.runs["worker"].effective_tps(), 0.0);
+    assert_eq!(graph.runs["worker"].effective_completion_tokens(), tokens);
+    graph.ingest_event(&chunk(61_000, SwarmTokenKind::Output, "more", 0.0), None);
+    assert_eq!(graph.runs["worker"].effective_tps(), 0.0);
+    graph.ingest_event(&chunk(61_500, SwarmTokenKind::Output, "data", 42.0), None);
+    let run = graph.runs.get_mut("worker").unwrap();
+    assert_eq!(run.effective_tps(), 42.0);
+    run.burst.as_mut().unwrap().received = Instant::now() - Duration::from_secs(4);
+    assert_eq!(run.effective_tps(), 0.0);
+    graph.ingest_event(&chunk(75_000, SwarmTokenKind::Output, "resumed", 0.0), None);
+    assert_eq!(graph.runs["worker"].effective_tps(), 0.0);
+}
+
+#[test]
+fn late_final_text_is_readable_without_reviving_or_timing_a_finished_worker() {
+    let mut graph = SwarmGraph::default();
+    let mut dispatch = sample_dispatch("worker", "worker", "m", None, None);
+    if let SwarmEvent::Dispatch { stream, .. } = &mut dispatch { *stream = false; }
+    graph.ingest_event(&dispatch, None);
+    assert!(output_placeholder(&graph.runs["worker"]).contains("final response"));
+    graph.ingest_event(&SwarmEvent::Complete {
+        ts_ms: 1_700_000_010_000, request_id: "worker".into(), correlation_id: None,
+        node: "worker".into(), model: "m".into(), ok: true, status_code: 200, latency_ms: 10_000.0,
+        ttft_ms: None, decode_tps: 0.0, prompt_tokens: 0, completion_tokens: 0, reasoning_tokens: 0,
+        error: None, trace_id: None,
+    }, None);
+    assert_eq!(output_placeholder(&graph.runs["worker"]), "No output text was shared.");
+    graph.ingest_event(&worker_chunk("worker", 10_001, SwarmTokenKind::Output, "final text", 0.0), None);
+    let run = &graph.runs["worker"];
+    assert_eq!(run.phase, SwarmPhase::Done);
+    assert_eq!(run.ttft_ms, None);
+    assert_eq!(run.effective_tps(), 0.0);
+    assert_eq!(run_rolling_preview(Some(run), 2, 24).0, vec!["final text"]);
+}
+
+#[test]
+fn worker_pod_and_nested_inspectors_show_only_the_selected_stream() {
+    let mut ctx = Context::new();
+    ctx.set_accessibility(true);
+    let brands = BrandTextureAtlas::load(&mut ctx);
+    let mut state = SwarmCanvasState::default();
+    let graph = &mut state.live_graph;
+    for (id, parent, speed) in [("root", None, 0.0), ("child", Some("root"), 12.0), ("nested", Some("child"), 27.0)] {
+        let mut event = sample_dispatch(id, id, "m", parent, Some(id));
+        if let SwarmEvent::Dispatch { task_type, .. } = &mut event { *task_type = Some("subagent".into()); }
+        graph.ingest_event(&event, None);
+        graph.ingest_event(&worker_chunk(id, 100, SwarmTokenKind::Output, &format!("text from {id}"), speed), None);
+    }
+    let pod = &graph.pods[&graph.runs["root"].endpoint_id];
+    assert_eq!(graph.pod_endpoint_stats(pod).1, 0.0, "a parent does not decode its child's text");
+    let root = SwarmSelection::Pod(pod.id.clone());
+    let agg = graph.aggregate_metrics();
+    for (index, id) in ["root", "child", "nested"].into_iter().enumerate() {
+        state.selection = Some(if index == 0 { root.clone() } else { SwarmSelection::Petal(id.into()) });
+        state.inspector_stream_filter = InspectorStreamFilter::Thinking;
+        ctx.begin_frame(vec2(1280.0, 800.0), 1.0, index as f64 * 0.1, &[]);
+        draw_right_inspector_panel(
+            &mut ctx, rect(860.0, 32.0, 400.0, 710.0), Material::THICK, AccentPreset::default(),
+            &brands, &mut state, &LiveDataState::default(), agg,
+        );
+        let text: Vec<_> = ctx.access_nodes().iter().filter(|n| n.label.starts_with("text from ")).collect();
+        assert_eq!(text.len(), 1);
+        assert_eq!(text[0].label, format!("text from {id}"));
+        assert!(text[0].rect.max.y < 450.0, "worker output should appear above telemetry");
+        ctx.end_frame();
+    }
+}
