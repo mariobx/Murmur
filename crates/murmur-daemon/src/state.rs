@@ -1767,6 +1767,7 @@ impl DaemonState {
 
         let initial_remote_nodes = config.remote_nodes.clone();
         let initial_setup_completed = config.ui.setup_completed;
+        let agents = crate::agents::control::Agents::new(config.agent_control);
 
         let mut initial_hive = SwarmTracker::default();
         let mut initial_external_tasks: HashMap<String, ScheduledTaskRecord> = HashMap::new();
@@ -1826,7 +1827,7 @@ impl DaemonState {
             tasks_global_paused: AtomicBool::new(false),
             external_tasks: Mutex::new(initial_external_tasks),
             orchestrate_jobs: Arc::new(crate::orchestrator::jobs::OrchestrateJobRegistry::new()),
-            agents: Default::default(),
+            agents,
             forbidden_models: Mutex::new(HashMap::new()),
             next_request_seq: AtomicU64::new(1),
         }
@@ -1895,6 +1896,7 @@ impl DaemonState {
             cfg.remote_nodes = nodes.clone();
         }
         cfg.ui.setup_completed = self.setup_completed.load(Ordering::Relaxed);
+        cfg.agent_control = self.agents.is_on();
         cfg
     }
 

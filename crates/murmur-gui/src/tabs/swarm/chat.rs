@@ -103,6 +103,17 @@ pub(super) fn draw_chat(
         draw_sign_in(ui, chat, live, &mut command);
         return command;
     }
+    if !live.agents.on {
+        draw_recessed_card(ui, |ui| {
+            eyebrow(ui, "AGENT CONTROL IS OFF", TEXT_MUTED);
+            ui.styled_text(
+                "Turn it on in the Models tab, under Agent Control.",
+                small(11.0),
+                TEXT_SECONDARY,
+            );
+        });
+        return command;
+    }
     chat.follow(core_key, live);
 
     draw_agent_picker(ui, chat, live);
@@ -437,6 +448,7 @@ mod tests {
             state.chat.open = true;
             let mut live = LiveDataState::default();
             live.agents.access = Access::In;
+            live.agents.on = true;
             let mut screen = Self { ctx, brands, state, live, time: 0.0 };
             screen.wait();
             screen

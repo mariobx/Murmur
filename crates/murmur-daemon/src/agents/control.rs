@@ -2,8 +2,9 @@
 
 //! The API that starts agents, talks to them and stops them.
 //!
-//! It is off unless `agent_control` is set, and every request needs the token. Until remote
-//! control exists, it only answers this machine, whatever address the daemon listens on.
+//! It is off unless `agent_control` is set, and every request needs the token, also the one that
+//! turns it on. Until remote control exists, it only answers this machine, whatever address the
+//! daemon listens on.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -16,7 +17,7 @@ use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use murmur_core::{AppConfig, compose_orchestrator_id};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,8 @@ const MAX_AGENTS: usize = 8;
 const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
 /// How long a request for events waits for a new one.
 const WAIT: Duration = Duration::from_secs(25);
+
+const OFF: &str = "agent control is off; turn it on in Settings, or set agent_control = true in config.toml";
 
 type Refusal = (StatusCode, String);
 
@@ -53,12 +56,16 @@ pub struct Agents {
     pub(crate) token: AgentToken,
     launch: fn(&AppConfig) -> Result<Launch, String>,
     running: Mutex<Running>,
+    /// Held while the setting changes, so that the file and the daemon end up the same.
+    switching: tokio::sync::Mutex<()>,
     /// What each node in the swarm view shows, and the request it waits for.
     pub(super) shown: Mutex<HashMap<String, (Status, Option<Value>)>>,
 }
 
 #[derive(Default)]
 struct Running {
+    /// Whether agent control is on. While it is off there are no agents.
+    on: bool,
     /// Set when the daemon stops, so that no agent can start after the others were stopped.
     closed: bool,
     agents: BTreeMap<String, Arc<Entry>>,
@@ -66,7 +73,13 @@ struct Running {
 
 impl Default for Agents {
     fn default() -> Self {
-        Self { token: AgentToken::default(), launch: claude_code, running: Mutex::default(), shown: Mutex::default() }
+        Self {
+            token: AgentToken::default(),
+            launch: claude_code,
+            running: Mutex::default(),
+            switching: Default::default(),
+            shown: Mutex::default(),
+        }
     }
 }
 
@@ -196,10 +209,45 @@ impl Entry {
 }
 
 impl Agents {
+    pub(crate) fn new(on: bool) -> Self {
+        Self { running: Mutex::new(Running { on, ..Running::default() }), ..Self::default() }
+    }
+
+    pub(crate) fn is_on(&self) -> bool {
+        lock(&self.running).on
+    }
+
+    /// Turns agent control on or off, now and in `config.toml`. Turning it off stops every agent.
+    async fn switch(&self, on: bool, config_path: Option<&std::path::Path>) -> Result<(), String> {
+        let _switching = self.switching.lock().await;
+        let stopped = if on {
+            BTreeMap::new()
+        } else {
+            let mut running = lock(&self.running);
+            running.on = false;
+            std::mem::take(&mut running.agents)
+        };
+        let saved = config_path.map_or(Ok(()), |path| AppConfig::save_agent_control(path, on));
+        futures_util::future::join_all(stopped.values().map(|entry| entry.stop())).await;
+        match saved {
+            Ok(()) => {
+                lock(&self.running).on = on;
+                Ok(())
+            }
+            Err(error) if on => Err(format!("agent control stays off; config.toml can't be changed: {error}")),
+            Err(error) => {
+                Err(format!("agent control is off until murmurd restarts; config.toml can't be changed: {error}"))
+            }
+        }
+    }
+
     /// Whether another agent may be added.
     fn room(running: &Running) -> Result<(), Refusal> {
         if running.closed {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "murmurd is stopping".into()));
+        }
+        if !running.on {
+            return Err((StatusCode::FORBIDDEN, OFF.into()));
         }
         if running.agents.len() >= MAX_AGENTS {
             let error = format!("there are already {MAX_AGENTS} agents; remove one first");
@@ -282,21 +330,26 @@ impl Agents {
 
 pub fn router(state: &Arc<DaemonState>) -> Router<Arc<DaemonState>> {
     Router::new()
-        .route("/api/v1/agents", get(list).post(start))
+        .route("/api/v1/agents", post(start))
         .route("/api/v1/agents/{id}", delete(remove))
         .route("/api/v1/agents/{id}/events", get(events))
         .route("/api/v1/agents/{id}/messages", post(message))
         .route("/api/v1/agents/{id}/cancel", post(cancel))
         .route("/api/v1/agents/{id}/permissions/{request}", post(answer_permission))
         .route("/api/v1/agents/{id}/questions/{request}", post(answer_question))
+        .route_layer(axum::middleware::from_fn_with_state(Arc::clone(state), check_on))
+        // These also answer while agent control is off.
+        .route("/api/v1/agents", get(list))
+        .route("/api/v1/agents/control", put(switch))
         .route_layer(axum::middleware::from_fn_with_state(Arc::clone(state), guard))
+}
+
+async fn check_on(State(state): State<Arc<DaemonState>>, request: Request, next: Next) -> Response {
+    if state.agents.is_on() { next.run(request).await } else { refuse((StatusCode::FORBIDDEN, OFF.into())) }
 }
 
 async fn guard(State(state): State<Arc<DaemonState>>, request: Request, next: Next) -> Response {
     let forbidden = |error: &str| refuse((StatusCode::FORBIDDEN, error.into()));
-    if !state.config.agent_control {
-        return forbidden("agent control is off; set agent_control = true in config.toml");
-    }
     let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
     if !peer.is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback()) {
         return forbidden("agents can only be controlled from this machine");
@@ -349,7 +402,21 @@ fn check_page(method: &Method, headers: &HeaderMap) -> Result<(), &'static str> 
 async fn list(State(state): State<Arc<DaemonState>>) -> Json<Value> {
     let running = lock(&state.agents.running);
     let agents: Vec<_> = running.agents.iter().map(|(id, entry)| entry.describe(id)).collect();
-    Json(json!({ "agents": agents }))
+    Json(json!({ "on": running.on, "agents": agents }))
+}
+
+#[derive(Deserialize)]
+struct SwitchRequest {
+    on: bool,
+}
+
+async fn switch(State(state): State<Arc<DaemonState>>, Json(SwitchRequest { on }): Json<SwitchRequest>) -> Response {
+    // Goes on when the page that asked is closed.
+    let switched = tokio::spawn(async move { state.agents.switch(on, state.config_path.as_deref()).await });
+    match switched.await.unwrap_or_else(|error| Err(error.to_string())) {
+        Ok(()) => Json(json!({ "ok": true, "on": on })).into_response(),
+        Err(error) => refuse((StatusCode::INTERNAL_SERVER_ERROR, error)),
+    }
 }
 
 #[derive(Deserialize)]

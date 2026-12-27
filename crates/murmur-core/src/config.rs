@@ -526,6 +526,31 @@ impl AppConfig {
         Ok(())
     }
 
+    /// Changes only `agent_control` in the file at `path`. Everything else in it stays as it is,
+    /// and a file that cannot be read is left alone.
+    pub fn save_agent_control(path: &Path, on: bool) -> CoreResult<()> {
+        let raw = match fs::read_to_string(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            raw => raw?,
+        };
+        let mut file: toml_edit::DocumentMut =
+            raw.parse().map_err(|err| CoreError::InvalidConfig(format!("{err}")))?;
+        match file.get_mut("agent_control").and_then(toml_edit::Item::as_value_mut) {
+            // Keeps a comment behind the value.
+            Some(value) => {
+                let decor = value.decor().clone();
+                *value = on.into();
+                *value.decor_mut() = decor;
+            }
+            None => file["agent_control"] = toml_edit::value(on),
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, file.to_string())?;
+        Ok(())
+    }
+
     pub fn effective_wake_lock_mode(&self, is_laptop: bool) -> WakeLockMode {
         self.wake_lock.unwrap_or({
             if is_laptop {
@@ -704,6 +729,30 @@ mod tests {
         assert_eq!(partial.host, "127.0.0.1");
         assert_eq!(partial.backends.ollama_url, "http://127.0.0.1:11434");
         assert_eq!(partial.backends.llama_server_url, "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn saving_agent_control_changes_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("murmur/config.toml");
+        let read = || fs::read_to_string(&path).unwrap();
+        AppConfig::save_agent_control(&path, true).unwrap();
+        assert_eq!(read(), "agent_control = true\n");
+
+        let mine = "# mine\nport = 12345\nagent_control = false # why\nown = 1\n\n[ui]\nsetup_completed = true\n";
+        fs::write(&path, mine).unwrap();
+        AppConfig::save_agent_control(&path, true).unwrap();
+        assert_eq!(read(), mine.replace("= false", "= true"));
+
+        // Without the setting it goes above the first section, where it still counts.
+        fs::write(&path, "[ui]\nsetup_completed = true\n").unwrap();
+        AppConfig::save_agent_control(&path, true).unwrap();
+        let saved: AppConfig = toml::from_str(&read()).unwrap();
+        assert!(saved.agent_control && saved.ui.setup_completed);
+
+        fs::write(&path, "port = = 1").unwrap();
+        assert!(AppConfig::save_agent_control(&path, true).is_err());
+        assert_eq!(read(), "port = = 1");
     }
 
     #[test]

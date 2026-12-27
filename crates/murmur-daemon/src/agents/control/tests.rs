@@ -58,7 +58,8 @@ async fn daemon(agent_control: bool, with_token: bool) -> Daemon {
         ..AppConfig::default()
     };
     let store = TelemetryStore::open_in_memory().unwrap();
-    let mut state = DaemonState::new(config, store, TelemetryCollector::new());
+    let mut state = DaemonState::new(config, store, TelemetryCollector::new())
+        .with_config_path(folder.path().join("config.toml"));
     if with_token {
         state = state.with_agent_token(AgentToken::load(&path));
     }
@@ -320,22 +321,82 @@ async fn it_is_off_without_the_setting_or_a_token() {
     for (setting, token) in [(false, true), (true, false), (false, false)] {
         let daemon = daemon(setting, token).await;
         for (method, path) in [
-            (Method::GET, ""), (Method::POST, ""), (Method::DELETE, "/x"), (Method::GET, "/x/events"),
-            (Method::POST, "/x/messages"), (Method::POST, "/x/cancel"),
+            (Method::POST, ""), (Method::DELETE, "/x"), (Method::GET, "/x/events"), (Method::POST, "/x/messages"),
+            (Method::POST, "/x/cancel"),
             (Method::POST, "/x/permissions/1"), (Method::POST, "/x/questions/1"),
         ] {
             let (status, _) = daemon.call(method, path, json!({ "folder": "/", "text": "" })).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{setting} {token} {path}");
+        }
+        // With a token these say that it is off and turn it on.
+        let expected = if token { StatusCode::OK } else { StatusCode::FORBIDDEN };
+        for (method, path) in [(Method::GET, ""), (Method::PUT, "/control")] {
+            let (status, reply) = daemon.call(method, path, json!({ "on": false })).await;
+            assert_eq!(status, expected, "{setting} {token} {path}");
+            assert!(!token || reply["on"] == false);
         }
     }
     assert!(!AppConfig::default().agent_control);
 }
 
 #[tokio::test]
+async fn it_can_be_switched_on_and_off() {
+    let daemon = daemon(false, true).await;
+    let config = daemon.folder.path().join("config.toml");
+    std::fs::write(&config, "port = 12345 # mine\n").unwrap();
+    let switch = async |on: bool| daemon.call(Method::PUT, "/control", json!({ "on": on })).await.0;
+    let is_on = || (daemon.state.agents.is_on(), daemon.state.effective_config().agent_control);
+
+    assert_eq!(switch(true).await, StatusCode::OK);
+    assert_eq!(is_on(), (true, true));
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "port = 12345 # mine\nagent_control = true\n");
+    let id = daemon.start().await;
+    let child = daemon.child();
+
+    // Turning it off stops the agents, and nothing can be started or asked any more.
+    assert_eq!(switch(false).await, StatusCode::OK);
+    assert_eq!(is_on(), (false, false));
+    assert_ends(child).await;
+    assert!(std::fs::read_to_string(&config).unwrap().ends_with("agent_control = false\n"));
+    assert_eq!(daemon.say(&id, "hi").await, StatusCode::FORBIDDEN);
+    let (_, list) = daemon.call(Method::GET, "", json!({})).await;
+    assert_eq!(list, json!({ "on": false, "agents": [] }));
+
+    // If it can't be saved it stays off, or is turned off at least until the next start.
+    std::fs::write(&config, "port = = 1").unwrap();
+    assert_eq!(switch(true).await, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(is_on(), (false, false));
+    std::fs::write(&config, "").unwrap();
+    assert_eq!(switch(true).await, StatusCode::OK);
+    std::fs::write(&config, "port = = 1").unwrap();
+    assert_eq!(switch(false).await, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(is_on(), (false, false));
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "port = = 1");
+}
+
+#[tokio::test]
+async fn an_agent_that_is_starting_does_not_outlive_the_switch() {
+    let daemon = daemon(true, true).await;
+    let (started, ()) = tokio::join!(
+        daemon.call(Method::POST, "", json!({ "folder": daemon.folder.path() })),
+        async {
+            while !daemon.folder.path().join("child").exists() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            daemon.state.agents.switch(false, None).await.unwrap();
+        }
+    );
+    // It may just have been added, but then the switch stopped it.
+    assert!(matches!(started.0, StatusCode::OK | StatusCode::FORBIDDEN), "{started:?}");
+    assert_ends(daemon.child()).await;
+    assert!(lock(&daemon.state.agents.running).agents.is_empty());
+}
+
+#[tokio::test]
 async fn every_route_needs_the_token() {
     let daemon = daemon(true, true).await;
     for (method, path) in [
-        (Method::GET, ""), (Method::POST, ""), (Method::DELETE, "/x"), (Method::GET, "/x/events"),
+        (Method::PUT, "/control"), (Method::GET, ""), (Method::POST, ""), (Method::DELETE, "/x"), (Method::GET, "/x/events"),
         (Method::POST, "/x/messages"), (Method::POST, "/x/cancel"),
         (Method::POST, "/x/permissions/1"), (Method::POST, "/x/questions/1"),
     ] {
