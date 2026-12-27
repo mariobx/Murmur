@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use murmur_core::AppConfig;
 use sha2::{Digest, Sha256};
 
 /// The stored hash, or nothing if no usable token is set. Then every request is refused.
@@ -82,7 +81,11 @@ pub fn local_key(path: &Path) -> io::Result<String> {
 impl AgentToken {
     /// `agent-token.sha256`, next to `config.toml`.
     pub fn default_path() -> PathBuf {
-        AppConfig::default_config_path().with_file_name("agent-token.sha256")
+        // A test that reads the user's own token passes or fails depending on the computer.
+        #[cfg(test)]
+        panic!("tests must use a token file of their own");
+        #[cfg(not(test))]
+        murmur_core::AppConfig::default_config_path().with_file_name("agent-token.sha256")
     }
 
     /// Makes a new random token, stores its hash in `path` and returns the token.
