@@ -516,11 +516,10 @@ async fn only_murmurs_own_page_may_ask() {
 }
 
 #[tokio::test]
-async fn other_machines_are_refused() {
+async fn other_machines_need_the_token() {
     let daemon = daemon(true, true).await;
-    for (peer, expected) in [
+    for (peer, without) in [
         (Some("127.0.0.1:5000"), StatusCode::OK),
-        // Remote peers must present a valid token; without one they get 401.
         (Some("192.168.1.5:5000"), StatusCode::UNAUTHORIZED),
         (None, StatusCode::UNAUTHORIZED),
     ] {
@@ -536,8 +535,10 @@ async fn other_machines_are_refused() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/api/v1/agents", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let answer = daemon.client.get(url).bearer_auth(&daemon.token).send().await.unwrap();
-        assert_eq!(answer.status(), expected, "{peer:?}");
+        let answer = daemon.client.get(&url).send().await.unwrap();
+        assert_eq!(answer.status(), without, "{peer:?}");
+        let answer = daemon.client.get(&url).bearer_auth(&daemon.token).send().await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK, "{peer:?}");
     }
 }
 

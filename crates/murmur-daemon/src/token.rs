@@ -17,7 +17,11 @@ use sha2::{Digest, Sha256};
 
 /// The stored hash, or nothing if no usable token is set. Then every request is refused.
 #[derive(Clone, Default)]
-pub struct AgentToken(Option<String>);
+pub struct AgentToken {
+    hash: Option<String>,
+    /// The file it was read from.
+    path: PathBuf,
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut text, byte| {
@@ -51,29 +55,22 @@ impl AgentToken {
         Ok(token)
     }
 
-    /// Meant to be called once at startup, so that changing the file does not affect a running
-    /// daemon.
     pub fn load(path: &Path) -> Self {
         let stored = std::fs::read_to_string(path).unwrap_or_default();
         let stored = stored.trim();
         let valid = stored.len() == 64 && stored.bytes().all(|b| b.is_ascii_hexdigit());
-        Self(valid.then(|| stored.to_ascii_lowercase()))
+        Self { hash: valid.then(|| stored.to_ascii_lowercase()), path: path.into() }
     }
 
     /// Comparing hashes means the time this takes says nothing useful about the token.
     pub fn matches(&self, token: &str) -> bool {
-        self.0.as_ref().is_some_and(|stored| *stored == hash(token))
+        self.hash.as_ref().is_some_and(|stored| *stored == hash(token))
     }
 
-    /// Re-reads the token hash file from disk before checking, so rotating with
-    /// `murmurd --new-agent-token` takes effect without restarting `murmurd`.
-    pub fn check_hot(&self, path: &Path, headers: &HeaderMap) -> Result<(), Response> {
-        let fresh = Self::load(path);
-        if fresh.0.is_some() {
-            fresh.check(headers)
-        } else {
-            self.check(headers)
-        }
+    /// Reads the file again before checking, so that a new token, or deleting the file, takes
+    /// effect without restarting `murmurd`.
+    pub fn check_hot(&self, headers: &HeaderMap) -> Result<(), Response> {
+        Self::load(&self.path).check(headers)
     }
 
     /// Refuses a request unless it has exactly one `Authorization: Bearer <token>` header and the
@@ -89,7 +86,7 @@ impl AgentToken {
         }) {
             return Ok(());
         }
-        let (status, error) = if self.0.is_some() {
+        let (status, error) = if self.hash.is_some() {
             (StatusCode::UNAUTHORIZED, "agent control needs a valid token")
         } else {
             (
@@ -156,11 +153,19 @@ mod tests {
         let new = AgentToken::create(&path).unwrap();
         assert!(running.matches(&old) && !running.matches(&new));
         assert!(AgentToken::load(&path).matches(&new) && !AgentToken::load(&path).matches(&old));
+
+        let hot = |token: &str| {
+            let headers = HeaderMap::from_iter([(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap())]);
+            running.check_hot(&headers).map_or_else(|refusal| refusal.status(), |()| StatusCode::OK)
+        };
+        assert_eq!((hot(&new), hot(&old)), (StatusCode::OK, StatusCode::UNAUTHORIZED));
         assert!(!std::fs::read_to_string(&path).unwrap().contains(&new));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((hot(&new), hot(&old)), (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN));
     }
 }

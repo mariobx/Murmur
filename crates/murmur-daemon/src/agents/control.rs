@@ -385,11 +385,7 @@ async fn guard(State(state): State<Arc<DaemonState>>, request: Request, next: Ne
         }
         return next.run(request).await;
     }
-    if let Err(refusal) = state
-        .agents
-        .token
-        .check_hot(&AgentToken::default_path(), request.headers())
-    {
+    if let Err(refusal) = state.agents.token.check_hot(request.headers()) {
         return refusal;
     }
     next.run(request).await
