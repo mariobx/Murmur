@@ -358,6 +358,8 @@ pub struct SwarmOrchestratorState {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_sessions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,6 +389,7 @@ impl Default for SwarmOrchestratorState {
         Self {
             name: "Orchestrator".to_string(),
             workspace: None,
+            workspace_path: None,
             active_sessions: Vec::new(),
             goal: None,
             status: "idle".to_string(),

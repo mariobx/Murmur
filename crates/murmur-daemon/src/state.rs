@@ -2195,6 +2195,39 @@ impl DaemonState {
         }
     }
 
+    /// Records the full filesystem workspace path for an orchestrator so the GUI can pre-fill
+    /// folder paths when opening Chat on an active orchestrator core.
+    pub fn note_orchestrator_workspace_path(
+        &self,
+        orchestrator: &str,
+        session_id: Option<&str>,
+        path: &str,
+    ) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || !std::path::Path::new(trimmed).is_absolute() {
+            return;
+        }
+        let now_ms = now_epoch_ms();
+        let mut tracker = self
+            .hive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (orch_key, clean_name, ws) =
+            tracker.resolve_canonical_orch(orchestrator, session_id, now_ms);
+        let entry = tracker
+            .orchestrators
+            .entry(orch_key.clone())
+            .or_insert_with(|| SwarmOrchestratorState {
+                name: clean_name.clone(),
+                workspace: ws.clone(),
+                ..Default::default()
+            });
+        entry.workspace_path = Some(trimmed.to_string());
+        if tracker.orchestrator.name.trim().to_ascii_lowercase() == orch_key {
+            tracker.orchestrator.workspace_path = Some(trimmed.to_string());
+        }
+    }
+
     /// Updates the in-memory Swarm tracker and broadcasts the canonicalized event over `/api/v1/stream`.
     /// Bare phantom MCP-init events suppressed by the tracker are NOT broadcast to the GUI.
     pub fn record_swarm_event(&self, event: SwarmEvent) {

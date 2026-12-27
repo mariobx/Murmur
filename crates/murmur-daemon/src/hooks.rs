@@ -655,6 +655,9 @@ pub async fn antigravity_hook(
     }
 
     let orchestrator = compose_orchestrator_id("Antigravity", workspace.as_deref(), None);
+    if let Some(ref p) = ws_path {
+        state.note_orchestrator_workspace_path(&orchestrator, conv_id.as_deref(), p);
+    }
     let agy_session_key = format!(
         "antigravity:{}",
         conv_id
@@ -995,6 +998,9 @@ fn record_vendor_hook_traces(
         .or_else(|| non_empty_str(payload.get("sessionId")))
         .or_else(|| non_empty_str(payload.get("conversation_id")))
         .or_else(|| non_empty_str(payload.get("conversationId")));
+    if let Some(p) = extract_workspace_path_from_payload(payload) {
+        state.note_orchestrator_workspace_path(&orchestrator, session_id.as_deref(), &p);
+    }
     if let Some(id) = &session_id {
         state.agents.note_hook(id);
     }
@@ -2623,6 +2629,9 @@ fn capture_vendor_shell_task_orb(
     let ws_path = extract_workspace_path_from_payload(payload);
     let workspace = extract_workspace_from_payload(payload);
     let orchestrator = compose_orchestrator_id(harness_name, workspace.as_deref(), None);
+    if let Some(ref p) = ws_path {
+        state.note_orchestrator_workspace_path(&orchestrator, None, p);
+    }
     let agent_id = non_empty_str(payload.get("agent_id"))
         .or_else(|| non_empty_str(payload.get("agentId")))
         .or_else(|| non_empty_str(payload.get("subagent_id")));

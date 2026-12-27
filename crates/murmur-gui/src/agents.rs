@@ -35,7 +35,7 @@ pub enum AgentCommand {
     /// Fetch the saved chats of a folder.
     ListChats { folder: String },
     /// Start an agent, or continue the saved chat with this id.
-    Start { folder: String, chat: Option<String> },
+    Start { folder: String, chat: Option<String>, harness: Option<String> },
     /// Follow this agent's conversation. Only one is followed at a time, because browsers allow
     /// few connections.
     Show(String),
@@ -61,16 +61,30 @@ pub enum Access {
     In,
 }
 
+/// One ACP harness advertised by `GET /api/v1/agents/harnesses`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct HarnessOption {
+    pub id: String,
+    pub name: String,
+    pub vendor: String,
+    pub installed: bool,
+    pub install_hint: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AgentsState {
     /// Counts sign-ins, so that nothing from an earlier one is shown.
     session: u64,
     pub access: Access,
+    /// Whether this session authenticated with a non-empty Bearer token.
+    pub uses_token: bool,
     /// Whether agent control is on.
     pub on: bool,
     /// What it is being switched to.
     pub switching: Option<bool>,
     pub agents: Vec<AgentView>,
+    /// Available ACP harnesses reported by the daemon (installed + all known vendors).
+    pub harnesses: Vec<HarnessOption>,
     pub starting: bool,
     /// The agent that was started last.
     pub started: Option<String>,
@@ -371,7 +385,10 @@ impl Session {
 
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, Failure> {
         let url = format!("{}/api/v1/agents{path}", self.url);
-        let mut request = self.http.request(method, url).bearer_auth(self.token.expose());
+        let mut request = self.http.request(method, url);
+        if !self.token.expose().is_empty() {
+            request = request.bearer_auth(self.token.expose());
+        }
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -393,10 +410,24 @@ impl Session {
         let mut reply = self.call(Method::GET, "", None).await?;
         let listed = serde_json::from_value(reply["agents"].take())
             .map_err(|_| Failure { status: None, error: "this murmurd has no agent control".into() })?;
+        let need_harnesses = self.update(|agents| agents.harnesses.is_empty()).unwrap_or(false);
+        let fetched_harnesses = if need_harnesses {
+            self.call(Method::GET, "/harnesses", None)
+                .await
+                .ok()
+                .and_then(|mut v| serde_json::from_value::<Vec<HarnessOption>>(v["harnesses"].take()).ok())
+        } else {
+            None
+        };
+        let uses_token = !self.token.expose().is_empty();
         self.update(|agents| {
             agents.access = Access::In;
+            agents.uses_token = uses_token;
             agents.on = reply["on"] != false;
             agents.lost = false;
+            if let Some(harnesses) = fetched_harnesses {
+                agents.harnesses = harnesses;
+            }
             agents.update_list(listed);
         });
         Ok(())
@@ -488,9 +519,15 @@ impl Session {
                 });
                 listed
             }
-            AgentCommand::Start { folder, chat } => {
+            AgentCommand::Start { folder, chat, harness } => {
                 self.update(|agents| agents.starting = true);
-                let started = self.call(Method::POST, "", Some(json!({ "folder": folder, "chat": chat }))).await;
+                let started = self
+                    .call(
+                        Method::POST,
+                        "",
+                        Some(json!({ "folder": folder, "chat": chat, "harness": harness })),
+                    )
+                    .await;
                 // The new agent has to be in the list before it can be shown.
                 if started.is_ok() {
                     let _ = self.refresh().await;

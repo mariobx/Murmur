@@ -19,6 +19,10 @@ pub(super) struct ChatState {
     typing_message: bool,
     token: String,
     folder: String,
+    /// Selected ACP harness ID (auto-picked from installed harnesses, never hardcoded to Claude).
+    harness: Option<String>,
+    /// Show all built-in harnesses in the picker, not only installed ones.
+    show_all_harnesses: bool,
     draft: String,
     /// The node the view was last drawn for.
     core: String,
@@ -74,12 +78,136 @@ impl ChatState {
                 return;
             }
         }
-        if self.core != core_key || self.agent.as_ref().is_some_and(|id| !has(id)) {
+        let switched_core = self.core != core_key;
+        if switched_core || self.agent.as_ref().is_some_and(|id| !has(id)) {
             self.core = core_key.to_string();
             let here = agents.iter().find(|a| SwarmGraph::normalize_orch_key(&a.node) == core_key);
             self.show_agent(here.map(|agent| agent.id.clone()));
+            if switched_core {
+                if let Some(folder) = resolve_core_folder(core_key, live) {
+                    self.folder = folder;
+                }
+                if let Some(h) = resolve_core_harness(core_key, &live.agents.harnesses) {
+                    self.harness = Some(h);
+                }
+            }
+        }
+        if self.folder.trim().is_empty()
+            && !self.typing
+            && let Some(folder) = resolve_core_folder(core_key, live)
+        {
+            self.folder = folder;
+        }
+        if self.harness.is_none()
+            && let Some(h) = resolve_core_harness(core_key, &live.agents.harnesses)
+        {
+            self.harness = Some(h);
         }
     }
+}
+
+fn resolve_core_folder(core_key: &str, live: &LiveDataState) -> Option<String> {
+    // 1. Direct full path captured on the matching orchestrator core.
+    let mut ws_basename: Option<&str> = None;
+    for orch in live
+        .swarm_orchestrators
+        .iter()
+        .chain(std::iter::once(&live.swarm_orchestrator))
+    {
+        if SwarmGraph::normalize_orch_key(&orch.name) == core_key {
+            if let Some(p) = orch.workspace_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                return Some(p.to_string());
+            }
+            if ws_basename.is_none() {
+                ws_basename = orch.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            }
+        }
+    }
+    // 2. Full path from a scheduled/external task belonging to this orchestrator.
+    for task in &live.scheduled_tasks {
+        if SwarmGraph::normalize_orch_key(&task.orchestrator) == core_key
+            && let Some(ws) = task.workspace.as_deref().map(str::trim)
+            && (ws.starts_with('/') || ws.get(1..3) == Some(":\\") || ws.get(1..3) == Some(":/"))
+        {
+            return Some(ws.to_string());
+        }
+    }
+    // 3. Running ACP agent on this core.
+    if let Some(agent) = live
+        .agents
+        .agents
+        .iter()
+        .find(|a| SwarmGraph::normalize_orch_key(&a.node) == core_key)
+        && !agent.folder.trim().is_empty()
+    {
+        return Some(agent.folder.clone());
+    }
+    // 4. Desktop fallback from workspace basename (e.g. "Murmur" -> ~/Work/Murmur or cwd).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let parsed = core_key.split_once('·').map(|(_, ws)| ws.trim());
+        let name = ws_basename.or(parsed).filter(|s| !s.is_empty())?;
+        if let Ok(cwd) = std::env::current_dir()
+            && cwd
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        {
+            return Some(cwd.display().to_string());
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let home = std::path::PathBuf::from(home);
+            for base in [home.join("Work"), home.join("Projects"), home.join("code"), home] {
+                if let Ok(entries) = std::fs::read_dir(&base) {
+                    for entry in entries.flatten() {
+                        if entry.path().is_dir()
+                            && entry
+                                .file_name()
+                                .to_str()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                        {
+                            return Some(entry.path().display().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ws_basename;
+    }
+    None
+}
+
+fn resolve_core_harness(
+    core_key: &str,
+    harnesses: &[crate::agents::HarnessOption],
+) -> Option<String> {
+    if harnesses.is_empty() {
+        return None;
+    }
+    let prefix = core_key
+        .split_once('·')
+        .map_or(core_key, |(h, _)| h)
+        .trim()
+        .to_ascii_lowercase();
+    // Prefer an installed harness matching the clicked orchestrator's vendor/name.
+    if let Some(matched) = harnesses.iter().find(|h| {
+        h.installed
+            && (h.id.eq_ignore_ascii_case(&prefix)
+                || h.name.to_ascii_lowercase().contains(&prefix)
+                || (!prefix.is_empty() && prefix.contains(&h.id.to_ascii_lowercase())))
+    }) {
+        return Some(matched.id.clone());
+    }
+    // Otherwise pick the first installed harness in neutral registry order (claude-code is last).
+    harnesses
+        .iter()
+        .find(|h| h.installed)
+        .or_else(|| harnesses.first())
+        .map(|h| h.id.clone())
 }
 
 /// The switch between the node's details and its chat.
@@ -297,6 +425,56 @@ fn draw_start(
             small(11.0),
             TEXT_SECONDARY,
         );
+        if !live.agents.harnesses.is_empty() {
+            ui.space(8.0);
+            let installed_count = live.agents.harnesses.iter().filter(|h| h.installed).count();
+            let total_count = live.agents.harnesses.len();
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
+                eyebrow(ui, "HARNESS", TEXT_MUTED);
+                let toggle_lbl = if chat.show_all_harnesses {
+                    format!("Installed ({installed_count})")
+                } else {
+                    format!("All ({total_count})")
+                };
+                if swarm_compact_pill_btn(ui, &toggle_lbl, 92.0, chat.show_all_harnesses, None) {
+                    chat.show_all_harnesses = !chat.show_all_harnesses;
+                }
+            });
+            ui.space(4.0);
+            let visible: Vec<&crate::agents::HarnessOption> = live
+                .agents
+                .harnesses
+                .iter()
+                .filter(|h| chat.show_all_harnesses || h.installed || installed_count == 0)
+                .collect();
+            for row in visible.chunks(3) {
+                ui.horizontal(|ui| {
+                    ui.spacing = 4.0;
+                    for h in row {
+                        let active = chat.harness.as_deref() == Some(h.id.as_str());
+                        let dot = if h.installed { Some(DOT_OK) } else { Some(DOT_IDLE) };
+                        let pill_w = ((ui.available_width() - 8.0) / row.len() as f32).clamp(68.0, 118.0);
+                        if swarm_compact_pill_btn(ui, &h.name, pill_w, active, dot) {
+                            chat.harness = Some(h.id.clone());
+                        }
+                    }
+                });
+                ui.space(4.0);
+            }
+            if let Some(selected) = chat
+                .harness
+                .as_deref()
+                .and_then(|id| live.agents.harnesses.iter().find(|h| h.id == id))
+                && !selected.installed
+            {
+                ui.styled_text(
+                    &format!("Not installed: {}", selected.install_hint),
+                    small(10.5),
+                    SEMANTIC_AMBER,
+                );
+            }
+        }
         ui.space(8.0);
         let width = ui.available_width();
         #[cfg(not(target_arch = "wasm32"))]
@@ -328,12 +506,18 @@ fn draw_start(
         ui.horizontal(|ui| {
             ui.spacing = 6.0;
             if swarm_hud_button(ui, label, None, 84.0, ready, ready) {
-                *command = Some(AgentCommand::Start { folder: chat.folder.trim().to_string(), chat: None });
+                *command = Some(AgentCommand::Start {
+                    folder: chat.folder.trim().to_string(),
+                    chat: None,
+                    harness: chat.harness.clone(),
+                });
             }
             if swarm_hud_button(ui, "Saved chats", None, 98.0, ready, false) {
                 *command = Some(AgentCommand::ListChats { folder: chat.folder.trim().to_string() });
             }
-            if swarm_hud_button(ui, "Forget token", None, 104.0, true, false) {
+            if live.agents.uses_token
+                && swarm_hud_button(ui, "Forget token", None, 104.0, true, false)
+            {
                 *command = Some(AgentCommand::SignOut);
             }
         });
@@ -368,8 +552,12 @@ fn draw_saved_chats(ui: &mut Ui, chat: &ChatState, live: &LiveDataState, command
                 ui.space(6.0);
                 let ready = !live.agents.starting;
                 if swarm_hud_button(ui, "Continue", None, 80.0, ready, false) {
-                    let (folder, chat) = (folder.to_string(), Some(saved.id.clone()));
-                    *command = Some(AgentCommand::Start { folder, chat });
+                    let (folder, chat_id) = (folder.to_string(), Some(saved.id.clone()));
+                    *command = Some(AgentCommand::Start {
+                        folder,
+                        chat: chat_id,
+                        harness: chat.harness.clone(),
+                    });
                 }
             });
             ui.space(6.0);
@@ -666,7 +854,9 @@ mod tests {
         let chats = SavedChats { folder: "/home/me/site".into(), loading: false, list: vec![saved] };
         screen.live.agents.chats = Some(chats);
         let open = SwarmAction::Agent(AgentCommand::Start {
-            folder: "/home/me/site".into(), chat: Some("old".into()),
+            folder: "/home/me/site".into(),
+            chat: Some("old".into()),
+            harness: None,
         });
         let click_all = |screen: &mut Screen| {
             screen.wait();
