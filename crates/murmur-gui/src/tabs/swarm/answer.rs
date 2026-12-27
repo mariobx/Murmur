@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::agents::{AgentCommand, AgentView, ChatLine};
-use crate::requests::{Choice, Entry, Field, FieldKind, PartKind, Request, answers};
+use crate::requests::{Allowance, Choice, Entry, Field, FieldKind, PartKind, Request, answers};
 
 /// Buttons ignore clicks for this long after a request came or went, because one may have moved
 /// under the pointer.
@@ -58,7 +58,7 @@ pub(super) fn draw_request(
     draw_tinted_card(ui, SEMANTIC_AMBER, |ui| {
         ui.spacing = 5.0;
         match request {
-            Request::Permission { parts, options } => {
+            Request::Permission { parts, options, allowance } => {
                 eyebrow(ui, "ASKS PERMISSION", SEMANTIC_AMBER);
                 for part in parts {
                     let (color, mono) = match part.kind {
@@ -72,8 +72,21 @@ pub(super) fn draw_request(
                     ui.styled_text(&part.text, style, color);
                     ui.space(4.0);
                 }
+                let mut choose = |option, for_agent| {
+                    *command = Some(AgentCommand::Choose { id: agent.clone(), request: id, option, for_agent });
+                };
                 if let Some(option) = draw_choices(ui, options, ready) {
-                    *command = Some(AgentCommand::Choose { id: agent.clone(), request: id, option });
+                    choose(option, false);
+                }
+                let mut approvals = options.iter().filter(|option| option.allows);
+                if let (Some(allowance), Some(option), None) = (allowance, approvals.next(), approvals.next()) {
+                    ui.space(4.0);
+                    ui.styled_text(allowance.warning(), small(10.5), TEXT_MUTED);
+                    ui.space(4.0);
+                    let width = ui.available_width();
+                    if swarm_hud_button(ui, allowance.button(), Some(SEMANTIC_AMBER), width, ready, false) {
+                        choose(Some(option.id.clone()), true);
+                    }
                 }
             }
             Request::Question { message, fields } => {
@@ -107,6 +120,56 @@ pub(super) fn draw_request(
             }
         }
     });
+}
+
+/// Lists what the agent may do without asking, so that the user can take it back.
+pub(super) fn draw_allowed(
+    ui: &mut Ui,
+    agent: &AgentView,
+    open: &mut bool,
+    height: &mut f32,
+    command: &mut Option<AgentCommand>,
+) {
+    const TALLEST: f32 = 190.0;
+    if agent.allowed.is_empty() || agent.ended {
+        return;
+    }
+    // The list would push the start of a request out of view, but not its buttons.
+    *open &= !agent.waiting;
+    let label = format!("Allowed: {}", agent.allowed.len());
+    let style = small(10.5).weight(Weight::Semibold).mono();
+    let width = ui.layout_text(&label, &style).size.x + 32.0;
+    if swarm_compact_pill_btn(ui, &label, width, *open, Some(SEMANTIC_AMBER)) {
+        *open = !*open && !agent.waiting;
+    }
+    ui.space(6.0);
+    if !*open {
+        return;
+    }
+    let shown = height.clamp(40.0, TALLEST);
+    let content = ScrollArea::new().id("swarm_chat_allowed").height(shown).fade(10.0, 10.0).show(ui, |ui| {
+        let top = ui.next_pos();
+        for (id, allowance) in &agent.allowed {
+            draw_recessed_card(ui, |ui| {
+                match allowance {
+                    Allowance::Edits => ui.styled_text("Edits in its folder", small(11.0), TEXT_PRIMARY),
+                    Allowance::WebSearches => ui.styled_text("Web searches", small(11.0), TEXT_PRIMARY),
+                    Allowance::Command(text) => ui.styled_text(text, small(11.0).mono(), TEXT_PRIMARY),
+                };
+                ui.space(4.0);
+                if swarm_hud_button(ui, "Ask again", None, 84.0, true, false) {
+                    *command = Some(AgentCommand::TakeBack { id: agent.id.clone(), allowed: *id });
+                }
+            });
+            ui.space(6.0);
+        }
+        ui.next_pos().y - top.y
+    });
+    if (content - *height).abs() > 0.5 {
+        *height = content;
+        ui.ctx.request_repaint();
+    }
+    ui.space(6.0);
 }
 
 /// Returns the answer that was clicked: an option, or `None` to refuse.

@@ -3,7 +3,8 @@ use murmur_core::{TelemetryCollector, TelemetryStore};
 use super::*;
 
 /// Repeats what it is told. "wait" goes on until it is cancelled, and "run" asks for permission
-/// and repeats the answer. After "run on" it also keeps working until it is cancelled.
+/// and repeats the answer. After "run on" it also keeps working until it is cancelled. "make" is
+/// like "run", but names the tool first, as Claude Code does.
 const ECHO: &str = r#"
 sleep 300 & echo $! > child
 send() { echo "{\"jsonrpc\":\"2.0\",$1}"; }
@@ -25,6 +26,10 @@ while read -r l; do
           '"sessionUpdate":"tool_call_update","status":"completed"'; do
           echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"toolCallId\":\"t1\",\"title\":\"Bash\",$update}}}"
         done
+      fi
+      if [ "$text" = make ]; then
+        send "\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"make\",\"_meta\":{\"claudeCode\":{\"toolName\":\"Bash\"}}}}"
+        text=run
       fi
       if [ "$text" = run ] || [ "$text" = "run on" ]; then
         send "\"id\":77,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"t1\",\"title\":\"make\",\"rawInput\":{\"command\":\"make\"}},\"options\":[{\"optionId\":\"always\",\"name\":\"Always\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"name\":\"Once\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"No\",\"kind\":\"reject_once\"}]}"
@@ -271,6 +276,35 @@ async fn an_agent_has_one_node_that_shows_when_it_needs_you() {
 }
 
 #[tokio::test]
+async fn an_allowed_command_runs_until_it_is_taken_back() {
+    let daemon = daemon(true, true).await;
+    let id = daemon.start().await;
+    let allowed = async || daemon.call(Method::GET, "", Value::Null).await.1["agents"][0]["allowed"].clone();
+    daemon.say(&id, "make").await;
+    let (events, next) = daemon.read(&id, 0, "permission").await;
+    let data = &events.last().unwrap()["data"];
+    let allowance = json!({ "kind": "command", "input": { "command": "make" } });
+    assert_eq!(data["allowance"], allowance);
+    let answer = json!({ "option": "once", "for_agent": true });
+    let path = format!("/{id}/permissions/{}", data["id"]);
+    assert_eq!(daemon.call(Method::POST, &path, answer).await.0, StatusCode::OK);
+    let (_, next) = daemon.read(&id, next, "turn_ended").await;
+    assert_eq!(allowed().await, json!([{ "id": data["id"], "kind": "command", "input": { "command": "make" } }]));
+
+    daemon.say(&id, "make").await;
+    let (events, next) = daemon.read(&id, next, "turn_ended").await;
+    assert!(events.iter().any(|event| event["type"] == "auto_approved"), "{events:?}");
+    assert!(events.iter().all(|event| event["type"] != "permission"));
+
+    let path = format!("/{id}/allowed/{}", data["id"]);
+    assert_eq!(daemon.call(Method::DELETE, &path, Value::Null).await.0, StatusCode::OK);
+    assert_eq!(allowed().await, json!([]));
+    daemon.say(&id, "make").await;
+    daemon.read(&id, next, "permission").await;
+    daemon.state.agents.stop_all().await;
+}
+
+#[tokio::test]
 async fn each_tool_call_is_traced_once() {
     for hooked in [false, true] {
         let daemon = daemon(true, true).await;
@@ -324,6 +358,7 @@ async fn it_is_off_without_the_setting_or_a_token() {
             (Method::POST, ""), (Method::DELETE, "/x"), (Method::GET, "/x/events"), (Method::POST, "/x/messages"),
             (Method::POST, "/x/cancel"),
             (Method::POST, "/x/permissions/1"), (Method::POST, "/x/questions/1"),
+            (Method::DELETE, "/x/allowed/1"),
         ] {
             let (status, _) = daemon.call(method, path, json!({ "folder": "/", "text": "" })).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{setting} {token} {path}");
@@ -399,6 +434,7 @@ async fn every_route_needs_the_token() {
         (Method::PUT, "/control"), (Method::GET, ""), (Method::POST, ""), (Method::DELETE, "/x"), (Method::GET, "/x/events"),
         (Method::POST, "/x/messages"), (Method::POST, "/x/cancel"),
         (Method::POST, "/x/permissions/1"), (Method::POST, "/x/questions/1"),
+        (Method::DELETE, "/x/allowed/1"),
     ] {
         for token in [None, Some("wrong")] {
             let mut request = daemon.client.request(method.clone(), format!("{}{path}", daemon.url));

@@ -188,6 +188,7 @@ impl Entry {
 
     fn describe(&self, id: &str) -> Value {
         let working = self.is_working();
+        let allowed = lock(&self.agent).as_ref().map(Agent::allowed).unwrap_or_default();
         let log = lock(&self.log);
         json!({
             "id": id,
@@ -196,6 +197,7 @@ impl Entry {
             "folder": self.folder,
             "working": working,
             "waiting": log.waiting.values().collect::<Vec<_>>(),
+            "allowed": allowed,
             "ended": log.ended,
         })
     }
@@ -336,6 +338,7 @@ pub fn router(state: &Arc<DaemonState>) -> Router<Arc<DaemonState>> {
         .route("/api/v1/agents/{id}/messages", post(message))
         .route("/api/v1/agents/{id}/cancel", post(cancel))
         .route("/api/v1/agents/{id}/permissions/{request}", post(answer_permission))
+        .route("/api/v1/agents/{id}/allowed/{allowed}", delete(take_back))
         .route("/api/v1/agents/{id}/questions/{request}", post(answer_question))
         .route_layer(axum::middleware::from_fn_with_state(Arc::clone(state), check_on))
         // These also answer while agent control is off.
@@ -471,14 +474,27 @@ async fn cancel(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -
 struct PermissionAnswer {
     /// The id of one of the request's options, or null to refuse.
     option: Option<String>,
+    /// Also allow what the request offered for the rest of the conversation.
+    #[serde(default)]
+    for_agent: bool,
 }
 
 async fn answer_permission(
     State(state): State<Arc<DaemonState>>,
     Path((id, request)): Path<(String, u64)>,
-    Json(PermissionAnswer { option }): Json<PermissionAnswer>,
+    Json(PermissionAnswer { option, for_agent }): Json<PermissionAnswer>,
 ) -> Response {
-    tell(&state, &id, |agent| agent.answer_permission(request, option))
+    tell(&state, &id, |agent| agent.answer_permission(request, option, for_agent))
+}
+
+async fn take_back(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, allowed)): Path<(String, u64)>,
+) -> Response {
+    tell(&state, &id, |agent| {
+        agent.take_back(allowed);
+        Ok(())
+    })
 }
 
 #[derive(Deserialize)]
