@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use murmur_core::list_secret_env_keys;
 use serde::Serialize;
+use serde_json::json;
 
 use crate::cli_bridge::find_in_path;
 
@@ -29,14 +30,6 @@ pub struct HarnessSpec {
 
 pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
     HarnessSpec {
-        id: "poe",
-        name: "Poe",
-        vendor: "Poe",
-        adapter_bins: &["poe-acp", "poe"],
-        args: &["acp"],
-        install_hint: "Install a Poe ACP adapter or set custom_acp_command in config.toml",
-    },
-    HarnessSpec {
         id: "codex",
         name: "Codex CLI",
         vendor: "OpenAI",
@@ -49,7 +42,7 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         name: "Gemini CLI",
         vendor: "Google",
         adapter_bins: &["gemini"],
-        args: &["--experimental-acp"],
+        args: &["--acp"],
         install_hint: "npm install -g @google/gemini-cli",
     },
     HarnessSpec {
@@ -64,7 +57,7 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         id: "cursor",
         name: "Cursor Agent",
         vendor: "Cursor",
-        adapter_bins: &["cursor-agent", "cursor"],
+        adapter_bins: &["cursor-agent"],
         args: &["acp"],
         install_hint: "Install Cursor CLI",
     },
@@ -72,25 +65,25 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         id: "kimi",
         name: "Kimi Code",
         vendor: "Moonshot",
-        adapter_bins: &["kimi-acp", "kimi"],
+        adapter_bins: &["kimi"],
         args: &["acp"],
-        install_hint: "Install Kimi Code CLI",
+        install_hint: "npm install -g @moonshot-ai/kimi-code",
     },
     HarnessSpec {
         id: "deepseek",
         name: "DeepSeek CLI",
         vendor: "DeepSeek",
-        adapter_bins: &["deepseek-acp", "deepseek"],
-        args: &["acp"],
-        install_hint: "Install DeepSeek ACP adapter",
+        adapter_bins: &["deepseek-acp"],
+        args: &[],
+        install_hint: "npm install -g deepseek-acp",
     },
     HarnessSpec {
         id: "minimax",
         name: "MiniMax CLI",
         vendor: "MiniMax",
-        adapter_bins: &["minimax-acp", "minimax"],
+        adapter_bins: &["mcode"],
         args: &["acp"],
-        install_hint: "Install MiniMax ACP adapter",
+        install_hint: "npm install -g @minimax-ai/code",
     },
     HarnessSpec {
         id: "qwen-code",
@@ -104,23 +97,23 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         id: "glm",
         name: "GLM / Z.ai",
         vendor: "Zhipu",
-        adapter_bins: &["glm-acp", "glm"],
-        args: &["acp"],
-        install_hint: "Install GLM ACP adapter",
+        adapter_bins: &["glm-acp-agent"],
+        args: &[],
+        install_hint: "npm install -g glm-acp-agent",
     },
     HarnessSpec {
         id: "grok",
         name: "Grok CLI",
         vendor: "xAI",
-        adapter_bins: &["grok-acp", "grok"],
-        args: &["acp"],
-        install_hint: "Install Grok ACP adapter",
+        adapter_bins: &["grok"],
+        args: &["agent", "stdio"],
+        install_hint: "npm install -g @xai-official/grok",
     },
     HarnessSpec {
         id: "mistral",
         name: "Mistral Vibe",
         vendor: "Mistral",
-        adapter_bins: &["vibe-acp", "vibe"],
+        adapter_bins: &["vibe-acp"],
         args: &[],
         install_hint: "Install Mistral Vibe CLI",
     },
@@ -131,6 +124,16 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         adapter_bins: &["opencode"],
         args: &["acp"],
         install_hint: "npm install -g opencode-ai",
+    },
+    // Poe has no ACP agent of its own. OpenCode can sign in to Poe and use its models.
+    // It comes after OpenCode, so having OpenCode does not make Poe the default.
+    HarnessSpec {
+        id: "poe",
+        name: "Poe",
+        vendor: "Poe",
+        adapter_bins: &["opencode"],
+        args: &["acp"],
+        install_hint: "npm install -g opencode-ai, then run opencode auth login and choose Poe",
     },
     HarnessSpec {
         id: "hermes",
@@ -152,41 +155,41 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         id: "aider",
         name: "Aider",
         vendor: "Aider",
-        adapter_bins: &["aider-acp", "aider"],
-        args: &["acp"],
+        adapter_bins: &["aider-acp"],
+        args: &[],
         install_hint: "Install Aider ACP adapter",
     },
     HarnessSpec {
         id: "cline",
         name: "Cline",
         vendor: "Cline",
-        adapter_bins: &["cline-acp", "cline"],
-        args: &["acp"],
-        install_hint: "Install Cline ACP adapter",
+        adapter_bins: &["cline"],
+        args: &["--acp"],
+        install_hint: "npm install -g cline",
     },
     HarnessSpec {
         id: "roo",
         name: "Roo Code",
         vendor: "Roo",
-        adapter_bins: &["roo-acp", "roo"],
-        args: &["acp"],
+        adapter_bins: &["roo-acp"],
+        args: &[],
         install_hint: "Install Roo Code ACP adapter",
     },
     HarnessSpec {
         id: "amp",
         name: "Amp",
         vendor: "Sourcegraph",
-        adapter_bins: &["amp-acp", "amp"],
-        args: &["acp"],
-        install_hint: "Install Amp CLI",
+        adapter_bins: &["amp-acp"],
+        args: &[],
+        install_hint: "npm install -g amp-acp",
     },
     HarnessSpec {
         id: "droid",
         name: "Droid",
         vendor: "Factory",
-        adapter_bins: &["droid-acp", "droid"],
-        args: &["acp"],
-        install_hint: "Install Factory Droid CLI",
+        adapter_bins: &["droid"],
+        args: &["exec", "--output-format", "acp"],
+        install_hint: "npm install -g droid",
     },
     HarnessSpec {
         id: "auggie",
@@ -213,6 +216,30 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         install_hint: "npm install -g @agentclientprotocol/claude-agent-acp",
     },
 ];
+
+/// Settings for OpenCode, which runs commands without asking unless it is told to ask.
+///
+/// They win over the user's and the project's settings. An agent's own rules win over the general
+/// ones, so the built-in agents get them too. Versions 1 and 2 of OpenCode both read this form.
+fn opencode_config(only_poe: bool) -> String {
+    let ask = json!({
+        "*": "ask",
+        "read": { "*": "allow", "*.env": "ask", "*.env.*": "ask" },
+        "glob": "allow",
+        "grep": "allow",
+        "list": "allow",
+        "todowrite": "allow",
+        "question": "allow",
+    });
+    let mut config = json!({
+        "permission": ask,
+        "agent": { "build": { "permission": ask }, "plan": { "permission": ask } },
+    });
+    if only_poe {
+        config["enabled_providers"] = json!(["poe"]);
+    }
+    config.to_string()
+}
 
 pub fn list_harnesses(custom_cmd: Option<&str>) -> Vec<HarnessInfo> {
     list_harnesses_with(custom_cmd, find_in_path)
@@ -310,10 +337,10 @@ fn build_launch_with(
                 .find(|s| s.id == id)
                 .ok_or_else(|| format!("unknown harness id: {id}"))?;
 
-            let (bin_name, program) = spec
+            let program = spec
                 .adapter_bins
                 .iter()
-                .find_map(|bin| find(bin).map(|p| (*bin, p)))
+                .find_map(|bin| find(bin))
                 .ok_or_else(|| {
                     format!(
                         "harness '{}' is not installed. {}",
@@ -321,18 +348,20 @@ fn build_launch_with(
                     )
                 })?;
 
-            let mut args: Vec<String> = spec.args.iter().map(|s| (*s).to_string()).collect();
-            if bin_name.ends_with("-acp") {
-                args.retain(|a| a != "acp");
-            }
-
+            let args = spec.args.iter().map(|s| (*s).to_string()).collect();
+            let env = match spec.id {
+                "opencode" | "poe" => {
+                    vec![("OPENCODE_CONFIG_CONTENT".into(), opencode_config(spec.id == "poe"))]
+                }
+                _ => Vec::new(),
+            };
             let env_remove = list_secret_env_keys(secrets_env);
 
             Ok(Launch {
                 name: spec.name,
                 program,
                 args,
-                env: Vec::new(),
+                env,
                 env_remove,
                 session_meta: Default::default(),
                 ask_mode: None,
@@ -402,5 +431,74 @@ mod tests {
             assert_eq!(launch.program, Path::new("bin").join("codex-acp"));
             assert!(launch.args.is_empty());
         }
+    }
+
+    fn any(bin: &str) -> Option<PathBuf> {
+        Some(Path::new("bin").join(bin))
+    }
+
+    fn opencode_only(bin: &str) -> Option<PathBuf> {
+        (bin == "opencode").then(|| Path::new("bin").join(bin))
+    }
+
+    /// Programs that share a vendor's name but do not speak ACP the way Murmur starts them.
+    fn lookalikes_only(bin: &str) -> Option<PathBuf> {
+        ["cursor", "vibe", "amp", "deepseek", "minimax", "glm", "aider", "roo", "codex", "poe"]
+            .contains(&bin)
+            .then(|| Path::new("bin").join(bin))
+    }
+
+    #[test]
+    fn vendors_start_with_their_documented_command() {
+        for (id, command) in [
+            ("codex", "codex-acp"),
+            ("gemini-cli", "gemini --acp"),
+            ("antigravity", "agy acp"),
+            ("cursor", "cursor-agent acp"),
+            ("kimi", "kimi acp"),
+            ("deepseek", "deepseek-acp"),
+            ("minimax", "mcode acp"),
+            ("qwen-code", "qwen --acp"),
+            ("glm", "glm-acp-agent"),
+            ("grok", "grok agent stdio"),
+            ("mistral", "vibe-acp"),
+            ("opencode", "opencode acp"),
+            ("poe", "opencode acp"),
+            ("hermes", "hermes acp"),
+            ("goose", "goose acp"),
+            ("cline", "cline --acp"),
+            ("amp", "amp-acp"),
+            ("droid", "droid exec --output-format acp"),
+            ("auggie", "auggie --acp"),
+            ("kiro", "kiro-cli acp"),
+        ] {
+            let launch = build_launch_with(Some(id), None, Path::new(""), any).unwrap();
+            let mut words = command.split(' ');
+            assert_eq!(launch.program, Path::new("bin").join(words.next().unwrap()), "{id}");
+            assert_eq!(launch.args, words.collect::<Vec<_>>(), "{id}");
+        }
+    }
+
+    #[test]
+    fn similar_programs_do_not_count_as_installed() {
+        let found = list_harnesses_with(None, lookalikes_only);
+        assert!(found.iter().all(|h| !h.installed), "{found:?}");
+    }
+
+    #[test]
+    fn opencode_and_poe_ask_first() {
+        for (id, only_poe) in [("opencode", false), ("poe", true)] {
+            let launch = build_launch_with(Some(id), None, Path::new(""), opencode_only).unwrap();
+            let [(name, value)] = &launch.env[..] else { panic!("{:?}", launch.env) };
+            assert_eq!(name, "OPENCODE_CONFIG_CONTENT");
+            let config: serde_json::Value = serde_json::from_str(value).unwrap();
+            for rules in [&config, &config["agent"]["build"], &config["agent"]["plan"]] {
+                assert_eq!(rules["permission"]["*"], "ask");
+                assert!(rules["permission"].get("bash").is_none());
+            }
+            assert_eq!(config.get("enabled_providers").is_some(), only_poe);
+        }
+        let default = build_launch_with(None, None, Path::new(""), opencode_only).unwrap();
+        assert_eq!(default.name, "OpenCode");
     }
 }
