@@ -46,6 +46,7 @@ impl Fixture {
 #[derive(Clone, Copy)]
 enum Action {
     Discover,
+    Project,
     Read,
     ReadLegacy,
     Focused,
@@ -114,7 +115,7 @@ async fn serve(listener: &UnixListener, cwd: &Path, action: Action) {
     }})).await;
 
     match action {
-        Action::Discover | Action::WrongProject => {}
+        Action::Discover | Action::Project | Action::WrongProject => {}
         Action::Read | Action::ReadLegacy | Action::Focused => {
             let queue = receive(&mut ws, "thread/queue/list").await;
             assert_eq!(queue["params"], json!({"threadId":"open","limit":64}));
@@ -333,4 +334,14 @@ fn transcript_bounds_keep_recent_messages_and_whole_unicode_characters() {
     assert_eq!(queued.len(), 64);
     assert_eq!(queued[0], format!("0{}", "é".repeat(8191)));
     assert!(queued[63].starts_with("63"));
+}
+
+#[tokio::test]
+async fn a_tool_after_restart_uses_the_loaded_project_without_fetching_turns() {
+    let fixture = Fixture::new();
+    let (result, ()) = tokio::join!(
+        project(&fixture.socket, "open"),
+        serve(&fixture.listener, &fixture.project, Action::Project),
+    );
+    assert_eq!(result, Some(("open".into(), fixture.project.clone())));
 }

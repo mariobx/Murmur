@@ -42,6 +42,8 @@ pub mod harnesses;
 mod report;
 mod vendor_live;
 mod live;
+#[cfg(unix)]
+pub(crate) use live::codex_project;
 mod antigravity;
 mod claude_live;
 mod claude_messages;

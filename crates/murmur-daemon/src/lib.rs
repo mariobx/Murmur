@@ -44,7 +44,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/hooks/antigravity", post(hooks::antigravity_hook))
         .route("/api/v1/hooks/claude-code", post(hooks::claude_code_hook))
         .route("/api/v1/hooks/kimi", post(hooks::kimi_hook))
-        .route("/api/v1/hooks/codex", post(hooks::codex_hook))
+        .route("/api/v1/hooks/codex", post(hooks::codex_endpoint))
         .route("/api/v1/hooks/cursor", post(hooks::cursor_hook))
         .route("/api/v1/hooks/hermes", post(hooks::hermes_hook))
         .route("/api/v1/hooks/generic", post(hooks::generic_hook))

@@ -16,6 +16,19 @@ struct Project {
 pub(crate) struct CodexProjects(VecDeque<Project>);
 
 impl CodexProjects {
+    #[cfg(unix)]
+    pub(super) fn known(&self, id: &str) -> bool {
+        self.0.iter().any(|p| p.id == id)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn restore(&mut self, session: &str, root: String, project: &Path) {
+        let Some(path) = project.to_str() else { return };
+        if self.known(session) || !project.is_absolute() { return; }
+        if !self.known(&root) { self.remember(root.clone(), path, None); }
+        if root != session { self.remember(session.into(), path, Some(root)); }
+    }
+
     fn remember(&mut self, id: String, path: &str, parent: Option<String>) {
         self.0.retain(|p| p.id != id);
         if self.0.len() >= 256 {
@@ -83,6 +96,20 @@ impl CodexProjects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_tool_events_reuse_thread_metadata_without_rebinding_known_chats() {
+        let mut projects = CodexProjects::default();
+        projects.restore("child", "main".into(), Path::new("/project"));
+        projects.restore("main", "main".into(), Path::new("/checkout"));
+        for id in ["main", "child"] {
+            let mut hook = json!({"session_id":id, "hook_event_name":"PreToolUse", "cwd":"/checkout"});
+            projects.scope(&mut hook);
+            assert_eq!(hook["workspacePaths"], json!(["/project"]));
+            assert_eq!(hook["session_id"], "main");
+        }
+    }
 
     #[test]
     fn independent_sessions_same_basename_and_known_children() {

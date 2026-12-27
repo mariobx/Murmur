@@ -1228,6 +1228,28 @@ pub async fn kimi_hook(
     (StatusCode::OK, Json(json!({})))
 }
 
+/// Check a missing binding once, only for local hooks while agent control is enabled.
+/// An explicit session start or prompt already supplies the project.
+pub(crate) async fn codex_endpoint(
+    State(state): State<Arc<DaemonState>>,
+    delegate: Delegation,
+    _peer: crate::api::OptionalPeerAddr,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    #[cfg(unix)]
+    if _peer.is_loopback() && delegate.id().is_none() && state.agents.is_on()
+        && let Some(id) = payload["session_id"].as_str().filter(|id| id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+        && !matches!(payload_event_name(&payload).to_ascii_lowercase().as_str(),
+            "sessionstart" | "userpromptsubmit" | "beforesubmitprompt" | "sessionend")
+        && state.codex_projects.lock().is_ok_and(|cache| !cache.known(id))
+        && let Some((root, project)) = crate::agents::codex_project(id).await
+        && let Ok(mut cache) = state.codex_projects.lock()
+    {
+        cache.restore(id, root, &project);
+    }
+    codex_hook(State(state), delegate, Json(payload)).await
+}
+
 /// `POST /api/v1/hooks/codex`
 pub async fn codex_hook(
     State(state): State<Arc<DaemonState>>,

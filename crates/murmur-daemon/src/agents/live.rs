@@ -244,9 +244,7 @@ mod codex {
         lines
     }
 
-    pub(super) async fn query(req: &Request, path: &Path) -> Result<Value, String> {
-        let server = instance(path)?;
-        if req.id.is_some() && req.instance.as_ref() != Some(&server) { return Err(STALE.into()); }
+    async fn connect(path: &Path, server: &str) -> Result<(Socket, Vec<String>), String> {
         let socket = UnixStream::connect(path).await.map_err(|_| DOWN)?;
         if instance(path)? != server { return Err(STALE.into()); }
         let (mut ws, _) = client_async("ws://localhost/", socket).await.map_err(|_| DOWN)?;
@@ -256,8 +254,39 @@ mod codex {
         let list = rpc(&mut ws, "thread/loaded/list", json!({"limit":128})).await?;
         if list["nextCursor"].is_string() { return Err("Too many open chats. Choose in Codex.".into()); }
         let ids = list["data"].as_array().ok_or(DOWN)?;
+        Ok((ws, ids.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
+    }
+
+    /// Recover an already-open session after a daemon restart, when the first
+    /// hook may be from a tool running in another checkout. No turn data.
+    pub(super) async fn project(path: &Path, session: &str) -> Option<(String, PathBuf)> {
+        let server = instance(path).ok()?;
+        let (mut ws, ids) = connect(path, &server).await.ok()?;
+        let mut id = session.to_string();
+        for _ in 0..8 {
+            if !ids.contains(&id) { return None; }
+            let result = rpc(&mut ws, "thread/read", json!({"threadId":id,"includeTurns":false})).await.ok()?;
+            let thread = &result["thread"];
+            if thread["id"] != id { return None; }
+            if let Some(parent) = thread["parentThreadId"].as_str() {
+                id = parent.to_string();
+                continue;
+            }
+            let path_cwd = Path::new(thread["cwd"].as_str()?);
+            if !path_cwd.is_absolute() { return None; }
+            let folder = path_cwd.canonicalize().ok()?;
+            if instance(path).ok()? != server || !matches(thread, &id, &folder) { return None; }
+            return Some((id, folder));
+        }
+        None
+    }
+
+    pub(super) async fn query(req: &Request, path: &Path) -> Result<Value, String> {
+        let server = instance(path)?;
+        if req.id.is_some() && req.instance.as_ref() != Some(&server) { return Err(STALE.into()); }
+        let (mut ws, ids) = connect(path, &server).await?;
         let mut threads = Vec::new();
-        for id in ids.iter().filter_map(Value::as_str) {
+        for id in ids.iter().map(String::as_str) {
             if (req.focused || req.text.is_some()) && req.id.as_deref() != Some(id) { continue; }
             let data = rpc(&mut ws, "thread/read", json!({"threadId":id,"includeTurns":false})).await?;
             let thread = &data["thread"];
@@ -302,4 +331,10 @@ mod codex {
         result["lines"] = json!(lines(&turns));
         Ok(result)
     }
+}
+
+#[cfg(unix)]
+pub(crate) async fn codex_project(id: &str) -> Option<(String, PathBuf)> {
+    let path = codex::socket().ok()?;
+    tokio::time::timeout(Duration::from_millis(250), codex::project(&path, id)).await.ok()?
 }
