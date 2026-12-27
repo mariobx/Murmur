@@ -12,6 +12,13 @@ use serde_json::Value;
 const UNAVAILABLE: &str = "Thisbe is unavailable for this project.";
 const MAX_FILE: u64 = 16 * 1024;
 
+// Both sides admit the same v1 fields. Never propagate arbitrary transport metadata.
+pub(crate) const CHAT_FIELDS: &[&str] = &[
+    "model", "messages", "tools", "tool_choice", "response_format", "temperature", "top_p",
+    "max_tokens", "max_completion_tokens", "stop", "seed", "stream", "stream_options",
+    "no_think", "chat_template_kwargs", "frequency_penalty", "presence_penalty",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PeerModel {
     pub id: String,
@@ -226,7 +233,7 @@ impl Local {
             .await.ok().flatten();
         let code = error.as_ref().and_then(|v| v["error"]["code"].as_str());
         match code {
-            Some(known @ ("project_unknown" | "project_off" | "model_off" | "secret_found"
+            Some(known @ ("not_supported" | "project_unknown" | "project_off" | "model_off" | "secret_found"
                 | "owner_busy" | "limit_reached" | "outside_hours" | "offline" | "paused" | "unavailable")) =>
                 Err(format!("Thisbe declined the request ({known}).")),
             _ => Err(UNAVAILABLE.into()),
@@ -235,7 +242,7 @@ impl Local {
 }
 
 fn request_body(model: &str, payload: &Value) -> Result<Value, String> {
-    let mut body = serde_json::json!({ "model": model });
+    let mut body = serde_json::json!({});
     let messages = payload["messages"].as_array().ok_or("Thisbe requires messages.")?;
     for message in messages {
         let content = &message["content"];
@@ -245,21 +252,25 @@ fn request_body(model: &str, payload: &Value) -> Result<Value, String> {
             return Err("Thisbe v1 supports text only.".into());
         }
     }
-    for key in [
-        "messages", "tools", "tool_choice", "response_format", "temperature", "top_p", "max_tokens",
-        "max_completion_tokens", "stop", "seed", "stream", "stream_options", "no_think", "chat_template_kwargs",
-    ] {
+    for &key in CHAT_FIELDS {
         if let Some(value) = payload.get(key) {
             body[key] = value.clone();
         }
     }
+    body["model"] = Value::from(model);
     Ok(body)
 }
 
 pub(crate) async fn models(folder: &Path) -> Vec<PeerModel> {
     let Some(path) = discovery_path() else { return Vec::new() };
-    let Some(local) = Local::open(folder, path).await else { return Vec::new() };
-    local.models().await.unwrap_or_default()
+    let Some(local) = Local::open(folder, path.clone()).await else { return Vec::new() };
+    if let Some(models) = local.models().await {
+        return models;
+    }
+    // Thisbe may have restarted between reading models.json and the GET.
+    // Refresh only discovery. Never replay a chat after an uncertain POST.
+    let Some(fresh) = Local::open(folder, path).await else { return Vec::new() };
+    fresh.models().await.unwrap_or_default()
 }
 
 pub(crate) async fn send(folder: &Path, target: &PeerModel, payload: &Value, automatic: bool) -> Result<Response, String> {
@@ -332,6 +343,13 @@ mod tests {
         assert!(response_label(&headers, "x-thisbe-project").is_none());
         let image = json!({"messages":[{"content":[{"type":"image_url"}]}]});
         assert!(request_body("machine/ok", &image).is_err());
+        let message = json!({"model":"wrong", "messages":[{"role":"user","content":"Test"}],
+            "presence_penalty":0.4,"frequency_penalty":0.7,"extra":"omit"});
+        let forwarded = request_body("bare", &message).unwrap();
+        assert_eq!(forwarded["model"], "bare");
+        assert_eq!(forwarded["frequency_penalty"], 0.7);
+        assert_eq!(forwarded["presence_penalty"], 0.4);
+        assert!(forwarded.get("extra").is_none());
     }
 
     #[tokio::test]

@@ -101,11 +101,7 @@ pub(super) fn own_backend(
 
 fn private_payload(raw: &[u8]) -> Option<serde_json::Map<String, Value>> {
     let mut body: serde_json::Map<String, Value> = serde_json::from_slice(raw).ok()?;
-    body.retain(|key, _| matches!(key.as_str(),
-        "model" | "messages" | "tools" | "tool_choice" | "response_format" | "temperature"
-        | "top_p" | "max_tokens" | "max_completion_tokens" | "stop" | "seed" | "stream"
-        | "stream_options" | "no_think" | "chat_template_kwargs"
-    ));
+    body.retain(|key, _| crate::thisbe::CHAT_FIELDS.contains(&key.as_str()));
     body.get("model")?.as_str()?;
     let messages = body.get("messages")?.as_array()?;
     if messages.is_empty() || body.get("stream").is_some_and(|v| !v.is_boolean()) {
@@ -331,11 +327,14 @@ mod tests {
                 {"role":"assistant","content":null,"tool_calls":[]},
                 {"role":"tool","content":"result"}
             ],
+            "frequency_penalty":0.3, "presence_penalty":0.5,
             "stream":true, "api_key":"not-for-model", "metadata":{"id":"trace"}, "user":"someone"
         });
         let parse = |value: &Value| private_payload(&serde_json::to_vec(value).unwrap());
         let accepted = parse(&req).unwrap();
-        assert_eq!(accepted.len(), 3);
+        assert_eq!(accepted.len(), 5);
+        assert_eq!(accepted["frequency_penalty"], 0.3);
+        assert_eq!(accepted["presence_penalty"], 0.5);
         assert_eq!(accepted["messages"], req["messages"]);
         for bad in [json!({}), json!({"role":"user","content":[{"type":"image_url"}]}),
                     json!({"role":"user","content":"text","audio":{}})] {
