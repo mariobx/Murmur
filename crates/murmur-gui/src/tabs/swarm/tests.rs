@@ -811,6 +811,10 @@ use super::*;
             ("TRIAGE", SEMANTIC_AMBER, true)
         );
         assert_eq!(
+            orchestrator_status_presentation("waiting", 0, SwarmMode::Live, false),
+            ("NEEDS YOU", SEMANTIC_AMBER, true)
+        );
+        assert_eq!(
             orchestrator_status_presentation("error", 0, SwarmMode::Live, false),
             ("ERROR", DOT_BAD, true)
         );

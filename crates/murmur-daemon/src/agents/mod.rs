@@ -32,6 +32,7 @@ use tokio::time::timeout;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 pub mod control;
+mod report;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +48,8 @@ const CLAUDE_ASK: [&str; 9] = [
 /// How to start one kind of agent.
 #[derive(Debug, Clone, Default)]
 pub struct Launch {
+    /// The agent's name, as its hooks report it.
+    name: &'static str,
     program: PathBuf,
     args: Vec<String>,
     env: Vec<(String, String)>,
@@ -75,6 +78,7 @@ impl Launch {
             } },
         } });
         Self {
+            name: "Claude Code",
             program: adapter,
             args: Vec::new(),
             env: vec![("CLAUDE_CODE_EXECUTABLE".into(), claude.display().to_string())],
@@ -295,7 +299,10 @@ impl Agent {
         if self.shared.in_turn.swap(true, Ordering::SeqCst) {
             return Err("the agent is still working".into());
         }
-        self.orders.send(Order::Prompt(text.into())).map_err(|_| "the agent has stopped".into())
+        let text = text.into();
+        // Before the order, so that the answer comes after it.
+        self.shared.emit(AgentEvent::User(text.clone()));
+        self.orders.send(Order::Prompt(text)).map_err(|_| "the agent has stopped".into())
     }
 
     pub fn is_working(&self) -> bool {
