@@ -283,7 +283,7 @@ pub(super) fn draw_all_conduits(
                 let pos = cubic_bezier(w.p0_screen, p1_s, p2_s, w.p3_screen, pt.t);
                 let edge_fade = (pt.t.min(1.0 - pt.t) * 9.0).clamp(0.18, 1.0) * w.alpha;
                 let pulse = 1.0 + 0.14 * (time * 6.5 + pt.phase_offset).sin();
-                let pr = pt.size * pulse * zoom.clamp(0.55, 1.45);
+                let pr = pt.size * pulse * zoom.clamp(0.74, 1.45);
 
                 let action = if w.phase.is_terminal() {
                     base_col
@@ -302,9 +302,9 @@ pub(super) fn draw_all_conduits(
                 let amount = if w.phase.is_terminal() {
                     0.06
                 } else if seed.is_multiple_of(3) {
-                    0.84
+                    0.14
                 } else {
-                    0.44
+                    1.0
                 };
                 let p_col = w.brand.action_ink(action, seed, amount);
 
@@ -326,8 +326,8 @@ pub(super) fn draw_all_conduits(
                         next,
                         pr * (0.20 + fade * 0.68),
                         p_col
-                            .lerp(Color::WHITE, 0.45 * fade)
-                            .alpha(0.74 * fade * edge_fade),
+                            .lerp(Color::WHITE, 0.09 * fade)
+                            .alpha(0.94 * fade * edge_fade),
                     );
                     prev = next;
                 }
@@ -341,7 +341,7 @@ pub(super) fn draw_all_conduits(
                 p.fill(
                     Rect::from_center_size(pos, Vec2::splat(pr * 1.45)),
                     Corner::Capsule,
-                    p_col.lerp(Color::WHITE, 0.54).alpha(0.98 * edge_fade),
+                    p_col.lerp(Color::WHITE, 0.18).alpha(0.98 * edge_fade),
                 );
             }
         }
@@ -391,7 +391,7 @@ pub(super) fn draw_spark_tethers(
 
         let hot = (1.0 - sp.cooldown_elapsed / 1.4).clamp(0.0, 1.0);
         let brand = graph.anchor_brand(&sp.anchor);
-        let pin = sp.kind.ink(brand, sp.order_idx, 0.78);
+        let pin = sp.kind.ink(brand, sp.order_idx, 1.0);
         let ink = sp.kind.label_ink(brand);
         let mut prev = p0;
         for i in 1..=12 {
@@ -415,10 +415,10 @@ pub(super) fn draw_spark_tethers(
                         let t = (age * 1.45 - i as f32 * 0.15).clamp(0.0, 1.0);
                         let t = if sp.kind == SparkKind::Read { 1.0 - t } else { t };
                         let at = cubic_bezier(p0, p1, p2, p3, t);
-                        let size = (4.8 - i as f32) * z;
+                        let size = (4.8 - i as f32) * z.max(0.72);
                         let dot = sp.kind.particle_ink(brand, sp.order_idx, i);
                         p.fill(Rect::from_center_size(at, Vec2::splat(size)), Corner::Capsule,
-                            dot.lerp(Color::WHITE, 0.26).alpha(alpha * (PI * t).sin().max(0.0)));
+                            dot.alpha(alpha * (PI * t).sin().max(0.0)));
                     }
                 }
                 SparkKind::Skill | SparkKind::Compact | SparkKind::Permission
@@ -436,8 +436,8 @@ pub(super) fn draw_spark_tethers(
                             _ => ((5.0 + age * (28.0 - i as f32 * 8.0)) * z, 0.0, TAU),
                         };
                         let ring = sp.kind.particle_ink(brand, sp.order_idx, i);
-                        p.arc(p0, radius, (1.6 * z).max(0.8), start, start + arc,
-                            ring.alpha(alpha * hot), ring.lerp(Color::WHITE, 0.38).alpha(alpha * hot));
+                        p.arc(p0, radius, (1.6 * z).max(1.2), start, start + arc,
+                            ring.alpha(alpha * hot), ring.alpha(alpha * hot * 0.78));
                     }
                 }
                 SparkKind::Tool => {}
@@ -448,7 +448,7 @@ pub(super) fn draw_spark_tethers(
         p.fill(
             Rect::from_center_size(p0, Vec2::splat(pin_r * 2.0)),
             Corner::Capsule,
-            pin.lerp(Color::WHITE, 0.20 + hot * 0.22).alpha(0.90 * alpha),
+            pin.alpha((0.88 + hot * 0.12) * alpha),
         );
     }
 }
@@ -706,12 +706,12 @@ pub(super) fn draw_flint_particles(
             (2.2 * z * fade).max(0.8),
             0.0,
             TAU,
-            fl.color.lerp(Color::WHITE, 0.45).alpha(0.75 * fade),
+            fl.color.alpha(0.85 * fade),
             fl.color.alpha(0.55 * fade),
         );
         // Incandescent 4-point flint strike glint
         let arm = (11.0 * (1.0 - t * 0.55)) * z;
-        let glint = fl.color.lerp(Color::WHITE, 0.72).alpha(0.95 * fade);
+        let glint = fl.color.alpha(0.95 * fade);
         p.line(sc - vec2(arm, 0.0), sc + vec2(arm, 0.0), (1.8 * z).max(1.0), glint);
         p.line(sc - vec2(0.0, arm), sc + vec2(0.0, arm), (1.8 * z).max(1.0), glint);
         p.shadow(
@@ -723,49 +723,28 @@ pub(super) fn draw_flint_particles(
         p.fill(
             Rect::from_center_size(sc, Vec2::splat((6.5 * fade * z).max(2.0))),
             Corner::Capsule,
-            Color::WHITE.alpha(0.98 * fade),
+            fl.color.alpha(0.98 * fade),
         );
     }
 
-    // 2. Incandescent velocity-streaked flint-and-steel embers (white-gold -> orange -> crimson)
+    // 2. Heat changes intensity, never the color chosen when the ember was born.
     for fp in &graph.flint_particles {
         let heat = (1.0 - fp.age / fp.lifetime.max(0.01)).clamp(0.0, 1.0);
         if heat <= 0.02 {
             continue;
         }
         let head = camera.world_to_screen(fp.pos, viewport_center);
-        // Stretch streak along velocity vector so fast sparks look like authentic flying hot metal
-        let tail_world = fp.pos - fp.vel * 0.044;
-        let tail = camera.world_to_screen(tail_world, viewport_center);
-        let ember_col = if heat > 0.72 {
-            let k = (heat - 0.72) / 0.28;
-            Color::hex(0xFDE047).lerp(Color::hex(0xFFFBEB), k)
-        } else if heat > 0.34 {
-            let k = (heat - 0.34) / 0.38;
-            Color::hex(0xF97316).lerp(Color::hex(0xFDE047), k)
-        } else {
-            let k = heat / 0.34;
-            Color::hex(0xDC2626).lerp(Color::hex(0xF97316), k)
-        };
-        let col = ember_col.lerp(fp.accent, 0.88);
-        let w = (fp.size * z * (0.45 + 0.55 * heat)).clamp(0.9, 4.2);
-
-        // Soft warm outer bloom streak
-        p.line(tail, head, w * 2.5, col.alpha(0.28 * heat));
-        // Razor-crisp molten core streak
-        p.line(
-            tail.lerp(head, 0.22),
-            head,
-            w,
-            col.lerp(Color::WHITE, heat * 0.35)
-                .alpha(0.95 * heat),
-        );
-        // White-hot leading spark tip
+        // Keep the head on its trajectory. A screen-space minimum makes the
+        // tail legible even when the camera fits a large fleet into the view.
+        let tail = head - fp.vel * (0.048 * z.max(0.84));
+        let w = (fp.size * z.max(0.72) * (0.45 + 0.55 * heat)).clamp(1.45, 4.2);
+        p.line(tail, head, w * 2.5, fp.accent.alpha(0.30 * heat));
+        p.line(tail.lerp(head, 0.14), head, w, fp.accent.alpha(heat));
         if heat > 0.35 {
             p.fill(
-                Rect::from_center_size(head, Vec2::splat((w * 1.15).max(1.6))),
+                Rect::from_center_size(head, Vec2::splat((w * 1.22).max(2.0))),
                 Corner::Capsule,
-                fp.accent.lerp(Color::WHITE, 0.76).alpha(0.96 * heat),
+                fp.accent.alpha(heat),
             );
         }
     }
@@ -1132,6 +1111,11 @@ pub(super) fn draw_center_core(
                 },
                 border_col,
             );
+            if motion && !permission && response <= 0.0 && core_brand.vendor_color().is_some()
+                && let Some(&(t, _)) = graph.core_pulses.get(core_key)
+            {
+                brand_ink::draw_core_trace(&mut p, core_rect, (42.0 * z).clamp(16.0, 56.0), t, core_brand, core_rim_col);
+            }
             if permission || response > 0.0 {
                 let notch = Rect::from_center_size(vec2(c.x, core_rect.min.y),
                     vec2((25.0 + 14.0 * response) * z, (4.0 * z).max(2.0)));
@@ -1535,7 +1519,8 @@ pub(super) fn draw_endpoint_pods(
             .max_by_key(|r| r.last_activity).or(run);
         let source_id = source.map_or(&pod.primary_run_id, |r| &r.request_id);
         let sweep = graph.wire_anims.get(source_id).map(|a| a.sweep).unwrap_or_default();
-        let motion = !ui.ctx.theme.reduce_motion && !phase.is_terminal() && !thermal_warn;
+        let motion = !ui.ctx.theme.reduce_motion && !phase.is_terminal() && !thermal_warn
+            && source.is_some_and(|r| !r.phase.is_terminal());
         let entry_port = wires
             .iter()
             .find(|w| &w.request_id == source_id)
@@ -2114,7 +2099,7 @@ pub(super) fn draw_subagent_petals(
         let wire = wires.iter().find(|w| w.is_ring2 && w.request_id == petal.request_id);
         let phase_col = phase_primary_color(phase, accent);
         let motion = !ui.ctx.theme.reduce_motion && !phase.is_terminal();
-        let petal_brand = wire.map_or(EndpointBrand::Generic, |w| w.brand);
+        let petal_brand = wire.map(|w| w.brand).or_else(|| run.map(|r| r.brand)).unwrap_or(EndpointBrand::Generic);
         let parent_col = wire.map_or(phase_col, |w| w.node_color);
         let petal_accent = route_ink(petal_brand, petal.order_idx, phase, parent_col, phase_col);
 
@@ -2471,7 +2456,7 @@ pub(super) fn draw_tool_sparks(
         let is_hovered = matches!(&state.hovered, HitTarget::Spark(id) if id == &sp.id);
         let brand = graph.anchor_brand(&sp.anchor);
         let col = sp.kind.label_ink(brand);
-        let dot = sp.kind.ink(brand, sp.order_idx, 0.78);
+        let dot = sp.kind.ink(brand, sp.order_idx, 1.0);
         let lay = ui.layout_text(&sp.label, &st);
 
         let mut mat = pill_mat;

@@ -2453,6 +2453,12 @@ pub fn show_swarm_fullscreen(
             &wires,
         );
 
+        // Keep the impact on the rim, behind the command labels and task controls.
+        if !ui.ctx.theme.reduce_motion && (!graph.flint_particles.is_empty() || !graph.flint_flashes.is_empty()) {
+            let mut p = ui.ctx.painter(ui.layer, clip);
+            draw_flint_particles(&mut p, graph, state.camera, viewport_center);
+        }
+
         draw_tool_sparks(
             ui,
             clip,
@@ -2470,12 +2476,6 @@ pub fn show_swarm_fullscreen(
             viewport_center,
             clip,
         );
-
-        // Pass 4E: Real Flint-and-Steel Ballistic Spark Bursts & Hot Impact Flashes on Core/Pod rims!
-        if !graph.flint_particles.is_empty() || !graph.flint_flashes.is_empty() {
-            let mut p = ui.ctx.painter(ui.layer, clip);
-            draw_flint_particles(&mut p, graph, state.camera, viewport_center);
-        }
 
         // Pass 5: Clickable mid-wire glass pills
         draw_wire_pills(

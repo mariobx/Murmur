@@ -10,6 +10,16 @@ impl SparkKind {
             Self::Permission => 0.28,
             _ => 1.0,
         };
+        if amount >= 1.0 && limit == 1.0 && let Some(primary) = brand.vendor_color() {
+            return match brand {
+                EndpointBrand::Antigravity | EndpointBrand::Gemini | EndpointBrand::Model(BrandIconKey::Gemma) => {
+                    GOOGLE_WAVE_COLORS[(seed % 4) as usize]
+                }
+                EndpointBrand::OpenAi if seed % 2 == 1 => Color::hex(0xA1A1A1),
+                _ if seed % 2 == 1 => brand.highlight_color(primary),
+                _ => primary,
+            };
+        }
         brand.action_ink(self.accent_color(), seed, amount.min(limit))
     }
 
@@ -17,10 +27,28 @@ impl SparkKind {
         self.ink(brand, self as u64, 0.32)
     }
 
+    fn fan_size(self) -> u64 {
+        if self == Self::Tool { 22 } else { 7 }
+    }
+
     pub(super) fn particle_ink(self, brand: EndpointBrand, seed: u64, index: u64) -> Color {
-        // One vendor highlight per trio. Birth order stays fixed as particles move and split.
-        let highlight = index % 3 == seed % 3;
-        self.ink(brand, seed.wrapping_add(index), if highlight { 0.88 } else { 0.17 })
+        // Rotate the fan and pick one streak from each sector. Random sampling alone
+        // can miss an entire vendor color on the smaller seven-ember strikes.
+        let count = self.fan_size();
+        let highlights = (count * 3 + 2) / 5;
+        let mixed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let slot = (index % count + (mixed >> 32) % count) % count;
+        let sector = slot * highlights / count;
+        let first = (sector * count).div_ceil(highlights);
+        let last = ((sector + 1) * count).div_ceil(highlights) - 1;
+        let chosen = if (mixed >> sector) & 1 == 0 { first } else { last };
+        if slot == chosen {
+            // Consecutive palette indices guarantee one full Google cycle. The
+            // approval and verification caps in ink() still take precedence.
+            self.ink(brand, seed.wrapping_add(sector), 1.0)
+        } else {
+            self.ink(brand, seed.wrapping_add(index), 0.17)
+        }
     }
 }
 
@@ -1026,7 +1054,7 @@ impl SwarmGraph {
             pos: strike_pos,
             age: 0.0,
             duration: 0.24,
-            color: kind.ink(brand, seed, 0.42),
+            color: kind.ink(brand, seed, 1.0),
         });
         if self.flint_flashes.len() > 16 {
             let excess = self.flint_flashes.len() - 16;
@@ -1034,7 +1062,7 @@ impl SwarmGraph {
         }
 
         // Fan the streaks along the strike normal.
-        let count = if kind == SparkKind::Tool { 22 } else { 7 };
+        let count = kind.fan_size();
         let mut h = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
         let mut next_unit = || -> f32 {
             h ^= h >> 12;
@@ -3905,7 +3933,7 @@ mod spark_ink_tests {
         assert_ne!(colors, burst("claude"));
         let base = SparkKind::Tool.accent_color();
         // Tool gold has little blue. A white or graphite highlight has much more.
-        assert_eq!(colors.iter().filter(|c| c.b > 0.5).count(), 8);
+        assert_eq!(colors.iter().filter(|c| c.b > 0.5).count(), 13);
         assert!(colors.iter().all(|c| *c != base));
         assert!(burst("unknown").iter().all(|color| *color == base));
     }
@@ -3918,5 +3946,68 @@ mod spark_ink_tests {
             assert!(fail.r > fail.g && fail.r > fail.b);
             assert!(pass.g > pass.r && pass.g > pass.b);
         }
+    }
+
+    #[test]
+    fn every_regular_spark_fan_has_all_google_colors_in_varied_positions() {
+        for kind in [SparkKind::Tool, SparkKind::Read, SparkKind::Write, SparkKind::Mcp,
+            SparkKind::Skill, SparkKind::Compact]
+        {
+            let (count, expected) = if kind == SparkKind::Tool { (22, 13) } else { (7, 4) };
+            let mut positions = HashSet::new();
+            for seed in (0..32).chain([u64::MAX]) {
+                for brand in [EndpointBrand::Gemini, EndpointBrand::Antigravity,
+                    EndpointBrand::Model(BrandIconKey::Gemma)]
+                {
+                    let fan: Vec<_> = (0..count).map(|i| kind.particle_ink(brand, seed, i)).collect();
+                    assert!(GOOGLE_WAVE_COLORS.iter().all(|c| fan.contains(c)));
+                    let marked: Vec<_> = fan.iter().enumerate()
+                        .filter_map(|(i, c)| GOOGLE_WAVE_COLORS.contains(c).then_some(i))
+                        .collect();
+                    assert_eq!(marked.len(), expected);
+                    positions.insert(marked);
+                }
+            }
+            assert!(positions.len() >= 8);
+        }
+    }
+
+    #[test]
+    fn spark_fans_keep_both_vendor_tones_and_permission_amber() {
+        for brand in [EndpointBrand::OpenAi, EndpointBrand::Kimi, EndpointBrand::Anthropic,
+            EndpointBrand::DeepSeek, EndpointBrand::Nous, EndpointBrand::OpenRouter,
+            EndpointBrand::Mistral, EndpointBrand::Xai, EndpointBrand::Copilot,
+            EndpointBrand::Model(BrandIconKey::Qwen)]
+        {
+            let primary = brand.vendor_color().unwrap();
+            let secondary = if brand == EndpointBrand::OpenAi {
+                Color::hex(0xA1A1A1)
+            } else {
+                brand.highlight_color(primary)
+            };
+            for seed in [0, 1, 247, u64::MAX] {
+                let fan: Vec<_> = (0..7).map(|i| SparkKind::Read.particle_ink(brand, seed, i)).collect();
+                assert!(fan.contains(&primary) && fan.contains(&secondary), "{brand:?}");
+                assert_eq!(fan.iter().filter(|&&c| c == primary || c == secondary).count(), 4);
+                for index in 0..7 {
+                    let c = SparkKind::Permission.particle_ink(brand, seed, index);
+                    assert!(c.r > c.g && c.g > c.b, "{brand:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spark_splits_inherit_the_exact_vendor_streak() {
+        let mut graph = SwarmGraph::default();
+        graph.emit_flint_burst(&SparkAnchor::Core("agy".into()), vec2(200.0, 0.0), SparkKind::Read, 7);
+        assert_eq!(graph.flint_particles.len(), 7);
+        graph.flint_particles.retain(|p| p.accent == GOOGLE_WAVE_COLORS[0]);
+        assert_eq!(graph.flint_particles.len(), 1);
+        graph.flint_particles[0].lifetime = 0.8;
+        graph.flint_particles[0].age = 0.36;
+        graph.tick(0.016, 0.0, 1.0, None, &HitTarget::Background, &mut None, &mut None);
+        assert_eq!(graph.flint_particles.len(), 3);
+        assert!(graph.flint_particles.iter().all(|p| p.accent == GOOGLE_WAVE_COLORS[0]));
     }
 }

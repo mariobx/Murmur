@@ -141,6 +141,152 @@ mod tests {
     }
 }
 
+/// Arc length on one quadrant, mirrored for the other three. Phase zero
+/// starts at top center, clockwise. A straight edge and a corner have the
+/// same speed in screen pixels, even on a wide worker card.
+struct Rim {
+    center: Vec2,
+    flat: Vec2,
+    r: f32,
+    quarter: f32,
+}
+
+impl Rim {
+    fn new(rect: Rect, radius: f32) -> Self {
+        let half = rect.size() * 0.5;
+        let r = radius.min(half.x.min(half.y));
+        let flat = half - Vec2::splat(r);
+        Self {
+            center: rect.center(),
+            flat,
+            r,
+            quarter: flat.x + flat.y + r * FRAC_PI_2,
+        }
+    }
+
+    fn entry_turn(&self, entry: Vec2) -> f32 {
+        let size = (self.flat + Vec2::splat(self.r)) * 2.0;
+        let d = rounded_rect_rim_port(self.center, size, self.r, entry).0 - self.center;
+        let x = d.x.abs();
+        let y = d.y.abs();
+        let arc = if x <= self.flat.x {
+            x
+        } else if y <= self.flat.y {
+            self.quarter - y
+        } else {
+            self.flat.x + self.r * (x - self.flat.x).atan2(y - self.flat.y)
+        };
+        let q = arc / self.quarter;
+        let half = if d.y > 0.0 { 2.0 - q } else { q };
+        if d.x < 0.0 {
+            1.0 - half * 0.25
+        } else {
+            half * 0.25
+        }
+    }
+
+    fn point(&self, turn: f32) -> Vec2 {
+        let phase = turn.rem_euclid(1.0) * 4.0;
+        let q = phase % 2.0;
+        let s = q.min(2.0 - q) * self.quarter;
+        let (x, y) = if s <= self.flat.x {
+            (s, self.flat.y + self.r)
+        } else if s >= self.quarter - self.flat.y {
+            (self.flat.x + self.r, self.quarter - s)
+        } else {
+            let (sin, cos) = ((s - self.flat.x) / self.r).sin_cos();
+            (self.flat.x + self.r * sin, self.flat.y + self.r * cos)
+        };
+        self.center
+            + vec2(
+                if phase < 2.0 { x } else { -x },
+                if phase < 1.0 || phase >= 3.0 { -y } else { y },
+            )
+    }
+}
+
+fn rim_palette(brand: EndpointBrand, base: Color) -> [Color; 4] {
+    match brand {
+        EndpointBrand::Antigravity
+        | EndpointBrand::Gemini
+        | EndpointBrand::Model(BrandIconKey::Gemma) => GOOGLE_WAVE_COLORS,
+        EndpointBrand::OpenAi => [
+            Color::WHITE,
+            Color::hex(0x939DA8),
+            Color::hex(0xE1E6EC),
+            Color::hex(0x66727F),
+        ],
+        _ => {
+            let ink = brand.vendor_color().unwrap_or(base);
+            let light = brand.highlight_color(ink);
+            [ink, light, light, ink]
+        }
+    }
+}
+
+/// One pair of counterbalanced tips. The four colors travel with the tips
+/// rather than cross-fading the whole card through an average of the palette.
+fn trace_rim(
+    p: &mut Painter<'_>,
+    rim: &Rim,
+    turn: f32,
+    light: f32,
+    scale: f32,
+    palette: [Color; 4],
+) -> (Vec2, Vec2) {
+    const SEGMENTS: usize = 24;
+    const LENGTH: f32 = 0.355;
+    let width = (3.1 * scale).clamp(2.15, 4.0);
+    let opposite = |point: Vec2| rim.center * 2.0 - point;
+    let mut prev = rim.point(turn - LENGTH);
+    for step in 1..=SEGMENTS {
+        let t = step as f32 / SEGMENTS as f32;
+        let next = rim.point(turn - LENGTH * (1.0 - t));
+        let strength = (1.0 - (1.0 - t).powi(3)) * light;
+        let blend = ((t - 0.38) / 0.14).clamp(0.0, 1.0);
+        let w = width * (0.55 + 0.45 * t);
+        for (from, to, i) in [(prev, next, 0), (opposite(prev), opposite(next), 2)] {
+            let ink = palette[i + 1].lerp(palette[i], blend);
+            p.line(from, to, w * 2.65, ink.alpha(0.22 * strength));
+            p.line(from, to, w, ink.alpha(0.98 * strength));
+        }
+        prev = next;
+    }
+    for (point, ink) in [(prev, palette[0]), (opposite(prev), palette[2])] {
+        let tip = Rect::from_center_size(point, Vec2::splat(width * 1.85));
+        p.shadow(tip, Corner::Capsule, width * 3.2, ink.alpha(0.85 * light));
+        p.fill(tip, Corner::Capsule, ink.alpha(light));
+        p.fill(
+            tip.shrink(width * 0.49),
+            Corner::Capsule,
+            ink.lerp(Color::WHITE, 0.74).alpha(light),
+        );
+    }
+    (prev, opposite(prev))
+}
+
+/// A new dispatch or tool pulse drives the orchestrator border once. This
+/// shares the pulse clock and cannot keep an idle core moving.
+pub(super) fn draw_core_trace(
+    p: &mut Painter<'_>,
+    rect: Rect,
+    radius: f32,
+    t: f32,
+    brand: EndpointBrand,
+    base: Color,
+) {
+    let light = (1.0 - t * t).clamp(0.0, 1.0);
+    let rim = Rim::new(rect, radius);
+    trace_rim(
+        p,
+        &rim,
+        t * 0.50,
+        light,
+        rect.height() / 190.0,
+        rim_palette(brand, base),
+    );
+}
+
 /// Distance still to travel, in turns. No clock or estimated TPS can start a sweep.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct OutputSweep {
@@ -152,7 +298,7 @@ impl OutputSweep {
     pub(super) fn push(&mut self, bytes: usize) {
         if bytes > 0 {
             // Keep the first few characters perceptible, but bound catch-up after a large paste.
-            self.pending = (self.pending + bytes as f32 / 480.0).clamp(0.024, 0.24);
+            self.pending = (self.pending + bytes as f32 / 340.0).clamp(0.095, 0.24);
         }
     }
 
@@ -192,38 +338,18 @@ impl OutputSweep {
             return;
         }
         let center = rect.center();
-        let d = entry - center;
-        let angle = d.y.atan2(d.x) + self.turns * TAU;
-        let intensity = (self.pending / 0.036).min(1.0);
+        let rim = Rim::new(rect, radius);
+        let intensity = (self.pending / 0.012).min(1.0);
         let scale = (rect.height() / 120.0).clamp(0.55, 1.65);
-        let hue = |turn: f32| {
-            let pos = turn.rem_euclid(1.0) * 4.0;
-            let band = pos as u64;
-            let at = |idx: u64| {
-                if brand.vendor_color().is_none() {
-                    base.lerp(Color::WHITE, if idx.is_multiple_of(2) { 0.6 } else { 0.18 })
-                } else {
-                    brand.action_ink(base, idx, 0.82)
-                }
-            };
-            at(band).lerp(at(band + 1), pos.fract())
-        };
-        let rim = |a: f32| {
-            let (sin, cos) = a.sin_cos();
-            rounded_rect_rim_port(center, rect.size(), radius, center + vec2(cos, sin)).0
-        };
-        let mut prev = rim(angle - 1.45);
-        for i in 1..=22 {
-            let t = i as f32 / 22.0;
-            let next = rim(angle - 1.45 + t * 1.60);
-            let col = hue(self.turns - (1.0 - t) * 0.25);
-            let alpha = (t * t * 1.4).min((1.0 - t) * 10.0) * intensity;
-            p.line(prev, next, 6.0 * scale, col.alpha(0.20 * alpha));
-            p.line(prev, next, 2.1 * scale, col.alpha(0.92 * alpha));
-            prev = next;
-        }
-        let head = rim(angle);
-        let tail = rim(angle + PI * 0.85);
+        let palette = rim_palette(brand, base);
+        let (head, tail) = trace_rim(
+            p,
+            &rim,
+            rim.entry_turn(entry) + self.turns,
+            intensity,
+            scale,
+            palette,
+        );
         let mut prev = head;
         for i in 1..=16 {
             let t = i as f32 / 16.0;
@@ -234,7 +360,7 @@ impl OutputSweep {
                 tail,
                 t,
             );
-            let ink = hue(self.turns + t * 0.35);
+            let ink = palette[0].lerp(palette[2], t);
             let fade = intensity * (1.0 - t);
             let width = (t * PI).sin() * scale;
             p.line(prev, next, 13.0 * width + 0.5, ink.alpha(0.052 * fade));
@@ -262,4 +388,37 @@ fn output_motion_is_bounded_and_settles_after_each_burst() {
     let stopped = large.phase();
     assert!(!large.tick(0.5));
     assert_eq!(large.phase(), stopped);
+}
+
+#[test]
+fn opposite_tips_follow_the_actual_port_at_every_zoom() {
+    for zoom in [0.4, 0.68, 1.0, 1.65] {
+        for (size, r) in [(POD_SIZE, 16.0), (PETAL_SIZE, 13.0), (CORE_SIZE, 42.0)] {
+            let rect = Rect::from_center_size(vec2(567., 432.), size * zoom);
+            let radius = (r * zoom).max(8.0);
+            let rim = Rim::new(rect, radius);
+            for step in 0..144 {
+                let (sin, cos) = (TAU * step as f32 / 144.0).sin_cos();
+                let port = rect.center() + vec2(cos, sin) * 230.;
+                let start = rim.entry_turn(port);
+                let edge = rounded_rect_rim_port(rect.center(), rect.size(), radius, port).0;
+                assert!((rim.point(start) - edge).length() < 0.1);
+                assert!((rim.point(start + 0.5) + edge - rect.center() * 2.).length() < 0.1);
+                let ds = (rim.point(start + 0.001) - rim.point(start)).length();
+                assert!((ds - rim.quarter * 0.004).abs() < 0.012);
+            }
+        }
+    }
+}
+
+#[test]
+fn trails_keep_four_google_hues_and_local_hardware_colors() {
+    let action = Color::hex(0x00B785);
+    for brand in [EndpointBrand::Gemini, EndpointBrand::Antigravity] {
+        assert_eq!(rim_palette(brand, action), GOOGLE_WAVE_COLORS);
+    }
+    assert_eq!(rim_palette(EndpointBrand::LocalGpu, action)[0], action);
+    let mono = rim_palette(EndpointBrand::OpenAi, action);
+    assert_eq!(mono[0], Color::WHITE);
+    assert!(mono[0].luma() - mono[3].luma() > 0.35);
 }
