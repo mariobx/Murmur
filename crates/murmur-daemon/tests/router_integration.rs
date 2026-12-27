@@ -6347,6 +6347,186 @@ esac
     assert!(err && result["error"].as_str().unwrap().contains("timed out"), "{result}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_project_accounts() {
+    use murmur_core::AgentAccount;
+    use std::os::unix::fs::PermissionsExt;
+
+    // The child has its own registry, vendor binaries, and dummy ambient overrides.
+    // No process-wide environment changes can affect other parallel tests.
+    const CHILD: &str = "MURMUR_ACCOUNT_TEST_HOME";
+    let Some(home) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let fake = r#"#!/bin/sh
+set -eu
+echo started >> "$HOME/launches"
+case "${0##*/}" in
+    codex)
+        [ -z "${OPENAI_API_KEY+x}${CODEX_API_KEY+x}" ] || exit 77
+        read -r name < "$CODEX_HOME/fixture"
+        printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$name"
+        echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}' ;;
+    claude)
+        [ -z "${ANTHROPIC_API_KEY+x}${ANTHROPIC_AUTH_TOKEN+x}${CLAUDE_CODE_OAUTH_TOKEN+x}" ] || exit 78
+        read -r name < "$CLAUDE_CONFIG_DIR/fixture"
+        printf '{"type":"result","result":"%s","usage":{"input_tokens":1,"output_tokens":1}}\n' "$name" ;;
+esac
+"#;
+        for bin in ["codex", "claude"] {
+            let path = home.join(bin);
+            fs::write(&path, fake).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mcp_project_accounts", "--nocapture"])
+            .current_dir(&home)
+            .env_clear()
+            .env("PATH", &home)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env(CHILD, &home)
+            .env("CODEX_HOME", home.join("wrong"))
+            .env("CLAUDE_CONFIG_DIR", home.join("wrong"))
+            .env("OPENAI_API_KEY", "fixture")
+            .env("CODEX_API_KEY", "fixture")
+            .env("ANTHROPIC_API_KEY", "fixture")
+            .env("ANTHROPIC_AUTH_TOKEN", "fixture")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "fixture")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let home = std::path::PathBuf::from(home);
+    let workspace = home.join("one/project");
+    let other = home.join("two/project");
+    let profiles = home.join("private profiles");
+    for (vendor, name, project) in [
+        ("codex", "lead", &workspace),
+        ("codex", "writer", &workspace),
+        ("codex", "tester", &workspace),
+        ("claude", "reviewer", &workspace),
+        ("codex", "elsewhere", &other),
+    ] {
+        let profile = profiles.join(name);
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(project).unwrap();
+        fs::write(profile.join("fixture"), format!("{name}\n")).unwrap();
+        AgentAccount {
+            vendor: vendor.into(),
+            name: name.into(),
+            home: profile,
+            project: project.clone(),
+        }
+        .save()
+        .unwrap();
+    }
+    let state = build_test_daemon(
+        closed_local_url(),
+        closed_local_url(),
+        closed_local_url(),
+        home.join("secrets.env"),
+    );
+    let app = |ip: [u8; 4]| {
+        let peer = std::net::SocketAddr::from((ip, 40_001));
+        build_router(Arc::clone(&state)).layer(axum::Extension(axum::extract::ConnectInfo(peer)))
+    };
+    let (local, _local_handle) = spawn_axum(app([127, 0, 0, 1])).await;
+    let (remote, _remote_handle) = spawn_axum(app([192, 168, 1, 50])).await;
+    let client = reqwest::Client::new();
+    let run = async |url: &str, tool: &str, args: Value| {
+        let (status, body) = call_mcp_tool(&client, url, None, tool, args).await;
+        assert_eq!(status, StatusCode::OK);
+        let result = &body["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        (result["isError"] == true, serde_json::from_str::<Value>(text).unwrap_or(json!(text)))
+    };
+    for compact in [true, false] {
+        let args = json!({"workspace": workspace, "caller_account": "lead", "compact": compact});
+        let (err, fleet) = run(&local, "list_fleet", args.clone()).await;
+        assert!(!err, "{fleet}");
+        let accounts = fleet["project_accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 3, "{accounts:?}");
+        for (name, vendor) in [("writer", "codex"), ("tester", "codex"), ("reviewer", "claude")] {
+            assert!(accounts.iter().any(|a| {
+                a["name"] == name && a["vendor"] == vendor && a["model"] == format!("{vendor}-cli/default")
+            }), "{accounts:?}");
+        }
+        assert!(!fleet.to_string().contains(profiles.to_str().unwrap()));
+        let (_, remote_fleet) = run(&remote, "list_fleet", args).await;
+        assert!(!remote_fleet.to_string().contains("reviewer"), "{remote_fleet}");
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-murmur-caller-account", "lead".parse().unwrap());
+    headers.insert("x-murmur-caller-vendor", "codex".parse().unwrap());
+    let encoded = percent_encoding::percent_encode(workspace.as_os_str().as_encoded_bytes(),
+        percent_encoding::NON_ALPHANUMERIC).to_string();
+    headers.insert("x-murmur-caller-project", encoded.parse().unwrap());
+    let bound = reqwest::Client::builder().default_headers(headers).build().unwrap();
+    let (_, response) = call_mcp_tool(&bound, &local, None, "list_fleet", json!({})).await;
+    let bound_fleet: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let choices = bound_fleet["project_accounts"].as_array().unwrap();
+    assert_eq!(choices.len(), 3);
+    assert!(choices.iter().all(|a| a["name"] != "lead"));
+    for request in [
+        json!({"model":"codex-cli/default","account":"lead","caller_account":"writer","prompt":"Self"}),
+        json!({"model":"codex-cli/default","account":"elsewhere","workspace":other,"prompt":"Other"}),
+    ] {
+        let (_, response) = call_mcp_tool(&bound, &local, None, "delegate", request).await;
+        assert_eq!(response["result"]["isError"], true);
+    }
+
+    // A rejected profile must never launch the vendor's default account.
+    let writer = json!({"model":"codex-cli/default", "prompt":"Write", "account":"writer"});
+    for (url, mut task) in [
+        (&local, json!({"account":"writer"})),
+        (&local, json!({"workspace":workspace, "account":"missing"})),
+        (&local, json!({"workspace":workspace, "account":"lead", "caller_account":"lead"})),
+        (&local, json!({"workspace":workspace, "account":"reviewer"})),
+        (&local, json!({"workspace":other, "account":"writer"})),
+        (&remote, json!({"workspace":workspace, "account":"writer"})),
+    ] {
+        task["model"] = writer["model"].clone();
+        task["prompt"] = writer["prompt"].clone();
+        let (err, result) = run(url, "delegate", task.clone()).await;
+        assert!(err, "{task} unexpectedly succeeded: {result}");
+    }
+    let (err, result) = run(&local, "delegate_parallel", json!({
+        "workspace": workspace, "caller_account": "lead",
+        "tasks": [{"model":"codex-cli/default", "prompt":"Test", "account":"lead"}]
+    })).await;
+    assert!(err, "{result}");
+    assert!(!home.join("launches").exists(), "a rejected account launched a CLI");
+
+    let (err, batch) = run(&local, "delegate_parallel", json!({
+        "workspace": workspace, "caller_account": "lead", "tasks": [
+            {"model":"codex-cli/default", "account":"tester", "prompt":"Test"},
+            writer
+        ]
+    })).await;
+    assert!(!err, "{batch}");
+    assert_eq!(batch["results"][0]["content"], "tester", "{batch}");
+    assert_eq!(batch["results"][1]["content"], "writer", "{batch}");
+    let (err, reply) = run(&local, "delegate", json!({
+        "workspace": workspace, "caller_account":"lead",
+        "model": "claude-cli/sonnet", "account":"reviewer", "prompt":"Review"
+    })).await;
+    assert!(!err, "{reply}");
+    assert_eq!(reply["content"], "reviewer", "{reply}");
+
+    // Revocation must apply to the next request without restarting the daemon.
+    AgentAccount::resolve(&workspace, "codex", "writer").unwrap().remove().unwrap();
+    let mut revoked = writer;
+    revoked["workspace"] = json!(workspace);
+    let (err, reply) = run(&local, "delegate", revoked).await;
+    assert!(err, "{reply}");
+    assert_eq!(fs::read_to_string(home.join("launches")).unwrap().lines().count(), 3);
+}
+
 #[tokio::test]
 async fn delegate_parallel_keeps_named_accounts_separate_on_the_same_endpoint_and_model() {
     let dir = tempfile::tempdir().expect("tmp");
@@ -7037,3 +7217,9 @@ async fn vendor_hooks_persist_hierarchical_traces_and_link_proxied_llm_calls() {
         "Claude Code trace must include Bash TOOL span: {cc_tree:?}"
     );
 }
+
+#[path = "router_integration/private.rs"]
+mod private;
+
+#[path = "router_integration/borrow.rs"]
+mod borrow;

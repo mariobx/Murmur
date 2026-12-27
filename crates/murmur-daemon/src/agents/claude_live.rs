@@ -28,18 +28,26 @@ const STATUSES: [&str; 4] = ["unknown", "idle", "busy", "waiting"];
 /// `idle`, `busy`, `waiting` (for the user) or `unknown`. A chat that several processes have open
 /// is listed once, with its most urgent status.
 pub(crate) async fn discover(folder: &Path) -> Result<Vec<Value>, String> {
-    let claude = find_in_path("claude").ok_or("Claude Code is not installed")?;
-    discover_with(&claude, folder, LIMIT).await
+    discover_for(folder, None).await
 }
 
-async fn discover_with(claude: &Path, folder: &Path, limit: Duration) -> Result<Vec<Value>, String> {
+pub(super) async fn discover_for(
+    folder: &Path, account: Option<&murmur_core::AgentAccount>,
+) -> Result<Vec<Value>, String> {
+    let claude = find_in_path("claude").ok_or("Claude Code is not installed")?;
+    discover_with(&claude, folder, LIMIT, account).await
+}
+
+async fn discover_with(
+    claude: &Path, folder: &Path, limit: Duration, account: Option<&murmur_core::AgentAccount>,
+) -> Result<Vec<Value>, String> {
     if !folder.is_absolute() {
         return Err("the folder must be a full path".into());
     }
     let search = async {
         let folder = tokio::fs::canonicalize(folder).await;
         let folder = folder.map_err(|_| "the folder can't be opened")?;
-        let output = list(claude).await?;
+        let output = list(claude, account).await?;
         chats_in(&folder, &output).await
     };
     // This also stops the program, because dropping it kills it.
@@ -47,8 +55,12 @@ async fn discover_with(claude: &Path, folder: &Path, limit: Duration) -> Result<
 }
 
 /// What `claude agents --json` prints.
-async fn list(claude: &Path) -> Result<Vec<u8>, String> {
-    let mut child = Command::new(claude)
+async fn list(claude: &Path, account: Option<&murmur_core::AgentAccount>) -> Result<Vec<u8>, String> {
+    let mut command = Command::new(claude);
+    if let Some(account) = account {
+        account.apply(command.as_std_mut());
+    }
+    let mut child = command
         .args(["agents", "--json"])
         // Not in the project, so that nothing there can influence it.
         .current_dir("/")
@@ -195,9 +207,9 @@ mod tests {
     async fn a_missing_program_or_folder_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
-        let error = discover_with(&missing, dir.path(), LIMIT).await.unwrap_err();
+        let error = discover_with(&missing, dir.path(), LIMIT, None).await.unwrap_err();
         assert!(error.contains("could not be started"), "{error}");
-        assert!(discover_with(&missing, &missing, LIMIT).await.unwrap_err().contains("can't be opened"));
+        assert!(discover_with(&missing, &missing, LIMIT, None).await.unwrap_err().contains("can't be opened"));
         assert!(discover(Path::new("app")).await.is_err());
     }
 
@@ -211,7 +223,7 @@ mod tests {
             std::fs::write(&claude, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
             loop {
-                let found = discover_with(&claude, dir.path(), limit).await;
+                let found = discover_with(&claude, dir.path(), limit, None).await;
                 // Another test that starts a program at this moment can keep the file busy.
                 if !found.as_ref().is_err_and(|error| error.contains("busy")) {
                     return found;

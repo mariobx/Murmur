@@ -37,10 +37,13 @@ pub enum AgentCommand {
     /// Turn agent control on or off. Turning it off ends every agent.
     Switch(bool),
     /// Fetch the saved chats of one harness in a folder.
-    ListChats { folder: String, harness: Option<String> },
+    ListChats { folder: String, harness: Option<String>, account: Option<String> },
     /// Start an agent, or continue the saved chat with this id.
     /// `approve_all` answers everything it asks with yes.
-    Start { folder: String, chat: Option<String>, harness: Option<String>, approve_all: bool },
+    Start {
+        folder: String, chat: Option<String>, harness: Option<String>, account: Option<String>,
+        approve_all: bool,
+    },
     /// Follow this agent's conversation. Only one is followed at a time, because browsers allow
     /// few connections.
     Show(String),
@@ -80,6 +83,14 @@ pub struct HarnessOption {
     pub install_hint: String,
 }
 
+/// A project grant as advertised by the local daemon. Contains no login path.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AccountOption {
+    pub name: String,
+    pub vendor: String,
+    pub project: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AgentsState {
     /// Counts sign-ins, so that nothing from an earlier one is shown.
@@ -96,6 +107,8 @@ pub struct AgentsState {
     pub agents: Vec<AgentView>,
     /// Available ACP harnesses reported by the daemon (installed + all known vendors).
     pub harnesses: Vec<HarnessOption>,
+    pub accounts: Vec<AccountOption>,
+    pub account_error: Option<String>,
     pub starting: bool,
     /// The agent that was started last.
     pub started: Option<String>,
@@ -113,6 +126,7 @@ pub struct AgentsState {
 pub struct SavedChats {
     pub folder: String,
     pub harness: Option<String>,
+    pub account: Option<String>,
     pub loading: bool,
     pub list: Vec<SavedChat>,
 }
@@ -127,6 +141,7 @@ pub struct SavedChat {
 
 #[derive(Debug, Clone, Default)]
 pub struct AgentView {
+    pub account: Option<String>,
     pub session_id: String,
     pub commands: Vec<SlashCommand>,
     pub id: String,
@@ -175,6 +190,7 @@ pub struct SlashCommand {
 
 #[derive(Deserialize)]
 struct Listed {
+    account: Option<String>,
     #[serde(default)]
     session_id: String,
     #[serde(default)]
@@ -214,6 +230,7 @@ impl AgentsState {
                 let known = old.iter().position(|agent| agent.id == new.id);
                 AgentView {
                     id: new.id,
+                    account: new.account,
                     node: new.node,
                     session_id: new.session_id,
                     commands: new.commands,
@@ -478,6 +495,8 @@ impl Session {
             if let Some(harnesses) = fetched_harnesses {
                 agents.harnesses = harnesses;
             }
+            agents.accounts = serde_json::from_value(reply["accounts"].take()).unwrap_or_default();
+            agents.account_error = reply["account_error"].as_str().map(String::from);
             agents.update_list(listed);
         });
         Ok(())
@@ -554,19 +573,22 @@ impl Session {
                 self.update(|agents| agents.switching = None);
                 switched
             }
-            AgentCommand::ListChats { folder, harness } => {
+            AgentCommand::ListChats { folder, harness, account } => {
                 let loading = SavedChats {
-                    folder: folder.clone(), harness: harness.clone(), loading: true, list: Vec::new(),
+                    folder: folder.clone(), harness: harness.clone(), account: account.clone(),
+                    loading: true, list: Vec::new(),
                 };
                 self.update(|agents| agents.chats = Some(loading));
-                let query = [("folder", Some(&folder)), ("harness", harness.as_ref())];
+                let query = [("folder", Some(&folder)), ("harness", harness.as_ref()), ("account", account.as_ref())];
                 let query = query.into_iter().filter_map(|(name, value)| Some((name, value?)));
                 let query = reqwest::Url::parse_with_params("http://x", query);
                 let query = query.map(|url| url.query().unwrap_or_default().to_string()).unwrap_or_default();
                 let mut listed = self.call(Method::GET, &format!("/chats?{query}"), None).await;
                 self.update(|agents| {
                     // Something else may have been asked for since.
-                    let asked = |chats: &&mut SavedChats| chats.folder == folder && chats.harness == harness;
+                    let asked = |chats: &&mut SavedChats| {
+                        chats.folder == folder && chats.harness == harness && chats.account == account
+                    };
                     if let Some(chats) = agents.chats.as_mut().filter(asked) {
                         chats.loading = false;
                         match &mut listed {
@@ -579,14 +601,15 @@ impl Session {
                 });
                 listed
             }
-            AgentCommand::Start { folder, chat, harness, approve_all } => {
+            AgentCommand::Start { folder, chat, harness, account, approve_all } => {
                 self.update(|agents| agents.starting = true);
                 let started = self
                     .call(
                         Method::POST,
                         "",
                         Some(json!({
-                            "folder": folder, "chat": chat, "harness": harness, "approve_all": approve_all,
+                            "folder": folder, "chat": chat, "harness": harness,
+                            "account": account, "approve_all": approve_all,
                         })),
                     )
                     .await;

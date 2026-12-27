@@ -154,6 +154,103 @@ async fn assert_ends(child: rustix::process::Pid) {
 }
 
 #[tokio::test]
+async fn named_account_list_resume_and_start_share_only_the_selected_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().canonicalize().unwrap();
+    let profile = |name: &str| {
+        let mut launch = echo(&AppConfig::default()).unwrap();
+        let home = project.join(name);
+        std::fs::create_dir(&home).unwrap();
+        launch.account = Some(AccountLaunch {
+            profile: AgentAccount {
+                vendor: "opencode".into(), name: name.into(), home, project: project.clone(),
+            },
+            port: 11435,
+        });
+        launch.env.push(("OPENCODE_CONFIG_CONTENT".into(), "ask".into()));
+        launch.args[1] = ECHO.replace("sleep 300 & echo $! > child", r#"
+            [ "$XDG_DATA_HOME" = "$PWD/$MURMUR_ACCOUNT" ] || exit 1
+            [ "$OPENCODE_CONFIG_CONTENT" = "ask" ] || exit 2
+        "#).replace("old-1", "$MURMUR_ACCOUNT").replace("s1", "$MURMUR_ACCOUNT");
+        launch
+    };
+    let work = profile("work");
+    let other = profile("other");
+    let (first, second) = tokio::join!(
+        saved_chats(work.clone(), &project), saved_chats(other.clone(), &project)
+    );
+    assert_eq!(first.unwrap()[0].id, "work");
+    assert_eq!(second.unwrap()[0].id, "other");
+    let (agent, _events) = Agent::start(work.clone(), &project, None).await.unwrap();
+    assert_eq!(agent.session_id, "work");
+    agent.stop().await;
+    let (agent, _events) = Agent::start(other.clone(), &project, Some("other".into())).await.unwrap();
+    assert_eq!(agent.session_id, "other");
+    agent.stop().await;
+    let wrong = Agent::start(work, &project, Some("other".into())).await.err().unwrap();
+    assert!(wrong.contains("unavailable in this folder"), "{wrong}");
+    assert!(saved_chats(other, &project.join("work")).await.is_err());
+}
+
+#[tokio::test]
+async fn only_named_sessions_with_http_support_get_the_project_mcp_server() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().canonicalize().unwrap().join("test café %");
+    std::fs::create_dir(&project).unwrap();
+    let mut launch = echo(&AppConfig::default()).unwrap();
+    launch.args[1] = ECHO.replace("sleep 300 & echo $! > child", "")
+        .replace("case \"$l\" in", "printf '%s' \"$l\" > captured\n  case \"$l\" in");
+    let capture = |launch: Launch, chat: Option<String>| {
+        let folder = project.clone();
+        async move {
+            let (agent, _events) = Agent::start(launch, &folder, chat).await.unwrap();
+            let payload = std::fs::read(folder.join("captured")).unwrap();
+            agent.stop().await;
+            serde_json::from_slice::<Value>(&payload).unwrap()["params"]["mcpServers"].clone()
+        }
+    };
+    let mut named = launch.clone();
+    named.account = Some(AccountLaunch {
+        profile: AgentAccount {
+            vendor: "codex".into(), name: "work".into(), home: root.path().join("private"),
+            project: project.clone(),
+        },
+        port: 32123,
+    });
+    assert_eq!(capture(named.clone(), None).await, json!([]));
+    let enable_http = |l: &mut Launch| {
+        l.args[1] = l.args[1].replace(r#"\"loadSession\":true"#, r#"\"loadSession\":true,\"mcpCapabilities\":{\"http\":true}"#);
+    };
+    enable_http(&mut launch);
+    enable_http(&mut named);
+    assert_eq!(capture(launch, None).await, json!([]));
+    let server = capture(named.clone(), None).await;
+    assert_eq!(server, capture(named, Some("old-1".into())).await);
+    let path = server[0]["headers"][1]["value"].as_str().unwrap();
+    assert!(path.starts_with("%2F") && path.ends_with("%2Ftest%20caf%C3%A9%20%25"));
+    assert_eq!(server, json!([{
+        "type":"http", "name":"murmur", "url":"http://127.0.0.1:32123/mcp",
+        "headers":[
+            {"name":"X-Murmur-Caller-Account", "value":"work"},
+            {"name":"X-Murmur-Caller-Project", "value":path},
+            {"name":"X-Murmur-Caller-Vendor", "value":"codex"}
+        ]
+    }]));
+}
+
+#[tokio::test]
+async fn named_accounts_require_an_explicit_supported_harness() {
+    let daemon = daemon(true, true).await;
+    let (_, reply) = daemon.call(Method::POST, "", json!({
+        "folder": daemon.folder.path(), "account": "work",
+    })).await;
+    assert!(reply["error"].as_str().unwrap().contains("separate accounts"));
+    let (_, reply) = daemon.call(Method::GET, "/chats?folder=/&harness=custom&account=work", Value::Null).await;
+    assert!(reply["error"].as_str().unwrap().contains("separate accounts"));
+    assert!(!daemon.folder.path().join("child").exists());
+}
+
+#[tokio::test]
 async fn an_agent_can_be_started_messaged_cancelled_and_removed() {
     let daemon = daemon(true, true).await;
     let id = daemon.start().await;
@@ -652,6 +749,49 @@ async fn only_murmurs_own_page_may_ask() {
         let expected = if allowed { StatusCode::OK } else { StatusCode::FORBIDDEN };
         assert_eq!(request.send().await.unwrap().status(), expected, "{headers:?}");
     }
+}
+
+#[tokio::test]
+async fn remote_control_cannot_see_or_use_named_accounts() {
+    let daemon = daemon(true, true).await;
+    let id = daemon.start().await;
+    // Mark the fake session local without creating a registration in the user's registry.
+    let entry = daemon.state.agents.get(&id).unwrap();
+    let (changed, _) = watch::channel(());
+    let private = Arc::new(Entry {
+        name: entry.name, node: entry.node.clone(), folder: entry.folder.clone(),
+        session_id: "private".into(), account: Some("work".into()), approve_all: false,
+        hooked: AtomicBool::new(false), agent: Mutex::new(None), log: Mutex::default(), changed,
+    });
+    lock(&daemon.state.agents.running).agents.insert("private".into(), private);
+    let (_, local) = daemon.call(Method::GET, "", Value::Null).await;
+    assert!(local["agents"].as_array().unwrap().iter().any(|agent| agent["account"] == "work"));
+    let pretend_remote = axum::middleware::from_fn(move |mut request: Request, next: Next| {
+        request.extensions_mut().insert(ConnectInfo("192.168.1.5:5000".parse::<SocketAddr>().unwrap()));
+        next.run(request)
+    });
+    let app = crate::build_router(Arc::clone(&daemon.state)).layer(pretend_remote);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/v1/agents", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let remote: Value = daemon.client.get(&url).bearer_auth(&daemon.token)
+        .send().await.unwrap().json().await.unwrap();
+    assert!(remote.get("accounts").is_none());
+    assert_eq!(remote["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(remote["agents"][0]["id"], id);
+    for (method, path, status) in [
+        (Method::POST, "", StatusCode::FORBIDDEN),
+        (Method::GET, "/chats?folder=/&account=work&harness=codex", StatusCode::FORBIDDEN),
+        (Method::POST, "/private/messages", StatusCode::NOT_FOUND),
+        (Method::GET, "/private/events", StatusCode::NOT_FOUND),
+        (Method::DELETE, "/private", StatusCode::NOT_FOUND),
+    ] {
+        let response = daemon.client.request(method, format!("{url}{path}")).bearer_auth(&daemon.token)
+            .json(&json!({"folder":"/","harness":"codex","account":"work","text":"hi"}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), status, "{path}");
+    }
+    daemon.state.agents.stop_all().await;
 }
 
 #[tokio::test]

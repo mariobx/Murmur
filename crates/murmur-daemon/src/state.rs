@@ -51,6 +51,8 @@ const HIVE_ERROR_PREVIEW_BYTES: usize = 1024;
 
 #[derive(Debug, Default)]
 pub struct RuntimeMetrics {
+    local_waiters: usize,
+    private_stop: Option<tokio::sync::oneshot::Sender<()>>,
     pub active_requests: HashMap<(BackendKind, String), u32>,
     pub total_active_requests: u32,
     pub decode_tps: f64,
@@ -325,6 +327,25 @@ impl RuntimeMetrics {
             .retain(|k, _| active_keys.contains(k) || self.model_last_token_ts.contains_key(k));
         self.model_token_windows
             .retain(|k, _| active_keys.contains(k) || self.model_last_token_ts.contains_key(k));
+    }
+}
+
+/// Dropping the receiver releases the reservation even on a disconnected client.
+pub(crate) struct PrivateSlot(tokio::sync::oneshot::Receiver<()>);
+
+impl PrivateSlot {
+    pub(crate) async fn cancelled(&mut self) {
+        let _ = (&mut self.0).await;
+    }
+}
+
+pub(crate) struct WaitingOwner(Arc<Mutex<RuntimeMetrics>>);
+
+impl Drop for WaitingOwner {
+    fn drop(&mut self) {
+        if let Ok(mut rt) = self.0.lock() {
+            rt.local_waiters = rt.local_waiters.saturating_sub(1);
+        }
     }
 }
 
@@ -2273,6 +2294,16 @@ impl DaemonState {
         }
     }
 
+    /// A local CLI's hook carries the request label minted by the MCP bridge.
+    /// Resolve only a still-open run for the exact vendor, never by recency.
+    pub(crate) fn open_cli_run(&self, id: &str, node: &str) -> Option<SwarmRunSummary> {
+        id.strip_prefix("cli-")?.parse::<u64>().ok()?;
+        let tracker = self.hive.lock().ok()?;
+        let run = tracker.runs.get(id)?;
+        (run.node == node && run.correlation_id.as_deref() == Some(id)
+            && !run.phase.is_terminal() && run.ended_at_ms.is_none()).then(|| run.clone())
+    }
+
     /// Returns the most recently active canonical orchestrator within `max_age_ms`
     /// for smart auto-correlation of unattributed local proxy / MCP calls.
     pub fn recent_active_orchestrator(&self, max_age_ms: i64) -> Option<String> {
@@ -2716,7 +2747,12 @@ impl DaemonState {
             let mut best_idx: Option<usize> = None;
             let mut best_score: i32 = -1;
             for (idx, item) in list.iter().enumerate() {
-                if item.parent_conv_id.as_deref() == Some(cid) {
+                // Delegated Antigravity sessions carry a CLI-scoped conversation ID.
+                // Two concurrent workers in one workspace must never share a launch.
+                let delegation = |id: &str| id.strip_prefix("cli-")?.split_once('/')?.0.parse::<u64>().ok();
+                if item.parent_conv_id.as_deref().and_then(delegation) != delegation(cid)
+                    || item.parent_conv_id.as_deref() == Some(cid)
+                {
                     continue;
                 }
                 let item_ws = item
@@ -3485,6 +3521,29 @@ impl DaemonState {
         self.next_request_seq.fetch_add(1, Ordering::Relaxed)
     }
 
+    // Reserve before awaiting engine discovery or a wake lock. ActiveRequestGuard
+    // takes over for the response body, including streamed responses.
+    pub(crate) fn owner_waiting(&self) -> WaitingOwner {
+        if let Ok(mut rt) = self.runtime.lock() {
+            rt.local_waiters += 1;
+            if let Some(stop) = rt.private_stop.take() {
+                let _ = stop.send(());
+            }
+        }
+        WaitingOwner(Arc::clone(&self.runtime))
+    }
+
+    pub(crate) fn enter_private(&self) -> Option<PrivateSlot> {
+        let mut rt = self.runtime.lock().ok()?;
+        if rt.local_waiters != 0 || rt.active_requests.keys().any(|(b, _)| *b != BackendKind::Remote)
+            || rt.private_stop.as_ref().is_some_and(|stop| !stop.is_closed()) {
+            return None;
+        }
+        let (stop, cancel) = tokio::sync::oneshot::channel();
+        rt.private_stop = Some(stop);
+        Some(PrivateSlot(cancel))
+    }
+
     pub fn enter_request(&self, backend: BackendKind, model: &str) -> ActiveRequestGuard {
         self.enter_request_with_id(backend, model, None)
     }
@@ -3497,6 +3556,9 @@ impl DaemonState {
     ) -> ActiveRequestGuard {
         let key = (backend, model.to_string());
         if let Ok(mut rt) = self.runtime.lock() {
+            if backend != BackendKind::Remote && let Some(stop) = rt.private_stop.take() {
+                let _ = stop.send(());
+            }
             rt.total_active_requests = rt.total_active_requests.saturating_add(1);
             *rt.active_requests.entry(key.clone()).or_insert(0) += 1;
         }

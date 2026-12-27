@@ -28,7 +28,9 @@ pub(super) struct Request {
 }
 
 pub(super) async fn handle(Json(mut req): Json<Request>) -> Response {
-    let result = tokio::time::timeout(Duration::from_secs(6), query(&mut req)).await;
+    // Claude first lists open chats, then reads the selected chat via the SDK.
+    let seconds = if req.harness == "claude-code" && req.id.is_some() { 11 } else { 6 };
+    let result = tokio::time::timeout(Duration::from_secs(seconds), query(&mut req)).await;
     match result {
         Ok(Ok(data)) => ([("cache-control", "no-store")], Json(data)).into_response(),
         other => {
@@ -68,10 +70,44 @@ async fn query(req: &mut Request) -> Result<Value, String> {
         "codex" => return Err("Live Codex requires its shared Unix socket. Use the original client.".into()),
         _ => super::vendor_live::discover(&req.harness, &req.folder).await?,
     };
+    if req.harness == "claude-code" && let Some(id) = &req.id {
+        return Ok(match super::claude_messages::read(&req.folder, id, &threads).await {
+            Ok(lines) => json!({"threads":threads,"lines":lines,"notice":"View only. Reply in Claude Code."}),
+            Err(reason) => json!({"threads":threads,"lines":[],"notice":reason}),
+        });
+    }
     Ok(json!({"threads":threads,"notice":"View only. Read and reply in the original client."}))
 }
 
-pub(super) async fn already_open(name: &str, folder: &Path, id: &str) -> Result<bool, String> {
+pub(super) async fn already_open(
+    name: &str, folder: &Path, id: &str, account: Option<&murmur_core::AgentAccount>,
+) -> Result<bool, String> {
+    if let Some(account) = account {
+        // Never inspect the default profile's server when resuming a named account.
+        match account.vendor.as_str() {
+            "claude" => {
+                let rows = super::claude_live::discover_for(folder, Some(account)).await?;
+                return Ok(rows.iter().any(|row| row["id"] == id));
+            }
+            #[cfg(unix)]
+            "codex" => {
+                let socket = account.home.join("app-server-control/app-server-control.sock");
+                if !socket.try_exists().map_err(|_| "Cannot check this account's Codex server.")? {
+                    return Ok(false);
+                }
+                let req = Request {
+                    harness: "codex".into(), folder: folder.into(), id: None, instance: None,
+                    text: None, delivery: Delivery::Queue,
+                };
+                let data = tokio::time::timeout(Duration::from_secs(5), codex::query(&req, &socket))
+                    .await.map_err(|_| "Cannot check which Codex chats are open.")??;
+                return Ok(data["threads"].as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == id)));
+            }
+            // These adapters have no profile-specific live server in Murmur.
+            // The selected ACP process still has to confirm the chat via session/list.
+            _ => return Ok(false),
+        }
+    }
     let harness = match murmur_core::normalize_harness_name(name).to_lowercase().as_str() {
         "codex" => "codex",
         "claude code" => "claude-code",

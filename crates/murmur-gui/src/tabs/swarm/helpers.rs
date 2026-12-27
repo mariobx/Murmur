@@ -109,6 +109,7 @@ pub(super) fn infer_endpoint_brand(
         "antigravity-cli" => return EndpointBrand::Antigravity,
         "codex-cli" => return EndpointBrand::OpenAi,
         "claude-cli" => return EndpointBrand::Anthropic,
+        "hermes-acp" => return EndpointBrand::Nous,
         _ => {}
     }
 

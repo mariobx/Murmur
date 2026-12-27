@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
+mod accounts;
+
 use std::cmp::Ordering;
 
 use murmur_core::{
@@ -74,6 +77,8 @@ pub struct ModelsSettingsState {
     pub open_wizard_requested: bool,
     pub test_pulse_requested: bool,
     pub agent_token: TokenField,
+    #[cfg(not(target_arch = "wasm32"))]
+    accounts: accounts::AccountSettings,
 }
 
 /// Holds the agent token only until it is used, and keeps it out of debug output.
@@ -118,6 +123,8 @@ impl Default for ModelsSettingsState {
             open_wizard_requested: false,
             test_pulse_requested: false,
             agent_token: TokenField::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            accounts: accounts::AccountSettings::default(),
         }
     }
 }
@@ -638,6 +645,12 @@ pub fn show_providers_tab(
     let gateway_base_url = format!("http://127.0.0.1:{}", config.port);
     let fallback_prov = evaluate_provider_statuses(config, &gateway_base_url);
     let prov = live.providers.as_ref().unwrap_or(&fallback_prov);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        accounts::show(ui, brands, &mut state.accounts);
+        ui.space(8.0);
+    }
 
     let wide = ui.available_width() >= 960.0;
     if wide {

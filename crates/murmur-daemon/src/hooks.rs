@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod codex_projects;
+mod delegated;
+pub use delegated::Delegation;
 mod schedules;
 
 pub(crate) use codex_projects::CodexProjects;
@@ -390,15 +392,17 @@ fn build_antigravity_subagent_launches(
 /// - Always returns `200 OK` (default `{}`) so hooks remain fail-open.
 pub async fn antigravity_hook(
     State(state): State<Arc<DaemonState>>,
-    Json(payload): Json<Value>,
+    delegate: Delegation,
+    Json(mut payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
+    delegate.scope(&mut payload);
     let hook_event = payload
         .get("hookEventName")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    let conv_id = non_empty_str(payload.get("conversationId"));
+    let conv_id = non_empty_str(payload.get("conversationId")).or_else(|| delegate.id().map(|id| format!("{id}/root")));
     let ws_path = extract_workspace_path_from_payload(&payload);
     let workspace = extract_workspace_from_payload(&payload);
     let last_user_input = non_empty_str(payload.get("lastUserInput"));
@@ -657,11 +661,12 @@ pub async fn antigravity_hook(
         // Known normal parent conversation: record it so a second tab in the same workspace
         // never steals a pending subagent launch.
         state.note_parent_conversation(cid, now_ms);
-        state.agents.note_hook("Antigravity", cid);
+        if delegate.id().is_none() { state.agents.note_hook("Antigravity", cid); }
     }
 
-    let orchestrator = compose_orchestrator_id("Antigravity", workspace.as_deref(), None);
-    if let Some(ref p) = ws_path {
+    let orchestrator = delegate.0.as_ref().map(|run| run.orchestrator.clone())
+        .unwrap_or_else(|| compose_orchestrator_id("Antigravity", workspace.as_deref(), None));
+    if delegate.id().is_none() && let Some(ref p) = ws_path {
         state.note_orchestrator_workspace_path(&orchestrator, conv_id.as_deref(), p);
     }
     let agy_session_key = format!(
@@ -684,7 +689,7 @@ pub async fn antigravity_hook(
             tool_id.as_deref(),
             args,
             conv_id.as_deref(),
-            None,
+            delegate.id(),
             &orchestrator,
             workspace.as_deref(),
             now_ms,
@@ -696,7 +701,7 @@ pub async fn antigravity_hook(
                 VendorSubagentStartParams {
                     request_id: launch.request_id.clone(),
                     parent_session_key: Some(agy_session_key.clone()),
-                    parent_subagent_request_id: None,
+                    parent_subagent_request_id: delegate.id().map(str::to_string),
                     orchestrator: launch.parent_orch.clone(),
                     harness: "Antigravity".to_string(),
                     node: launch.node.clone(),
@@ -839,12 +844,14 @@ pub async fn antigravity_hook(
         &payload,
         &orchestrator,
         ws_path.as_deref(),
-        None,
+        delegate.id(),
         now_ms,
     );
 
     // 3. Emit standard telemetry events.
-    for ev in normalize_antigravity_hook(&payload, now_ms) {
+    let mut events = normalize_antigravity_hook(&payload, now_ms);
+    delegate.route(&mut events, &payload, now_ms);
+    for ev in events {
         state.record_swarm_event(ev);
     }
 
@@ -989,6 +996,7 @@ pub(crate) fn vendor_session_key(harness_name: &str, session: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn record_vendor_hook_traces(
     state: &DaemonState,
+    delegate: &Delegation,
     harness_name: &str,
     default_node: &str,
     default_model: &str,
@@ -1000,21 +1008,23 @@ fn record_vendor_hook_traces(
     let raw_event = payload_event_name(payload);
     let event_key = raw_event.to_ascii_lowercase().replace(['-', '_'], "");
     let workspace = extract_workspace_from_payload(payload);
-    let orchestrator = compose_orchestrator_id(harness_name, workspace.as_deref(), None);
+    let orchestrator = delegate.0.as_ref().map(|run| run.orchestrator.clone())
+        .unwrap_or_else(|| compose_orchestrator_id(harness_name, workspace.as_deref(), None));
     let session_id = non_empty_str(payload.get("session_id"))
         .or_else(|| non_empty_str(payload.get("sessionId")))
         .or_else(|| non_empty_str(payload.get("conversation_id")))
         .or_else(|| non_empty_str(payload.get("conversationId")));
-    if let Some(p) = extract_workspace_path_from_payload(payload) {
+    if delegate.id().is_none() && let Some(p) = extract_workspace_path_from_payload(payload) {
         state.note_orchestrator_workspace_path(&orchestrator, session_id.as_deref(), &p);
     }
-    if let Some(id) = &session_id {
+    if delegate.id().is_none() && let Some(id) = &session_id {
         state.agents.note_hook(harness_name, id);
     }
     let session_key = vendor_session_key(
         harness_name,
         session_id
             .as_deref()
+            .or(delegate.id())
             .or(workspace.as_deref())
             .unwrap_or("default"),
     );
@@ -1172,13 +1182,17 @@ fn record_vendor_hook_traces(
 /// `POST /api/v1/hooks/claude-code`
 pub async fn claude_code_hook(
     State(state): State<Arc<DaemonState>>,
-    Json(payload): Json<Value>,
+    delegate: Delegation,
+    Json(mut payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
-    capture_vendor_task_orb(&state, "Claude Code", "cc-sub-", &payload, now_ms);
+    delegate.scope(&mut payload);
+    capture_vendor_task_orb(&state, &delegate, "Claude Code", "cc-sub-", &payload, now_ms);
     let mut events = normalize_claude_code_hook(&payload, now_ms);
+    delegate.route(&mut events, &payload, now_ms);
     record_vendor_hook_traces(
         &state,
+        &delegate,
         "Claude Code",
         "anthropic",
         "Claude Code",
@@ -1197,10 +1211,11 @@ pub async fn kimi_hook(
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
-    capture_vendor_task_orb(&state, "Kimi Code", "kimi-sub-", &payload, now_ms);
+    capture_vendor_task_orb(&state, &Delegation::default(), "Kimi Code", "kimi-sub-", &payload, now_ms);
     let mut events = normalize_kimi_hook(&payload, now_ms);
     record_vendor_hook_traces(
         &state,
+        &Delegation::default(),
         "Kimi Code",
         "kimi",
         "Kimi Code",
@@ -1216,17 +1231,21 @@ pub async fn kimi_hook(
 /// `POST /api/v1/hooks/codex`
 pub async fn codex_hook(
     State(state): State<Arc<DaemonState>>,
+    delegate: Delegation,
     Json(mut payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
+    delegate.scope(&mut payload);
     if let Ok(mut projects) = state.codex_projects.lock() {
         projects.scope(&mut payload);
     }
-    capture_vendor_task_orb(&state, "Codex", "codex-sub-", &payload, now_ms);
+    capture_vendor_task_orb(&state, &delegate, "Codex", "codex-sub-", &payload, now_ms);
     let mut events = normalize_codex_hook(&payload, now_ms);
+    delegate.route(&mut events, &payload, now_ms);
     // A worker can resume after its completed run expired. Never attach a
     // late token or completion to the most recently active unrelated project.
     if let Some(SwarmEvent::Token { request_id, .. } | SwarmEvent::Complete { request_id, .. }) = events.first()
+        && delegate.id() != Some(request_id.as_str())
         && state.touch_external_subagent(&format!("codex:{request_id}"), now_ms).is_none()
     {
         if payload_event_name(&payload).eq_ignore_ascii_case("PreToolUse")
@@ -1238,7 +1257,8 @@ pub async fn codex_hook(
                 "model":payload["model"], "workspacePaths":payload["workspacePaths"]
             });
             let mut dispatch = normalize_codex_hook(&start, now_ms);
-            record_vendor_hook_traces(&state, "Codex", "openai", "Codex", "codex-sub-", &start, &mut dispatch, now_ms);
+            delegate.route(&mut dispatch, &start, now_ms);
+            record_vendor_hook_traces(&state, &delegate, "Codex", "openai", "Codex", "codex-sub-", &start, &mut dispatch, now_ms);
             record_events_and_sync_external_subagents(&state, "codex", dispatch, now_ms);
         } else {
             events.clear();
@@ -1246,6 +1266,7 @@ pub async fn codex_hook(
     }
     record_vendor_hook_traces(
         &state,
+        &delegate,
         "Codex",
         "openai",
         "Codex",
@@ -1264,10 +1285,11 @@ pub async fn cursor_hook(
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
-    capture_vendor_task_orb(&state, "Cursor", "cursor-sub-", &payload, now_ms);
+    capture_vendor_task_orb(&state, &Delegation::default(), "Cursor", "cursor-sub-", &payload, now_ms);
     let mut events = normalize_cursor_hook(&payload, now_ms);
     record_vendor_hook_traces(
         &state,
+        &Delegation::default(),
         "Cursor",
         "cursor",
         "Cursor",
@@ -1287,10 +1309,11 @@ pub async fn hermes_hook(
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
     let native = prepare_hermes_payload(&mut payload);
-    capture_vendor_task_orb(&state, "Hermes", "hermes-sub-", &payload, now_ms);
+    capture_vendor_task_orb(&state, &Delegation::default(), "Hermes", "hermes-sub-", &payload, now_ms);
     let mut events = hermes_events(&payload, native, now_ms);
     record_vendor_hook_traces(
         &state,
+        &Delegation::default(),
         "Hermes",
         "nous",
         "Hermes",
@@ -1356,7 +1379,7 @@ pub async fn generic_hook(
     if payload.event.eq_ignore_ascii_case("tool_end")
         && payload.task.as_deref().is_some_and(schedules::is_schedule_tool)
     {
-        capture_vendor_task_orb(&state, &payload.orchestrator, "gen-sub-", &json!({
+        capture_vendor_task_orb(&state, &Delegation::default(), &payload.orchestrator, "gen-sub-", &json!({
             "event": "tool_end", "task": payload.task, "session_id": payload.session_id,
             "workspace": payload.workspace, "cwd": payload.cwd, "tool_input": payload.tool_input,
             "tool_response": payload.tool_response, "ok": payload.ok, "error": payload.error,
@@ -2732,6 +2755,7 @@ fn extract_shell_command_arg(args: Option<&Value>) -> Option<String> {
 
 fn capture_vendor_task_orb(
     state: &Arc<DaemonState>,
+    delegate: &Delegation,
     harness_name: &str,
     sub_prefix: &str,
     payload: &Value,
@@ -2760,8 +2784,9 @@ fn capture_vendor_task_orb(
         .or_else(|| non_empty_str(payload.get("call_id")));
     let ws_path = extract_workspace_path_from_payload(payload);
     let workspace = extract_workspace_from_payload(payload);
-    let orchestrator = compose_orchestrator_id(harness_name, workspace.as_deref(), None);
-    if let Some(ref p) = ws_path {
+    let orchestrator = delegate.0.as_ref().map(|run| run.orchestrator.clone())
+        .unwrap_or_else(|| compose_orchestrator_id(harness_name, workspace.as_deref(), None));
+    if delegate.id().is_none() && let Some(ref p) = ws_path {
         state.note_orchestrator_workspace_path(&orchestrator, None, p);
     }
     let agent_id = non_empty_str(payload.get("agent_id"))
@@ -2778,7 +2803,7 @@ fn capture_vendor_task_orb(
         payload,
         &orchestrator,
         ws_path.as_deref(),
-        parent_req.as_deref(),
+        parent_req.as_deref().or(delegate.id()),
         now_ms,
     );
 }
@@ -3046,7 +3071,7 @@ mod tests {
     use super::*;
     use murmur_core::{AppConfig, SwarmPhase, TelemetryCollector, TelemetryStore};
 
-    fn test_state() -> Arc<DaemonState> {
+    pub(super) fn test_state() -> Arc<DaemonState> {
         let store = TelemetryStore::open_in_memory().expect("in-memory sqlite");
         let collector = TelemetryCollector::new();
         Arc::new(DaemonState::new(AppConfig::default(), store, collector))
@@ -3154,6 +3179,7 @@ mod tests {
         // Sibling parent tab already known in same workspace must NOT steal pending launch.
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "SessionStart",
                 "conversationId": "parent-tab-2",
@@ -3165,6 +3191,7 @@ mod tests {
         // Parent tab 1 spawns a background Gemini Helium (Low) subagent.
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "PreToolUse",
                 "conversationId": "parent-tab-1",
@@ -3185,6 +3212,7 @@ mod tests {
         // Parent PostToolUse returns without `toolResult` (Antigravity behavior): Pod stays active!
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "PostToolUse",
                 "conversationId": "parent-tab-1",
@@ -3197,6 +3225,7 @@ mod tests {
         // Sibling parent tab firing PreInvocation must NOT steal the launch.
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "PreInvocation",
                 "conversationId": "parent-tab-2",
@@ -3209,6 +3238,7 @@ mod tests {
         // Spawned subagent starts its own new `conversationId = sub-conv-99`!
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "SessionStart",
                 "conversationId": "sub-conv-99",
@@ -3222,6 +3252,7 @@ mod tests {
         // Subagent runs a tool -> routed directly onto `agy-sub-call-sub-1`!
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "PreToolUse",
                 "conversationId": "sub-conv-99",
@@ -3238,6 +3269,7 @@ mod tests {
         // Multi-hop: subagent itself spawns a nested grandchild subagent!
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "PreToolUse",
                 "conversationId": "sub-conv-99",
@@ -3276,6 +3308,7 @@ mod tests {
         // Subagent finishes via `Stop` -> Pod transitions to Done cleanly!
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "Stop",
                 "conversationId": "sub-conv-99",
@@ -3572,7 +3605,7 @@ mod tests {
     }
 
     async fn observe(state: &Arc<DaemonState>, payload: Value) {
-        let _ = antigravity_hook(State(Arc::clone(state)), Json(payload)).await;
+        let _ = antigravity_hook(State(Arc::clone(state)), Delegation::default(), Json(payload)).await;
     }
 
     #[tokio::test]
@@ -3657,7 +3690,7 @@ mod tests {
             json!({"hook_event_name":"BeforeSubmitPrompt","session_id":"second","cwd":other}),
             json!({"hook_event_name":"PreToolUse","session_id":"worker","cwd":other,"tool_name":"Read","tool_use_id":"id"}),
         ] {
-            let _ = codex_hook(State(state.clone()), Json(hook)).await;
+            let _ = codex_hook(State(state.clone()), Delegation::default(), Json(hook)).await;
         }
         let snapshot = state.swarm_snapshot();
         assert_eq!(snapshot.orchestrators.len(), 2);
@@ -3667,7 +3700,7 @@ mod tests {
         assert!(!run.phase.is_terminal());
         assert!(run.tool_preview.contains("Read"));
         let late = json!({"hook_event_name":"SubagentStop", "session_id":"second", "agent_id":"missing", "cwd":other});
-        let _ = codex_hook(State(state.clone()), Json(late)).await;
+        let _ = codex_hook(State(state.clone()), Delegation::default(), Json(late)).await;
         assert!(!state.swarm_snapshot().runs.iter().any(|r| r.request_id == "codex-sub-missing"));
     }
 
@@ -3682,7 +3715,7 @@ mod tests {
                 "cwd":if event == "BeforeSubmitPrompt" { &project } else { &worktree },
                 "tool_input":{"command":"cargo check"}, "tool_use_id":"test-tool"
             });
-            let _ = codex_hook(State(state.clone()), Json(hook)).await;
+            let _ = codex_hook(State(state.clone()), Delegation::default(), Json(hook)).await;
         }
         let snapshot = state.swarm_snapshot();
         assert_eq!(snapshot.orchestrators.len(), 1);
@@ -3690,7 +3723,7 @@ mod tests {
         assert_eq!(owner.name, "Codex · project");
         assert_eq!(owner.workspace_path.as_deref(), project.to_str());
         let other = json!({"event":"BeforeSubmitPrompt","session_id":"other","cwd":worktree});
-        let _ = codex_hook(State(state.clone()), Json(other)).await;
+        let _ = codex_hook(State(state.clone()), Delegation::default(), Json(other)).await;
         assert_eq!(state.swarm_snapshot().orchestrators.len(), 2);
     }
 
@@ -3703,18 +3736,18 @@ mod tests {
             "tool_name":"CronCreate", "tool_input":{"cron":"*/5 * * * *","prompt":"build"},
             "tool_response":{"id":"abc123"}
         });
-        let _ = claude_code_hook(State(state.clone()), Json(create.clone())).await;
+        let _ = claude_code_hook(State(state.clone()), Delegation::default(), Json(create.clone())).await;
         let task = state.list_all_tasks().pop().unwrap();
         let mut delete = json!({
             "hook_event_name":"PostToolUse", "session_id":"s", "cwd":"/project",
             "tool_name":"CronDelete", "tool_input":{"id":"abc123"},
             "tool_response":{"id":"abc123", "success":false}
         });
-        let _ = claude_code_hook(State(state.clone()), Json(delete.clone())).await;
+        let _ = claude_code_hook(State(state.clone()), Delegation::default(), Json(delete.clone())).await;
         delete["tool_response"]["success"] = json!(true);
-        let _ = codex_hook(State(state.clone()), Json(delete.clone())).await;
+        let _ = codex_hook(State(state.clone()), Delegation::default(), Json(delete.clone())).await;
         assert_eq!(state.get_task(&task.id).unwrap().state, TaskOrbState::Armed);
-        let _ = claude_code_hook(State(state.clone()), Json(delete)).await;
+        let _ = claude_code_hook(State(state.clone()), Delegation::default(), Json(delete)).await;
         assert_eq!(state.get_task(&task.id).unwrap().state, TaskOrbState::Killed);
 
         let generic = json!({
@@ -3741,6 +3774,7 @@ mod tests {
         // 1. PreToolUse(run_command) spawns a live Running [CMD] task anchored strictly to FuzzerLLM
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "PreToolUse",
                 "conversationId": "fuzz-parent-1",
@@ -3772,6 +3806,7 @@ mod tests {
         state.upsert_scheduled_task(&aged, false);
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "PostToolUse",
                 "conversationId": "fuzz-parent-1",
@@ -3794,6 +3829,7 @@ mod tests {
         // 3. Stop(fullyIdle: false) keeps background command Running
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "Stop",
                 "conversationId": "fuzz-parent-1",
@@ -3810,6 +3846,7 @@ mod tests {
         // 4. Stop(fullyIdle: true) marks background command Done cleanly
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "Stop",
                 "conversationId": "fuzz-parent-1",
@@ -3829,6 +3866,7 @@ mod tests {
         let state = test_state();
         let _ = antigravity_hook(
             State(Arc::clone(&state)),
+            Delegation::default(),
             Json(json!({
                 "hookEventName": "PreToolUse",
                 "conversationId": "fuzz-parent-2",

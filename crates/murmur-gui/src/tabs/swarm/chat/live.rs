@@ -67,7 +67,7 @@ impl ChatState {
     pub(super) fn candidates(&self, live: &LiveDataState) -> Vec<(String, String, Color)> {
         let mut list = Vec::new();
         for agent in live.agents.agents.iter().filter(|a| self.scoped(a)) {
-            list.push((agent.id.clone(), thread_label("ACP", &agent.id), agent_status(agent).1));
+            list.push((agent.id.clone(), thread_label(agent.account.as_deref().unwrap_or("ACP"), &agent.id), agent_status(agent).1));
         }
         let view = &live.agents.live;
         if self.same_scope(live) {
@@ -117,8 +117,8 @@ impl ChatState {
                 self.poll = None;
             }
         }
-        let id = self.live_id(live).filter(|_| view.instance.is_some());
-        let interval = if id.is_some() { 2 } else { 8 };
+        let id = self.live_id(live).filter(|_| view.instance.is_some() || harness == "claude-code");
+        let interval = if id.is_some() && view.instance.is_some() { 2 } else { 8 };
         if view.busy || self.queueing.is_some() || self.poll.is_some_and(|t| t.elapsed().as_secs() < interval) { return None; }
         self.poll = Some(web_time::Instant::now());
         Some(AgentCommand::Live {
@@ -167,7 +167,7 @@ pub(super) fn draw_external(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataSt
         if !chat.draft.is_empty() { ui.add(TextEdit::new(&mut chat.draft).rows(3)); }
         return;
     };
-    if view.instance.is_none() {
+    if view.instance.is_none() && view.harness != "claude-code" {
         ui.styled_text("View only. Open the original client to read and reply.", small(11.0), TEXT_SECONDARY);
         return;
     }
@@ -176,6 +176,19 @@ pub(super) fn draw_external(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataSt
         return;
     }
     let agent = AgentView { id:id.clone(), chat:view.lines.clone(), cut:true, ..Default::default() };
+    if view.instance.is_none() {
+        if view.notice.is_none() {
+            ui.styled_text("View only. Reply in Claude Code.", small(11.0), TEXT_SECONDARY);
+        }
+        chat.composer_h = 0.0;
+        chat.typing_message = false;
+        if agent.chat.is_empty() {
+            ui.styled_text("No messages available.", small(11.0), TEXT_MUTED);
+        } else {
+            draw_conversation(ui, &agent, chat, command);
+        }
+        return;
+    }
     draw_conversation(ui, &agent, chat, command);
     let top = ui.used().max.y;
     let enter = chat.typing_message && !ui.ctx.input.modifiers.shift && ui.ctx.input.take_key(Key::Enter);
@@ -222,6 +235,33 @@ mod tests {
             draft: "send this".into(), typing_message: true, composer_h: 120.0, ..Default::default()
         };
         (chat, live)
+    }
+
+    #[test]
+    fn claude_transcript_is_polled_but_enter_never_sends() {
+        let (mut chat, mut live) = open_chat();
+        chat.harness = Some("claude-code".into());
+        chat.agent = Some("live:view:one".into());
+        live.agents.harnesses.push(crate::agents::HarnessOption {
+            id: "claude-code".into(), name: "Claude Code".into(), vendor: "Anthropic".into(),
+            installed: true, install_hint: String::new(),
+        });
+        live.agents.live.harness = "claude-code".into();
+        live.agents.live.instance = None;
+        live.agents.live.lines.push(std::sync::Arc::new(ChatLine::Agent("**Read only**".into())));
+        assert!(matches!(chat.poll_live(&live), Some(AgentCommand::Live {
+            id: Some(id), text: None, instance: None, ..
+        }) if id == "one"));
+        let mut command = None;
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(300.0, 440.0), 1.0, 0.0, &[Event::Key(Key::Enter)]);
+        region(&mut ctx, "view", rect(0.0, 0.0, 300.0, 440.0), |ui| {
+            draw_external(ui, &mut chat, &live, &mut command);
+        });
+        ctx.end_frame();
+        assert!(command.is_none());
+        assert!(!chat.typing_message);
+        assert_eq!(chat.draft, "send this");
     }
 
     #[test]

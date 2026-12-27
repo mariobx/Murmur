@@ -25,6 +25,8 @@ pub(super) struct ChatState {
     folder: String,
     /// Selected ACP harness ID (auto-picked from installed harnesses, never hardcoded to Claude).
     harness: Option<String>,
+    /// Selected profile for New / Saved. Running chats keep their own account.
+    account: Option<String>,
     /// Show all built-in harnesses in the picker, not only installed ones.
     show_all_harnesses: bool,
     /// Approve everything the next agent asks. Off again after each start.
@@ -111,6 +113,7 @@ impl ChatState {
                 self.core = core_key.to_string();
                 let agent = agents.iter().find(|a| a.id == id).unwrap();
                 self.folder.clone_from(&agent.folder);
+                self.account.clone_from(&agent.account);
                 self.harness = resolve_core_harness(&agent.node, &live.agents.harnesses);
                 self.choose(Some(id));
                 return;
@@ -120,6 +123,7 @@ impl ChatState {
         if switched_core || self.agent.as_ref().is_some_and(|id| !id.starts_with("live:") && !has(id)) {
             self.core = core_key.to_string();
             self.folder = resolve_core_folder(core_key, live).unwrap_or_default();
+            self.account = None;
             self.harness = resolve_core_harness(core_key, &live.agents.harnesses);
             self.poll = None;
             let mut here = agents.iter().filter(|a| SwarmGraph::normalize_orch_key(&a.node) == core_key && a.folder == self.folder);
@@ -377,6 +381,49 @@ fn pick_folder(initial: &str) -> Option<String> {
     }
 }
 
+fn matching_accounts<'a>(chat: &ChatState, live: &'a LiveDataState) -> Vec<&'a str> {
+    let vendor = match chat.harness.as_deref() {
+        Some("claude-code") => "claude",
+        Some(id) => id,
+        None => return Vec::new(),
+    };
+    live.agents.accounts.iter()
+        .filter(|a| a.vendor == vendor && a.project == chat.folder.trim())
+        .map(|a| a.name.as_str())
+        .collect()
+}
+
+/// Never silently switch to the default login if a selected grant has disappeared.
+fn draw_account_picker(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataState) -> bool {
+    if let Some(error) = &live.agents.account_error {
+        ui.styled_text(error, small(10.5), SEMANTIC_AMBER);
+    }
+    let accounts = matching_accounts(chat, live);
+    if accounts.is_empty() && chat.account.is_none() {
+        return true;
+    }
+    let mut labels = vec!["Vendor default"];
+    labels.extend_from_slice(&accounts);
+    let mut index = chat.account.as_ref().map_or(0, |name| {
+        accounts.iter().position(|a| *a == name.as_str()).map_or_else(|| {
+            labels.push("Account unavailable");
+            labels.len() - 1
+        }, |i| i + 1)
+    });
+    ui.horizontal(|ui| {
+        ui.spacing = 6.0;
+        ui.styled_text("Account", small(11.0), TEXT_MUTED);
+        if ComboBox::new(&mut index, &labels).width((ui.available_width() - 4.0).max(100.0)).show(ui)
+            && index <= accounts.len()
+        {
+            chat.account = index.checked_sub(1).map(|i| accounts[i].to_owned());
+            chat.approve_all = false;
+        }
+    });
+    ui.space(6.0);
+    index <= accounts.len()
+}
+
 fn draw_start(
     ui: &mut Ui,
     chat: &mut ChatState,
@@ -425,6 +472,10 @@ fn draw_start(
                         let dot = if h.installed { Some(DOT_OK) } else { Some(DOT_IDLE) };
                         let pill_w = ((ui.available_width() - 8.0) / row.len() as f32).clamp(68.0, 118.0);
                         if swarm_compact_pill_btn(ui, &h.name, pill_w, active, dot) {
+                            if !active {
+                                chat.account = None;
+                                chat.approve_all = false;
+                            }
                             chat.harness = Some(h.id.clone());
                             chat.choose(None);
                         }
@@ -471,13 +522,14 @@ fn draw_start(
             chat.typing |= ui.add(field).focused;
         }
         ui.space(6.0);
+        let account_ready = draw_account_picker(ui, chat, live);
         // A warning, and the tick is white, like the accent of one theme.
         let accent = std::mem::replace(&mut ui.ctx.theme.accent, SEMANTIC_AMBER);
         ui.add(Checkbox::new(&mut chat.approve_all, "Approve everything"));
         ui.ctx.theme.accent = accent;
         ui.space(6.0);
         let label = if live.agents.starting { "Starting…" } else { "Start" };
-        let ready = !live.agents.starting && !chat.folder.trim().is_empty();
+        let ready = account_ready && !live.agents.starting && !chat.folder.trim().is_empty();
         ui.horizontal(|ui| {
             ui.spacing = 6.0;
             if swarm_hud_button(ui, label, None, 84.0, ready, ready) {
@@ -485,6 +537,7 @@ fn draw_start(
                     folder: chat.folder.trim().to_string(),
                     chat: None,
                     harness: chat.harness.clone(),
+                    account: chat.account.clone(),
                     approve_all: std::mem::take(&mut chat.approve_all),
                 });
             }
@@ -492,6 +545,7 @@ fn draw_start(
                 *command = Some(AgentCommand::ListChats {
                     folder: chat.folder.trim().to_string(),
                     harness: chat.harness.clone(),
+                    account: chat.account.clone(),
                 });
             }
             if live.agents.uses_token
@@ -506,7 +560,14 @@ fn draw_start(
 /// The chosen harness's saved chats of the folder in the field, to continue one of them.
 fn draw_saved_chats(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataState, command: &mut Option<AgentCommand>) {
     let folder = chat.folder.trim();
-    let shown = |chats: &&crate::agents::SavedChats| chats.folder == folder && chats.harness == chat.harness;
+    if let Some(name) = &chat.account
+        && !matching_accounts(chat, live).contains(&name.as_str())
+    {
+        return;
+    }
+    let shown = |chats: &&crate::agents::SavedChats| {
+        chats.folder == folder && chats.harness == chat.harness && chats.account == chat.account
+    };
     let Some(chats) = live.agents.chats.as_ref().filter(shown) else { return };
     ui.space(8.0);
     if chats.loading || chats.list.is_empty() {
@@ -537,6 +598,7 @@ fn draw_saved_chats(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataState, com
                         folder,
                         chat: chat_id,
                         harness: chat.harness.clone(),
+                        account: chat.account.clone(),
                         approve_all: std::mem::take(&mut chat.approve_all),
                     });
                 }
@@ -850,13 +912,14 @@ mod tests {
         let saved = SavedChat { id: "old".into(), title: "Blue".into(), age: Some(7200) };
         let harness = Some("claude-code".to_string());
         let chats = SavedChats {
-            folder: "/home/me/site".into(), harness: harness.clone(), loading: false, list: vec![saved],
+            folder: "/home/me/site".into(), harness: harness.clone(), account: None, loading: false, list: vec![saved],
         };
         screen.live.agents.chats = Some(chats);
         let open = SwarmAction::Agent(AgentCommand::Start {
             folder: "/home/me/site".into(),
             chat: Some("old".into()),
             harness: harness.clone(),
+            account: None,
             approve_all: false,
         });
         let click_all = |screen: &mut Screen| {
@@ -878,6 +941,9 @@ mod tests {
         screen.state.chat.harness = Some("hermes".into());
         assert!(!click_all(&mut screen).iter().any(continues));
         screen.state.chat.harness = harness;
+        screen.live.agents.chats.as_mut().unwrap().account = Some("work".into());
+        assert!(!click_all(&mut screen).iter().any(continues));
+        screen.live.agents.chats.as_mut().unwrap().account = None;
         assert!(click_all(&mut screen).contains(&open));
         screen.live.agents.starting = true;
         assert!(!click_all(&mut screen).contains(&open));
@@ -885,6 +951,34 @@ mod tests {
         assert_eq!(last_active(Some(7200)).0, "2 HOURS AGO");
         assert_eq!(last_active(Some(86400)).0, "1 DAY AGO");
         assert_eq!(last_active(Some(30)).1, SEMANTIC_AMBER);
+    }
+
+    #[test]
+    fn account_choices_are_scoped_to_the_harness_and_exact_project() {
+        use crate::agents::AccountOption;
+        let mut live = LiveDataState::default();
+        let chat = ChatState {
+            harness: Some("claude-code".into()), folder: "/project".into(), ..Default::default()
+        };
+        for (vendor, project, name) in [
+            ("claude", "/project", "Work"), ("claude", "/project", "Research"),
+            ("codex", "/project", "Other"), ("claude", "/other/project", "No"),
+            ("claude", "/project/child", "No"),
+        ] {
+            live.agents.accounts.push(AccountOption {
+                vendor: vendor.into(), project: project.into(), name: name.into(),
+            });
+        }
+        assert_eq!(matching_accounts(&chat, &live), ["Work", "Research"]);
+        let mut chat = chat;
+        chat.account = Some("Removed".into());
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(300.0, 120.0), 1.0, 0.0, &[]);
+        region(&mut ctx, "account", rect(0.0, 0.0, 300.0, 120.0), |ui| {
+            assert!(!draw_account_picker(ui, &mut chat, &live));
+        });
+        ctx.end_frame();
+        assert_eq!(chat.account.as_deref(), Some("Removed"));
     }
 
     #[test]

@@ -792,6 +792,8 @@ pub async fn run_orchestrate_file_tracked(
                 &current_user_prompt,
                 CliBridge {
                     workspace: Some(&workspace_root),
+                    account: None,
+                    delegate_id: None,
                     timeout_secs: attempt_timeout_secs,
                     secrets_env: Some(&state.config.secrets_env_path),
                 },

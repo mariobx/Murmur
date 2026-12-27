@@ -397,6 +397,8 @@ where
         workspace,
         timeout_secs,
         secrets_env: None,
+        account: None,
+        delegate_id: None,
     }
     .run_cli_bridge_prompt(kind, model, system, prompt, on_event)
     .await
@@ -408,6 +410,8 @@ pub(crate) struct CliBridge<'a> {
     pub workspace: Option<&'a Path>,
     pub timeout_secs: u64,
     pub secrets_env: Option<&'a Path>,
+    pub account: Option<&'a murmur_core::AgentAccount>,
+    pub delegate_id: Option<&'a str>,
 }
 
 impl CliBridge<'_> {
@@ -419,7 +423,7 @@ impl CliBridge<'_> {
         prompt: &str,
         on_event: impl FnMut(SwarmTokenKind, &str),
     ) -> Result<CliBridgeResult, String> {
-        let Self { workspace, timeout_secs, secrets_env } = self;
+        let Self { workspace, timeout_secs, secrets_env, account, delegate_id } = self;
         // Build the full prompt with system if provided
         let full_prompt = match system {
             Some(sys) => format!("{}\n\n{}", sys, prompt),
@@ -460,6 +464,13 @@ impl CliBridge<'_> {
             for key in murmur_core::list_secret_env_keys(path) {
                 cmd.env_remove(key);
             }
+        }
+        cmd.env_remove("MURMUR_DELEGATE_ID").env_remove("MURMUR_ACCOUNT");
+        if let Some(id) = delegate_id {
+            cmd.env("MURMUR_DELEGATE_ID", id);
+        }
+        if let Some(account) = account {
+            account.apply(cmd.as_std_mut());
         }
         cmd.current_dir(cwd);
         run_bridge_command(cmd, kind, timeout_secs, on_event).await

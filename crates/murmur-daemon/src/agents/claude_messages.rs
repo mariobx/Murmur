@@ -13,7 +13,6 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use super::claude_live;
 use crate::cli_bridge::find_in_path;
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -53,11 +52,10 @@ process.stdout.write(JSON.stringify({ id: info?.sessionId, cwd: info?.cwd, rows:
 ///
 /// `user` is only what the person typed. Everything Claude Code or another program added is left
 /// out, and so is a message whose writer is unknown.
-pub(crate) async fn read(folder: &Path, id: &str) -> Result<Vec<Value>, String> {
+pub(super) async fn read(folder: &Path, id: &str, open: &[Value]) -> Result<Vec<Value>, String> {
     let folder = tokio::fs::canonicalize(folder)
         .await
         .map_err(|_| "The folder can't be opened.")?;
-    let open = claude_live::discover(&folder).await?;
     if !open.iter().any(|chat| chat["id"] == id) {
         return Err(NOT_OPEN.into());
     }

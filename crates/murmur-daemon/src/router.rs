@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod private;
+mod borrow;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,15 +66,17 @@ pub fn router() -> Router<Arc<DaemonState>> {
         )
 }
 
-async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<HealthResponse> {
+async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<Value> {
     let probe = state.prober.probe_all(&state.config, false).await;
     let backends = probe.backend_health_map(&state.config);
-    Json(HealthResponse {
+    let mut health = serde_json::json!(HealthResponse {
         status: "ok".to_string(),
         provider: "local".to_string(),
         backends,
         aliases_count: state.registry.entries().len(),
-    })
+    });
+    health["private_requests"] = Value::from(1);
+    Json(health)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -84,7 +89,7 @@ async fn models_handler(
     State(state): State<Arc<DaemonState>>,
     headers: HeaderMap,
     Query(query): Query<ModelsQuery>,
-) -> Json<ModelsListResponse> {
+) -> Json<Value> {
     let local_only = query.local_only || headers.contains_key(REMOTE_PROBE_HEADER);
     let eff_cfg = state.effective_config();
     let (probe, remote_nodes) = if local_only {
@@ -113,11 +118,19 @@ async fn models_handler(
         now,
     );
     data.extend(build_remote_unified_models(&remote_nodes, now));
-    Json(ModelsListResponse {
+    let mut list = serde_json::json!(ModelsListResponse {
         object: "list".to_string(),
         data,
         backends,
-    })
+    });
+    if let Some(rows) = list["data"].as_array_mut() {
+        for row in rows {
+            let owned = row["id"].as_str().and_then(|id| private::own_backend(&state, &probe.probes, id))
+                .is_some_and(|kind| row["backend"] == serde_json::json!(kind));
+            row["place"] = Value::from(if owned { "own" } else { "hosted" });
+        }
+    }
+    Json(list)
 }
 
 async fn aliases_handler(State(state): State<Arc<DaemonState>>) -> Json<AliasesResponse> {
@@ -1150,10 +1163,21 @@ async fn proxy_openai_request(
     uri: OriginalUri,
     raw_body: Bytes,
 ) -> Response {
+    // Never let a malformed or unsupported private request fall through to tracing.
+    if incoming_headers.contains_key("x-murmur-private") || incoming_headers.contains_key("x-murmur-peer") {
+        if path != "/v1/chat/completions" {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        return private::serve(state, client_ip, incoming_headers, raw_body).await;
+    }
     let mut payload: Value = match serde_json::from_slice(&raw_body) {
         Ok(v) => v,
         Err(_) => return invalid_json_response("Request body must be valid JSON."),
     };
+    if payload["model"].as_str().is_some_and(|id| id.starts_with("thisbe/")) {
+        if path != "/v1/chat/completions" { return StatusCode::BAD_REQUEST.into_response(); }
+        return borrow::serve(state, client_ip, incoming_headers, payload).await;
+    }
     let is_llm_endpoint = matches!(path, "/v1/chat/completions" | "/v1/completions");
     let wants_stream = payload
         .get("stream")
@@ -1188,6 +1212,8 @@ async fn proxy_openai_request(
 
     let eff_cfg = state.effective_config();
     let effective_nodes = eff_cfg.effective_remote_nodes();
+    let _waiting = resolve_remote_node(&effective_nodes, &asked_model).is_none()
+        .then(|| state.owner_waiting());
     let target = if let Some((node, stripped_model)) =
         resolve_remote_node(&effective_nodes, &asked_model)
     {
@@ -1401,6 +1427,7 @@ async fn proxy_openai_request(
             || lower == "authorization"
             || lower == "content-type"
             || lower == "user-agent"
+            || lower.starts_with("x-thisbe-")
             || (is_llm_endpoint
                 && (lower.starts_with("x-murmur-") || lower.starts_with("x-hive-")))
         {

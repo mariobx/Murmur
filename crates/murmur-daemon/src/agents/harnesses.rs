@@ -319,6 +319,8 @@ fn build_launch_with(
             Ok(Launch {
                 name: "Custom ACP",
                 program,
+                account: None,
+                worker: false,
                 args,
                 env: Vec::new(),
                 env_remove,
@@ -364,6 +366,8 @@ fn build_launch_with(
             Ok(Launch {
                 name: spec.name,
                 program,
+                account: None,
+                worker: false,
                 args,
                 env,
                 env_remove,

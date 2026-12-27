@@ -29,10 +29,20 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str::<Value>(&text).ok()
 }
 
-fn curl_hook_command(url: &str, max_time: &str) -> String {
+fn legacy_curl_command(url: &str, max_time: &str) -> String {
     format!(
         "sh -c 'out=$(curl -q --noproxy \"*\" -sS --max-time {max_time} -X POST {url} -H \"Content-Type: application/json\" --data-binary @- 2>/dev/null) && [ -n \"$out\" ] && printf \"%s\" \"$out\" || printf \"{{}}\"'"
     )
+}
+
+fn curl_hook_command(url: &str, max_time: &str) -> String {
+    let command = legacy_curl_command(url, max_time);
+    if ![ANTIGRAVITY_HOOK, CLAUDE_CODE_HOOK, CODEX_HOOK].iter().any(|route| url.ends_with(route)) {
+        return command;
+    }
+    // A delegated process may have its own vendor hooks. Only send a single
+    // header with a simple ID. No header at all for a normal interactive chat.
+    command.replace("out=$(curl -q ", r#"set --; id=${MURMUR_DELEGATE_ID-}; case "$id" in *[!a-z0-9-]*) ;; cli-?*) set -- -H "X-Murmur-Delegate-Id: $id" ;; esac; out=$(curl -q "$@" "#)
 }
 
 fn grouped_hook_entry(url: &str, timeout: u64) -> Value {
@@ -572,7 +582,8 @@ fn generated(command: &Value, route: &str) -> bool {
     let Ok(port) = port.parse::<u16>() else { return false };
     let url = format!("http://127.0.0.1:{port}{route}");
     ["0.25", "0.5", "2", "3", "15"].iter().any(|time| {
-        let current = curl_hook_command(&url, time);
+        let current = legacy_curl_command(&url, time);
+        if cmd == curl_hook_command(&url, time) { return true; }
         cmd == current || cmd == current.replace("curl -q --noproxy \"*\" ", "curl ")
     })
 }
@@ -874,6 +885,39 @@ mod tests {
             harness: kind,
             enable_hooks,
             retire_legacy_local_orch: retire,
+        }
+    }
+
+    #[test]
+    fn reapplying_upgrades_only_generated_delegate_hooks() {
+        let url = format!("http://127.0.0.1:11435{CODEX_HOOK}");
+        let mut config = json!({"hooks":codex_hooks(11435)});
+        config["hooks"]["Stop"][0]["hooks"][0]["command"] = json!(legacy_curl_command(&url, "15"));
+        merge_hooks(&mut config, HarnessKind::Codex, 11435).unwrap();
+        assert_eq!(config["hooks"], codex_hooks(11435));
+        assert!(config["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str().unwrap().contains("X-Murmur-Delegate-Id"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn curl_header_is_optional_and_cannot_contain_newlines() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let curl = dir.path().join("curl");
+        std::fs::write(&curl, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let command = curl_hook_command("http://127.0.0.1:11435/api/v1/hooks/codex", "2");
+        for id in ["", "cli-7", "cli-7\nOther: value"] {
+            let result = std::process::Command::new("/bin/sh")
+                .args(["-c", &command])
+                .env_clear()
+                .env("PATH", std::env::join_paths([dir.path(), Path::new("/bin")]).unwrap())
+                .env("MURMUR_DELEGATE_ID", id)
+                .output().unwrap();
+            let options = String::from_utf8(result.stdout).unwrap();
+            assert!(options.contains("--data-binary\n@-"), "{options}");
+            assert_eq!(options.contains("X-Murmur-Delegate-Id: cli-7"), id == "cli-7");
         }
     }
 

@@ -19,7 +19,8 @@ use agent_client_protocol::v1::schema::{
     CompactionId, ContentBlock, CreateElicitationRequest,
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationCapabilities,
     ElicitationContentValue, ElicitationFormCapabilities, ElicitationMode, ElicitationScope, InitializeRequest,
-    ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    HttpHeader, ListSessionsRequest, LoadSessionRequest, McpServer, McpServerHttp, NewSessionRequest,
+    PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
     SessionNotification, SessionUpdate, SetSessionModeRequest, TextContent,
@@ -42,6 +43,9 @@ mod report;
 mod vendor_live;
 mod live;
 mod claude_live;
+mod claude_messages;
+mod worker;
+pub(crate) use worker::{named_worker_installed, run_worker};
 #[cfg(test)]
 mod tests;
 
@@ -62,6 +66,9 @@ pub struct Launch {
     /// The agent's name, as its hooks report it.
     name: &'static str,
     program: PathBuf,
+    account: Option<AccountLaunch>,
+    /// A delegated turn has no interactive approvals or injected MCP server.
+    worker: bool,
     args: Vec<String>,
     env: Vec<(String, String)>,
     /// Variables of this daemon that the agent must not see.
@@ -72,6 +79,34 @@ pub struct Launch {
     ask_mode: Option<String>,
     /// The user chose to approve everything this agent asks. Questions still wait for an answer.
     approve_all: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AccountLaunch {
+    profile: murmur_core::AgentAccount,
+    port: u16,
+}
+
+impl AccountLaunch {
+    /// Supply routing hints to this ACP session only. Never write to a vendor's settings.
+    fn server(&self) -> Result<McpServer, String> {
+        use std::fmt::Write;
+        let path = self.profile.project.to_str().ok_or("The project path must be UTF-8.")?;
+        let mut encoded = String::with_capacity(path.len());
+        for b in path.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(char::from(b));
+            } else {
+                write!(&mut encoded, "%{b:02X}").expect("write to String");
+            }
+        }
+        let url = format!("http://127.0.0.1:{}/mcp", self.port);
+        Ok(McpServer::Http(McpServerHttp::new("murmur", url).headers(vec![
+            HttpHeader::new("X-Murmur-Caller-Account", &self.profile.name),
+            HttpHeader::new("X-Murmur-Caller-Project", encoded),
+            HttpHeader::new("X-Murmur-Caller-Vendor", &self.profile.vendor),
+        ])))
+    }
 }
 
 impl Launch {
@@ -93,6 +128,8 @@ impl Launch {
         Self {
             name: "Claude Code",
             program: adapter,
+            account: None,
+            worker: false,
             args: Vec::new(),
             env: vec![("CLAUDE_CODE_EXECUTABLE".into(), claude.display().to_string())],
             env_remove: list_secret_env_keys(secrets_env),
@@ -210,6 +247,8 @@ struct Shared {
     /// The user stopped the turn, so everything asks again until the next message.
     stopped: AtomicBool,
     folder: PathBuf,
+    account_server: Option<McpServer>,
+    worker: bool,
     /// Messages of the chat that is being loaded, or `None` when none is.
     earlier: Mutex<Option<VecDeque<(bool, String)>>>,
     /// The tool of each call. Requests do not name it. `None` if a subagent made the call.
@@ -406,6 +445,9 @@ impl Agent {
             in_turn: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             folder: folder.clone(),
+            account_server: launch.account.as_ref().filter(|_| !launch.worker)
+                .map(AccountLaunch::server).transpose()?,
+            worker: launch.worker,
             earlier: Mutex::default(),
             tools: Mutex::default(),
             commands: Mutex::default(),
@@ -578,6 +620,10 @@ async fn converse(
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _connection| {
+                if on_permission.worker {
+                    on_permission.emit(AgentEvent::Refused(Value::Null));
+                    return responder.respond(permission_answer(&request, None));
+                }
                 if on_permission.session.get() != Some(&request.session_id) {
                     return responder.respond(permission_answer(&request, None));
                 }
@@ -610,6 +656,10 @@ async fn converse(
         )
         .on_receive_request(
             async move |request: CreateElicitationRequest, responder, _connection| {
+                if on_question.worker {
+                    on_question.emit(AgentEvent::Refused(Value::Null));
+                    return responder.respond(CreateElicitationResponse::new(ElicitationAction::Decline));
+                }
                 let ElicitationMode::Form(form) = request.mode else {
                     return responder.respond(CreateElicitationResponse::new(ElicitationAction::Decline));
                 };
@@ -632,8 +682,16 @@ async fn converse(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport, async move |agent| {
-            let session = open_session(&shared, &agent, session).await?;
-            let _ = ready.send(session.to_string());
+            // If the caller times out during startup, stop the adapter even if
+            // it never answers initialize or session/new.
+            let mut ready = ready;
+            let session = tokio::select! {
+                _ = ready.closed() => return Ok(()),
+                result = open_session(&shared, &agent, session) => result?,
+            };
+            if ready.send(session.to_string()).is_err() {
+                return Ok(());
+            }
             while let Some(order) = orders.recv().await {
                 match order {
                     Order::Prompt(text) => {
@@ -787,10 +845,12 @@ async fn open_session(
         .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
     let hello = InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities);
     let able = agent.send_request(hello).block_task().await?.agent_capabilities;
+    let servers: Vec<_> = shared.account_server.iter()
+        .filter(|_| able.mcp_capabilities.http).cloned().collect();
     let continued = matches!(session, Opening::Saved(_));
     let session = match session {
         Opening::New(session) => {
-            let id = agent.send_request(session).block_task().await?.session_id;
+            let id = agent.send_request(session.mcp_servers(servers)).block_task().await?.session_id;
             let _ = shared.session.set(id.clone());
             id
         }
@@ -800,13 +860,16 @@ async fn open_session(
         Opening::Saved(chat) => {
             let id = chat.session_id.clone();
             let _ = shared.session.set(id.clone());
+            if shared.account_server.is_some() && able.session_capabilities.list.is_none() {
+                return Err(failure("This agent cannot confirm the saved chat belongs to this account.".into()));
+            }
             if able.session_capabilities.list.is_some()
                 && !scoped_chats(agent, &chat.cwd).await?.iter().any(|row| row.id == id.0.as_ref())
             {
                 return Err(failure("This saved chat is unavailable in this folder. Refresh the list.".into()));
             }
             *lock(&shared.earlier) = Some(VecDeque::new());
-            agent.send_request(chat).block_task().await.map_err(|e| explain(e, &id))?;
+            agent.send_request(chat.mcp_servers(servers)).block_task().await.map_err(|e| explain(e, &id))?;
             id
         }
     };
@@ -902,6 +965,13 @@ impl Process {
         for name in &launch.env_remove {
             command.env_remove(name);
         }
+        if let Some(account) = &launch.account {
+            if folder != account.profile.project {
+                return Err("This account is unavailable in the selected project.".into());
+            }
+            account.profile.apply(command.as_std_mut());
+        }
+        // Account isolation removes ambient overrides. Restore the adapter’s own permission policy.
         command
             .envs(launch.env.iter().cloned())
             .stdin(Stdio::piped())

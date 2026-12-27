@@ -19,12 +19,12 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use murmur_core::{AppConfig, compose_orchestrator_id, normalize_harness_name};
+use murmur_core::{AgentAccount, AppConfig, compose_orchestrator_id, normalize_harness_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::{Agent, AgentEvent, Answers, Launch, harnesses, lock, report, saved_chats, to_json};
+use super::{AccountLaunch, Agent, AgentEvent, Answers, Launch, harnesses, lock, report, saved_chats, to_json};
 use crate::state::DaemonState;
 use crate::token::AgentToken;
 
@@ -86,6 +86,7 @@ pub(super) struct Entry {
     /// The agent's node in the swarm view. Agents of one kind in one folder share it.
     pub(super) node: String,
     pub(super) session_id: String,
+    account: Option<String>,
     folder: PathBuf,
     approve_all: bool,
     /// The agent's own hooks report this session too, so they write its traces.
@@ -194,6 +195,7 @@ impl Entry {
             "id": id,
             "node": self.node,
             "session_id": self.session_id,
+            "account": self.account,
             "folder": self.folder,
             "approve_all": self.approve_all,
             "working": working,
@@ -272,19 +274,31 @@ impl Agents {
     }
 
     /// How to start the harness with this id, or the first installed one.
-    fn launch_for(&self, harness: Option<&str>, config: &AppConfig) -> Result<Launch, String> {
-        match harness {
+    fn launch_for(
+        &self, harness: Option<&str>, config: &AppConfig, folder: &std::path::Path, account: Option<&str>,
+    ) -> Result<Launch, String> {
+        let profile = account.map(|name| {
+            let vendor = match harness {
+                Some("claude-code") => "claude",
+                Some(id @ ("codex" | "hermes" | "opencode")) => id,
+                _ => return Err("Choose an agent that supports separate accounts.".to_string()),
+            };
+            AgentAccount::resolve(folder, vendor, name)
+        }).transpose()?;
+        let mut launch = match harness {
             Some(_) => {
                 harnesses::build_launch(harness, config.custom_acp_command.as_deref(), &config.secrets_env_path)
             }
             None => (self.launch)(config),
-        }
+        }?;
+        launch.account = profile.map(|profile| AccountLaunch { profile, port: config.port });
+        Ok(launch)
     }
 
     async fn start(
         &self,
         state: &Arc<DaemonState>,
-        StartRequest { folder, chat, harness, approve_all }: StartRequest,
+        StartRequest { folder, chat, harness, account, approve_all }: StartRequest,
     ) -> Result<Value, Refusal> {
         Self::check_folder(&folder)?;
         if chat.as_deref().is_some_and(|chat| !super::saved_id(chat)) {
@@ -297,11 +311,13 @@ impl Agents {
         let id = format!("{:016x}", u64::from_be_bytes(id));
 
         let folder = folder.canonicalize().map_err(|e| failed(e.to_string()))?;
-        let mut launch = self.launch_for(harness.as_deref(), &state.config).map_err(failed)?;
+        let mut launch = self.launch_for(harness.as_deref(), &state.config, &folder, account.as_deref()).map_err(failed)?;
         launch.approve_all = approve_all;
         let name = launch.name;
+        let profile = launch.account.as_ref().map(|a| &a.profile);
+        let account = profile.map(|a| a.name.clone());
         if let Some(id) = chat.as_deref()
-            && super::live::already_open(name, &folder, id).await.map_err(failed)?
+            && super::live::already_open(name, &folder, id, profile).await.map_err(failed)?
         {
             return Err((StatusCode::CONFLICT, "That chat is already open. Use Live or the original client.".into()));
         }
@@ -310,6 +326,7 @@ impl Agents {
             name,
             node: compose_orchestrator_id(name, folder.to_str(), None),
             session_id: agent.session_id.clone(),
+            account,
             folder,
             approve_all,
             hooked: AtomicBool::new(false),
@@ -368,9 +385,6 @@ impl Agents {
 
 pub fn router(state: &Arc<DaemonState>) -> Router<Arc<DaemonState>> {
     Router::new()
-        .route("/api/v1/agents", post(start))
-        .route("/api/v1/agents/chats", get(chats))
-        .route("/api/v1/agents/live", post(super::live::handle))
         .route("/api/v1/agents/{id}", delete(remove))
         .route("/api/v1/agents/{id}/events", get(events))
         .route("/api/v1/agents/{id}/messages", post(message))
@@ -378,6 +392,10 @@ pub fn router(state: &Arc<DaemonState>) -> Router<Arc<DaemonState>> {
         .route("/api/v1/agents/{id}/permissions/{request}", post(answer_permission))
         .route("/api/v1/agents/{id}/allowed/{allowed}", delete(take_back))
         .route("/api/v1/agents/{id}/questions/{request}", post(answer_question))
+        .route_layer(axum::middleware::from_fn_with_state(Arc::clone(state), check_account))
+        .route("/api/v1/agents", post(start))
+        .route("/api/v1/agents/chats", get(chats))
+        .route("/api/v1/agents/live", post(super::live::handle))
         .route_layer(axum::middleware::from_fn_with_state(Arc::clone(state), check_on))
         // These also answer while agent control is off.
         .route("/api/v1/agents", get(list))
@@ -386,14 +404,32 @@ pub fn router(state: &Arc<DaemonState>) -> Router<Arc<DaemonState>> {
         .route_layer(axum::middleware::from_fn_with_state(Arc::clone(state), guard))
 }
 
+fn local(request: &Request) -> bool {
+    request.extensions().get::<ConnectInfo<SocketAddr>>().is_some_and(|p| p.0.ip().is_loopback())
+}
+
+const LOCAL_ACCOUNT: &str = "Named accounts are available only on this machine.";
+
+/// A remote controller cannot take over a local account session, even by ID.
+async fn check_account(
+    State(state): State<Arc<DaemonState>>, Path(params): Path<HashMap<String, String>>,
+    request: Request, next: Next,
+) -> Response {
+    if !local(&request)
+        && params.get("id").and_then(|id| state.agents.get(id).ok()).is_some_and(|e| e.account.is_some())
+    {
+        return refuse((StatusCode::NOT_FOUND, "No such agent.".into()));
+    }
+    next.run(request).await
+}
+
 async fn check_on(State(state): State<Arc<DaemonState>>, request: Request, next: Next) -> Response {
     if state.agents.is_on() { next.run(request).await } else { refuse((StatusCode::FORBIDDEN, OFF.into())) }
 }
 
 async fn guard(State(state): State<Arc<DaemonState>>, request: Request, next: Next) -> Response {
     let forbidden = |error: &str| refuse((StatusCode::FORBIDDEN, error.into()));
-    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
-    let is_loopback = peer.is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback());
+    let is_loopback = local(&request);
     if is_loopback {
         if let Err(error) = check_page(request.method(), request.headers()) {
             return forbidden(error);
@@ -448,10 +484,25 @@ fn check_page(method: &Method, headers: &HeaderMap) -> Result<(), &'static str> 
     Ok(())
 }
 
-async fn list(State(state): State<Arc<DaemonState>>) -> Json<Value> {
-    let running = lock(&state.agents.running);
-    let agents: Vec<_> = running.agents.iter().map(|(id, entry)| entry.describe(id)).collect();
-    Json(json!({ "on": running.on, "agents": agents }))
+async fn list(State(state): State<Arc<DaemonState>>, request: Request) -> Json<Value> {
+    let local = local(&request);
+    let (on, agents) = {
+        let running = lock(&state.agents.running);
+        let agents: Vec<_> = running.agents.iter().filter(|(_, e)| local || e.account.is_none())
+            .map(|(id, entry)| entry.describe(id)).collect();
+        (running.on, agents)
+    };
+    let mut reply = json!({ "on": on, "agents": agents });
+    if local && on {
+        // Keep login directories private. The server resolves aliases again at launch.
+        match AgentAccount::load() {
+            Ok(accounts) => reply["accounts"] = Value::Array(accounts.into_iter().map(|a|
+                json!({ "name": a.name, "vendor": a.vendor, "project": a.project })
+            ).collect()),
+            Err(_) => reply["account_error"] = json!("Could not read accounts. Check Providers."),
+        }
+    }
+    Json(reply)
 }
 
 #[derive(Deserialize)]
@@ -480,6 +531,7 @@ struct StartRequest {
     chat: Option<String>,
     /// Optional harness ID from `/api/v1/agents/harnesses`.
     harness: Option<String>,
+    account: Option<String>,
     /// Approve everything the agent asks. Only possible on this machine.
     #[serde(default)]
     approve_all: bool,
@@ -490,6 +542,9 @@ async fn start(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(request): Json<StartRequest>,
 ) -> Response {
+    if request.account.is_some() && !peer.ip().is_loopback() {
+        return refuse((StatusCode::FORBIDDEN, LOCAL_ACCOUNT.into()));
+    }
     if request.approve_all && !peer.ip().is_loopback() {
         let error = "an agent that never asks can only be started on the machine murmurd runs on";
         return refuse((StatusCode::FORBIDDEN, error.into()));
@@ -505,17 +560,22 @@ struct ChatsQuery {
     folder: PathBuf,
     /// Whose chats, as in [`StartRequest`].
     harness: Option<String>,
+    account: Option<String>,
 }
 
 /// Lists the saved chats of a folder.
 async fn chats(
     State(state): State<Arc<DaemonState>>,
-    Query(ChatsQuery { folder, harness }): Query<ChatsQuery>,
+    Query(ChatsQuery { folder, harness, account }): Query<ChatsQuery>,
+    request: Request,
 ) -> Response {
+    if account.is_some() && !local(&request) {
+        return refuse((StatusCode::FORBIDDEN, LOCAL_ACCOUNT.into()));
+    }
     if let Err(refusal) = Agents::check_folder(&folder) {
         return refuse(refusal);
     }
-    let listed = match state.agents.launch_for(harness.as_deref(), &state.config) {
+    let listed = match state.agents.launch_for(harness.as_deref(), &state.config, &folder, account.as_deref()) {
         Ok(launch) => saved_chats(launch, &folder).await,
         Err(error) => Err(error),
     };

@@ -2,6 +2,10 @@
 // Helpers of the database code are unused without it.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
 
+#[cfg(not(target_arch = "wasm32"))]
+mod accounts;
+#[cfg(not(target_arch = "wasm32"))]
+pub use accounts::AgentAccount;
 pub mod api;
 pub mod config;
 pub mod engines;
