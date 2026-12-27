@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use murmur_core::{AppConfig, TelemetryCollector, TelemetryStore};
-use murmur_daemon::token::AgentToken;
+use murmur_daemon::token::{AgentToken, local_key};
 use murmur_daemon::{DaemonState, build_router, spawn_sampler_task};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -20,9 +20,11 @@ Usage: murmurd [OPTIONS]
 Options:
   -h, --help     Print this help
   -V, --version  Print the version
+  --agent-key    Print the key for agent control in a browser on this machine.
+                 The desktop app finds it by itself.
   --new-agent-token
-                 Create the token that will protect agent control, replacing any
-                 earlier one, and print it. Restart murmurd to use it.
+                 Create the token for agent control from other machines, replacing
+                 any earlier one, and print it.
 
 Settings are read from ~/.config/murmur/config.toml. MURMUR_HOST and MURMUR_PORT
 override the listen address (default 127.0.0.1:11435).";
@@ -47,6 +49,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().skip(1).any(|arg| arg == "--new-agent-token") {
         println!("{}", AgentToken::create(&AgentToken::default_path())?);
         eprintln!("Keep this token safe. Murmur stores only a hash, so it can't be shown again.");
+        return Ok(());
+    }
+    if std::env::args().skip(1).any(|arg| arg == "--agent-key") {
+        println!("{}", local_key(&AppConfig::agent_key_path())?);
         return Ok(());
     }
 
@@ -81,11 +87,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&bind_addr).await?;
 
-    let state = Arc::new(
-        DaemonState::new(config.clone(), store, collector)
-            .with_config_path(config_path)
-            .with_agent_token(AgentToken::load(&AgentToken::default_path())),
-    );
+    let mut state = DaemonState::new(config.clone(), store, collector)
+        .with_config_path(config_path)
+        .with_agent_token(AgentToken::load(&AgentToken::default_path()));
+    match local_key(&AppConfig::agent_key_path()) {
+        Ok(key) => state = state.with_local_key(&key),
+        Err(error) => warn!(%error, "no local key; agent control needs a token on this machine too"),
+    }
+    let state = Arc::new(state);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let sampler_handle = spawn_sampler_task(Arc::clone(&state), shutdown_rx.clone()).await;
     let task_runner_handle =

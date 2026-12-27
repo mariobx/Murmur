@@ -82,6 +82,14 @@ mod imp {
             .is_ok()
     }
 
+    /// The key for agent control. `murmurd` on this machine keeps it in a file.
+    pub fn agent_key() -> Option<String> {
+        std::fs::read_to_string(murmur_core::AppConfig::agent_key_path()).ok().map(|key| key.trim().to_string())
+    }
+
+    /// Nothing to do: the key is in its file.
+    pub fn remember_agent_key(_key: Option<&str>) {}
+
     pub fn read_clipboard() -> Option<String> {
         if let Ok(mut cb) = arboard::Clipboard::new()
             && let Ok(text) = cb.get_text()
@@ -182,6 +190,28 @@ mod imp {
             w.open_with_url_and_target_and_features(url, "_blank", "noopener")
                 .is_ok()
         })
+    }
+
+    const AGENT_KEY: &str = "murmur-agent-key";
+
+    fn storage() -> Option<web_sys::Storage> {
+        web_sys::window()?.local_storage().ok()?
+    }
+
+    /// The key for agent control that was entered in this browser.
+    pub fn agent_key() -> Option<String> {
+        storage()?.get_item(AGENT_KEY).ok()?
+    }
+
+    /// Keeps the key for the next visit, or forgets it. Only Murmur's own page can read it.
+    pub fn remember_agent_key(key: Option<&str>) {
+        // Without storage the user enters it again next time.
+        if let Some(storage) = storage() {
+            let _ = match key {
+                Some(key) => storage.set_item(AGENT_KEY, key),
+                None => storage.remove_item(AGENT_KEY),
+            };
+        }
     }
 
     /// Browsers only offer the clipboard asynchronously, so the paste buttons

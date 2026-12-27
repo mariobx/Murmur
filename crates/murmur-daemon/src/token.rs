@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! The token that every agent control request will need, local ones included.
+//! What agent control requests need: a token, or on this machine the local key.
 //!
-//! Only its hash is stored, because an agent runs as the same user and could read the file.
-//! It is created with `murmurd --new-agent-token` and cannot be set through the API.
+//! The token is created with `murmurd --new-agent-token` and cannot be set through the API. Only
+//! its hash is stored.
+//!
+//! `murmurd` creates the local key by itself, and the desktop app reads it. Without it, anything an
+//! agent runs could approve that agent's next request. An agent that goes looking can still read
+//! the key, because it runs as the same user.
 
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
@@ -34,6 +38,47 @@ fn hash(token: &str) -> String {
     hex(&Sha256::digest(token))
 }
 
+fn random() -> io::Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(hex(&bytes))
+}
+
+fn write_private(path: &Path, line: &str) -> io::Result<()> {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(folder)?;
+    // Temporary files can only be read by their owner, and that stays so after the rename.
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    writeln!(file, "{line}")?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+fn is_private(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path).is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o077 == 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
+}
+
+/// The local key in `path`. Makes a new one if there is none, or if others could have read it.
+pub fn local_key(path: &Path) -> io::Result<String> {
+    if is_private(path) {
+        let known = std::fs::read_to_string(path)?;
+        let known = known.trim();
+        if known.len() == 64 && known.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(known.to_string());
+        }
+    }
+    let key = random()?;
+    write_private(path, &key)?;
+    Ok(key)
+}
+
 impl AgentToken {
     /// `agent-token.sha256`, next to `config.toml`.
     pub fn default_path() -> PathBuf {
@@ -42,17 +87,14 @@ impl AgentToken {
 
     /// Makes a new random token, stores its hash in `path` and returns the token.
     pub fn create(path: &Path) -> io::Result<String> {
-        let mut bytes = [0; 32];
-        getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-        let token = hex(&bytes);
-        let folder = path.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(folder)?;
-        // Temporary files can only be read by their owner, and that stays so after the rename.
-        let mut file = tempfile::NamedTempFile::new_in(folder)?;
-        writeln!(file, "{}", hash(&token))?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
+        let token = random()?;
+        write_private(path, &hash(&token))?;
         Ok(token)
+    }
+
+    /// Accepts this secret, whatever is in any file.
+    pub fn of(secret: &str) -> Self {
+        Self { hash: Some(hash(secret)), path: PathBuf::new() }
     }
 
     pub fn load(path: &Path) -> Self {
@@ -142,6 +184,27 @@ mod tests {
             assert_eq!(status(&token, &["Bearer "]), StatusCode::FORBIDDEN, "{broken:?}");
             assert!(!token.matches(broken));
         }
+    }
+
+    #[test]
+    fn the_local_key_stays_until_others_could_read_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("murmur/key");
+        let key = local_key(&path).unwrap();
+        assert_eq!(local_key(&path).unwrap(), key);
+        assert_eq!(status(&AgentToken::of(&key), &[&format!("Bearer {key}")]), StatusCode::OK);
+        assert_eq!(status(&AgentToken::of(&key), &["Bearer wrong"]), StatusCode::UNAUTHORIZED);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            mode(0o644);
+            let new = local_key(&path).unwrap();
+            assert_ne!(new, key);
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(local_key(&path).unwrap().len(), 64);
     }
 
     #[test]

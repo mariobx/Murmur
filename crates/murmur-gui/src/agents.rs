@@ -28,6 +28,7 @@ const LONG_LINE: usize = 4000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentCommand {
+    /// With this key or token, or if it is empty with the key that is already known here.
     SignIn(SecretString),
     SignOut,
     /// Turn agent control on or off. Turning it off ends every agent.
@@ -76,7 +77,9 @@ pub struct AgentsState {
     /// Counts sign-ins, so that nothing from an earlier one is shown.
     session: u64,
     pub access: Access,
-    /// Whether this session authenticated with a non-empty Bearer token.
+    /// No key is known here, so the user has to enter it.
+    pub needs_key: bool,
+    /// Whether the user entered the key or token, now or earlier in this browser.
     pub uses_token: bool,
     /// Whether agent control is on.
     pub on: bool,
@@ -350,6 +353,13 @@ fn describe(call: &Value) -> String {
     plain(command.or(call["title"].as_str()).unwrap_or("a tool"))
 }
 
+/// How to get the key, where the app doesn't have it.
+pub(crate) const KEY_HELP: &str = if cfg!(target_arch = "wasm32") {
+    "Run murmurd --agent-key on the machine murmurd runs on and paste the key here. This browser remembers it."
+} else {
+    "Run murmurd --agent-key on the machine murmurd runs on and paste the key here. Murmur forgets it when it closes."
+};
+
 /// Whether requests to this address stay on this machine.
 fn is_local(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| {
@@ -368,6 +378,8 @@ struct Session {
     number: u64,
     url: String,
     token: SecretString,
+    /// The user entered the token. Otherwise it is this machine's own key.
+    entered: bool,
     http: reqwest::Client,
     state: Arc<Mutex<LiveDataState>>,
     waker: Arc<Mutex<Option<Waker>>>,
@@ -420,10 +432,12 @@ impl Session {
         } else {
             None
         };
-        let uses_token = !self.token.expose().is_empty();
         self.update(|agents| {
+            if self.entered && agents.access != Access::In {
+                platform::remember_agent_key(Some(self.token.expose()));
+            }
             agents.access = Access::In;
-            agents.uses_token = uses_token;
+            agents.uses_token = self.entered;
             agents.on = reply["on"] != false;
             agents.lost = false;
             if let Some(harnesses) = fetched_harnesses {
@@ -446,7 +460,8 @@ impl Session {
                     let out = refused || agents.access == Access::Checking;
                     if out {
                         agents.sign_out();
-                        agents.error = Some(failure.error);
+                        agents.needs_key = refused && self.token.expose().is_empty();
+                        agents.error = (!agents.needs_key).then_some(failure.error);
                     }
                     agents.lost = !out;
                     out
@@ -590,6 +605,11 @@ impl Session {
 }
 
 impl AgentsState {
+    /// Whether to sign in with the key that is known here.
+    pub fn can_sign_in(&self) -> bool {
+        self.access == Access::Out && self.error.is_none() && !self.needs_key
+    }
+
     /// Forgets everything, and drops what is still on its way.
     fn sign_out(&mut self) {
         *self = Self { session: self.session + 1, ..Self::default() };
@@ -621,7 +641,10 @@ impl AgentLink {
     pub(crate) fn handle(&mut self, url: &str, command: AgentCommand) {
         match command {
             AgentCommand::SignIn(token) => self.sign_in(url, token),
-            AgentCommand::SignOut => self.sign_out(),
+            AgentCommand::SignOut => {
+                platform::remember_agent_key(None);
+                self.sign_out();
+            }
             AgentCommand::Show(id) => self.show(id),
             command => {
                 if let Some(session) = self.session.clone() {
@@ -638,11 +661,18 @@ impl AgentLink {
             live.agents.error = Some("Agents can only be controlled on the machine murmurd runs on.".into());
             return;
         }
+        let entered = !token.expose().is_empty() || cfg!(target_arch = "wasm32");
+        let token = if token.expose().is_empty() {
+            SecretString::new(platform::agent_key().unwrap_or_default())
+        } else {
+            token
+        };
         live.agents.access = Access::Checking;
         let session = Session {
             number: live.agents.session,
             url: url.to_string(),
             token,
+            entered,
             http: self.http.clone(),
             state: Arc::clone(&self.state),
             waker: Arc::clone(&self.waker),
@@ -879,6 +909,7 @@ mod tests {
         let (url, seen) = fake_daemon();
         let (mut link, state) = link();
 
+        assert!(state.lock().unwrap().agents.can_sign_in());
         link.handle(&url, AgentCommand::SignIn(SecretString::new("wrong")));
         let agents = until(&state, |agents| agents.error.is_some()).await;
         assert_eq!(agents.error.as_deref(), Some("wrong token"));
