@@ -108,6 +108,27 @@ Step 3 keeps it running in the background. Without the setup wizard, add your GP
 
 Use the in-app **Connect** wizard (Step 3) for 1-click copy snippets or explicit **Preview & Apply (with `.murmur.bak` backup)** auto-configuration.
 
+### Delegate to a local coding agent
+
+From a loopback MCP client, use `codex-cli/default` or `claude-cli/default` in
+`delegate` or `delegate_parallel` to start the installed, signed-in CLI. Replace
+`default` with a model name to override the CLI's choice. For example, the
+following arguments ask Codex to check a calculation.
+
+```json
+{"model":"codex-cli/default","prompt":"What is seven times six?","timeout_secs":60}
+```
+
+Each attempt starts in a new temporary directory unless you supply an absolute
+`workspace` directory. The CLI runs as the daemon user with its own permissions
+and may use your subscription. The temporary directory only sets the working
+directory. Each attempt has one deadline, including streaming and process exit.
+`verify_cmd` and `retries` work as for other models.
+
+A remote client cannot start either CLI. A single CLI target causes rejection of
+the entire remote batch before any task runs. These targets are not available
+through the HTTP chat gateway.
+
 ---
 
 ## Control Agents from Murmur
@@ -196,7 +217,7 @@ protocol = "openai"
 - **Safe Default Bind:** `murmurd` binds exclusively to `127.0.0.1:11435` unless explicitly configured otherwise.
 - **Loopback + CSRF Protection:** Local admin endpoints (`/api/v1/secrets`, `/api/v1/providers/test`, `/api/v1/providers/nodes`, `/api/v1/onboarding/*`) reject non-loopback peers (even if `host = "0.0.0.0"`) and block cross-origin browser `Origin` headers with `403 Forbidden`.
 - **Browser Guard:** Web pages can only use the gateway, traces, and live stream if they are served from localhost or listed in `allowed_origins`. Admin endpoints and `/mcp` accept localhost pages only. Behind a reverse proxy on the same machine, list the public origin in `allowed_origins`. CLI tools, SDKs, hooks, and peer Murmur nodes are unaffected.
-- **MCP Guard:** `/mcp` blocks cross-origin browser requests the same way. Clients on other machines can use `list_fleet`, `delegate`, `delegate_parallel`, `report_status`, and `route_task`; tools that run commands, write files, or change settings work only over loopback, and so does `verify_cmd` in `delegate`.
+- **MCP Guard:** `/mcp` blocks cross-origin browser requests the same way. Clients on other machines can use `list_fleet`, `delegate`, `delegate_parallel`, `report_status`, and `route_task`. Tools that run commands, write files, or change settings require loopback. This includes CLI targets and `verify_cmd` in both delegation tools.
 - **Agent Control:** Off by default. Every request needs a key, also the one that turns it on, so that what an agent runs can't simply approve the agent's next request. `murmurd` creates the key in `~/.config/murmur/agent-local.key`, which only your user can read; the desktop app reads it from there. Delete the file and restart `murmurd` to replace it. An agent runs as you too, so don't approve a command that reads this file. Requests from other machines need the token from `murmurd --new-agent-token` instead. Murmur has no HTTPS of its own, so don't send that token over a network you don't trust. In a browser, only Murmur's own page is accepted. Each approval answers one request, once, unless you allow edits in the folder, one exact command or web searches for that agent. That is kept in memory, never covers hidden files or the agent's subagents, and ends with the agent. The agent's own "always allow" options are not offered. Agents don't get the key or the token, and approvals are not available through MCP. Don't approve commands that run `murmurd --agent-key` or `murmurd --new-agent-token`, or change Murmur's files, because an agent could use them to get control.
 - **Secret Isolation:** API keys saved through the GUI are written atomically to `~/.config/murmur/secrets.env` with `chmod 0600` permissions, wrapped in redacted `SecretString` types, never echoed by API endpoints, and never written to `config.toml` or logs.
 - **Non-Destructive Auto-Configure:** Optional orchestrator setup previews exact target files before writing and creates a `.murmur.bak` backup of any pre-existing file.

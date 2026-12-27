@@ -14,7 +14,7 @@ use murmur_core::{
     MURMUR_HDR_REASON, MURMUR_HDR_SESSION, MURMUR_HDR_TASK, MURMUR_HDR_WORKSPACE,
     OrchestrateBatchRequest, OrchestrateFileRequest, OrchestrateSpawnResponse, OrchestratorMode,
     OrchestratorModeResponse, OrchestratorModeUpdateRequest, ProfileSetRequest, RoutingScope,
-    ScheduledTaskRecord, SlotResidencyStatus, SwarmEvent, TaskActionKind, TaskActionResponse,
+    ScheduledTaskRecord, SlotResidencyStatus, SubscriptionBridgeKind, SwarmEvent, TaskActionKind, TaskActionResponse,
     TaskKind, TaskOrbState, TaskTriggerKind, compose_orchestrator_id, normalize_harness_name,
     truncate_utf8,
 };
@@ -26,9 +26,11 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
 use crate::api::{OptionalPeerAddr, ensure_no_cross_origin};
-use crate::orchestrator::signatures::extract_code_from_response;
+use crate::orchestrator::signatures::{extract_code_from_response, resolve_workspace_root};
+use crate::cli_bridge::CliBridge;
+use crate::router::SwarmRunGuard;
 use crate::orchestrator::worker::{
-    DEFAULT_RETRIES, VERIFY_FAIL_HEAD_BYTES, VERIFY_FAIL_TAIL_BYTES, run_verify_cmd,
+    DEFAULT_RETRIES, VERIFY_FAIL_HEAD_BYTES, VERIFY_FAIL_TAIL_BYTES, call_cli_bridge, cli_bridge_kind, run_verify_cmd,
     truncate_head_tail,
 };
 use crate::state::{DaemonState, now_epoch_ms};
@@ -87,7 +89,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "delegate",
-            "description": "Delegate a prompt to any model (local, remote, or 'auto') via Murmur's gateway using streaming SSE and timeouts.",
+            "description": "Delegate a prompt to a model. On loopback only, codex-cli/<model> and claude-cli/<model> start local coding agents. Use default for the CLI’s configured model.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -95,7 +97,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "model": { "type": "string", "default": "auto", "description": "Target model ID or 'auto'." },
                     "system": { "type": "string", "description": "Optional system message." },
                     "orchestrator": { "type": "string", "description": "Orchestrator name for tracing." },
-                    "workspace": { "type": "string", "description": "Optional project/workspace folder name for multi-project Core attribution." },
+                    "workspace": { "type": "string", "description": "Project label for attribution. For CLI agents use an absolute working directory or omit for a new empty directory." },
                     "session_id": { "type": "string", "description": "Optional conversation/tab session ID." },
                     "agent_name": { "type": "string", "description": "Agent name for tracing." },
                     "parent_request_id": { "type": "string", "description": "Parent request ID for nested calls." },
@@ -104,7 +106,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "max_tokens": { "type": "integer", "description": "Maximum tokens to generate." },
                     "temperature": { "type": "number", "description": "Sampling temperature." },
                     "no_think": { "type": "boolean", "description": "Request non-thinking mode where supported." },
-                    "timeout_secs": { "type": "integer", "default": 120, "description": "Total request timeout in seconds (10..=600)." },
+                    "timeout_secs": { "type": "integer", "default": 120, "description": "Timeout per attempt in seconds (1..=600 for CLI agents, 10..=600 otherwise)." },
                     "include_reasoning": { "type": "boolean", "default": false, "description": "Include raw reasoning_content in the reply (default false to save tokens)." },
                     "verify_cmd": { "type": "string", "description": "Optional shell command that checks the answer. It runs in a temporary folder holding only the answer. If it fails, the model gets its output and tries again; the reply then has verified, attempts and verify_output." },
                     "verify_file": { "type": "string", "default": "answer.txt", "description": "File name to save the answer under for verify_cmd, such as answer.py. Only the longest code block is saved, or the whole answer if it has none or the name ends in .md." },
@@ -117,7 +119,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "delegate_parallel",
-            "description": "Fan out N prompts concurrently across chosen endpoints for parallel swarm blooms.",
+            "description": "Run prompts concurrently. CLI models and verify_cmd require loopback for the entire batch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -129,6 +131,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                                 "prompt": { "type": "string" },
                                 "model": { "type": "string" },
                                 "system": { "type": "string" },
+                                "workspace": { "type": "string", "description": "Overrides the batch workspace. CLI models require an absolute directory if supplied." },
                                 "agent_name": { "type": "string" },
                                 "task_type": { "type": "string" },
                                 "route_reason": { "type": "string" },
@@ -421,10 +424,16 @@ const REMOTE_SAFE_TOOLS: &[&str] = &[
     "route_task",
 ];
 
-/// Whether a `delegate` or `delegate_parallel` call would run a command here.
-fn has_verify_cmd(args: &Value) -> bool {
-    let set = |v: &Value| v.get("verify_cmd").is_some_and(|c| !c.is_null());
-    set(args) || args.get("tasks").and_then(Value::as_array).is_some_and(|t| t.iter().any(set))
+/// Only an explicit CLI target can start an agent. Never interpret an auto-selected
+/// model name from a provider as a request to run a local process.
+fn delegate_cli(args: &Value) -> Option<(SubscriptionBridgeKind, &str)> {
+    let (node, model) = args.get("model")?.as_str()?.split_once('/')?;
+    Some((cli_bridge_kind(&node.trim().to_ascii_lowercase())?, model.trim()))
+}
+
+/// Validate the entire batch before any task starts.
+fn any_delegate(args: &Value, check: fn(&Value) -> bool) -> bool {
+    check(args) || args.get("tasks").and_then(Value::as_array).is_some_and(|t| t.iter().any(check))
 }
 
 /// POST /mcp — JSON-RPC 2.0 MCP handler.
@@ -504,13 +513,22 @@ pub(crate) async fn mcp_post_handler(
                         "text": format!("Tool '{name}' is restricted to loopback (127.0.0.1 / ::1)")
                     }]
                 }),
-                "delegate" | "delegate_parallel" if peer.is_remote() && has_verify_cmd(&args) => json!({
-                    "isError": true,
-                    "content": [{
-                        "type": "text",
-                        "text": "verify_cmd is restricted to loopback (127.0.0.1 / ::1)"
-                    }]
-                }),
+                "delegate" | "delegate_parallel"
+                    if !peer.is_loopback() && any_delegate(&args, |a| delegate_cli(a).is_some()) => json!({
+                        "isError": true,
+                        "content": [{
+                            "type": "text",
+                            "text": "CLI delegation is restricted to loopback (127.0.0.1 / ::1)"
+                        }]
+                    }),
+                "delegate" | "delegate_parallel"
+                    if peer.is_remote() && any_delegate(&args, |a| !a["verify_cmd"].is_null()) => json!({
+                        "isError": true,
+                        "content": [{
+                            "type": "text",
+                            "text": "verify_cmd is restricted to loopback (127.0.0.1 / ::1)"
+                        }]
+                    }),
                 "list_fleet" => handle_list_fleet(&state, &args).await,
                 "delegate" => wrap_tool_json(handle_delegate(&state, &args).await),
                 "delegate_parallel" => wrap_tool_json(handle_delegate_parallel(&state, &args).await),
@@ -1003,15 +1021,100 @@ async fn delegate_once(state: &Arc<DaemonState>, args: &Value, feedback: &str) -
     let max_tokens = args.get("max_tokens").and_then(|v| v.as_u64());
     let temperature = args.get("temperature").and_then(|v| v.as_f64());
     let no_think = args.get("no_think").and_then(|v| v.as_bool());
+    let cli = delegate_cli(args);
     let timeout_secs = args
         .get("timeout_secs")
         .and_then(|v| v.as_u64())
         .unwrap_or(120)
-        .clamp(10, 600);
+        .clamp(if cli.is_some() { 1 } else { 10 }, 600);
     let include_reasoning = args
         .get("include_reasoning")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+
+    if let Some((kind, cli_model)) = cli {
+        if cli_model.is_empty() {
+            return json!({"ok": false, "error": "Specify a CLI model name or default"});
+        }
+        let folder = match workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(path) if !Path::new(path).is_absolute() => {
+                return json!({"ok": false, "error": "CLI workspace must be an absolute directory"});
+            }
+            Some(path) => match resolve_workspace_root(path, true) {
+                Ok(folder) => Some(folder),
+                Err(error) => return json!({"ok": false, "error": error}),
+            },
+        };
+        let node = kind.node_name();
+        let request_id = format!("cli-{}", state.next_request_id());
+        let mut run = SwarmRunGuard::new(
+            Arc::clone(state),
+            request_id.clone(),
+            request_id.clone(),
+            node.into(),
+            cli_model.into(),
+            None,
+            Instant::now(),
+        );
+        state.record_swarm_event(SwarmEvent::Dispatch {
+            ts_ms: now_epoch_ms(),
+            request_id: request_id.clone(),
+            correlation_id: Some(request_id.clone()),
+            parent_request_id,
+            orchestrator: orchestrator.unwrap_or_else(|| "MCP Client".into()),
+            agent_name,
+            node: node.into(),
+            backend: BackendKind::Remote,
+            model: cli_model.into(),
+            asked_model: model.clone(),
+            task_type,
+            route_reason,
+            attempt: None,
+            prompt_preview: truncate_utf8(&prompt, 4096),
+            system_preview: system.as_deref().map(|s| truncate_utf8(s, 1024)),
+            stream: true,
+            trace_id: None,
+            span_id: None,
+        });
+        let result = call_cli_bridge(
+            kind,
+            cli_model,
+            system.as_deref().unwrap_or_default(),
+            &format!("{prompt}{feedback}"),
+            CliBridge {
+                workspace: folder.as_deref(),
+                timeout_secs,
+                secrets_env: Some(&state.config.secrets_env_path),
+            },
+            |token, text| run.record_token(token, text, 0.0),
+        )
+        .await;
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => {
+                run.set_error(Some(500), &error);
+                return json!({"ok": false, "model": model, "request_id": request_id, "error": error});
+            }
+        };
+        run.set_status(200);
+        run.set_usage(Some(reply.prompt_tokens), Some(reply.completion_tokens), None);
+        let mut out = json!({
+            "ok": true,
+            "model": model,
+            "request_id": request_id,
+            "content": reply.content,
+            "usage": {
+                "prompt_tokens": reply.prompt_tokens,
+                "completion_tokens": reply.completion_tokens,
+                "total_tokens": reply.prompt_tokens.saturating_add(reply.completion_tokens),
+            },
+        });
+        if include_reasoning && !reply.reasoning.is_empty() {
+            out["reasoning_content"] = json!(reply.reasoning);
+        }
+        return out;
+    }
 
     let mut messages = Vec::new();
     if let Some(ref sys) = system {

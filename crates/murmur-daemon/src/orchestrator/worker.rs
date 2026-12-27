@@ -21,7 +21,7 @@ use super::signatures::{
     detect_refusal_prose, extract_api_signatures, extract_code_from_response, resolve_jailed_path,
     resolve_workspace_root, splice_line_slice,
 };
-use crate::cli_bridge::run_cli_bridge_prompt;
+use crate::cli_bridge::{CliBridge, CliBridgeResult};
 use crate::router::{resolve_remote_node, with_sanitized_header};
 use crate::state::{DaemonState, now_epoch_ms};
 use murmur_core::{
@@ -112,11 +112,11 @@ fn is_single_gpu_tunnel_url(url: &str) -> bool {
 
 /// Returns `true` if the node name corresponds to a subscription CLI bridge.
 fn is_cli_bridge_node(node: &str) -> bool {
-    matches!(node, "claude-cli" | "codex-cli")
+    cli_bridge_kind(node).is_some()
 }
 
 /// Returns the `SubscriptionBridgeKind` for a CLI bridge node, if applicable.
-fn cli_bridge_kind(node: &str) -> Option<SubscriptionBridgeKind> {
+pub(crate) fn cli_bridge_kind(node: &str) -> Option<SubscriptionBridgeKind> {
     match node {
         "claude-cli" => Some(SubscriptionBridgeKind::ClaudeCli),
         "codex-cli" => Some(SubscriptionBridgeKind::CodexCli),
@@ -783,10 +783,28 @@ pub async fn run_orchestrate_file_tracked(
         );
 
         let attempt_start = Instant::now();
-        let call_result = if is_cli_bridge_node(&node) {
-            call_cli_bridge(&node, &model, &system_prompt, &current_user_prompt, &workspace_root)
-                .await
-                .map_err(CallError::Transient)
+        let call_result = if let Some(kind) = cli_bridge_kind(&node) {
+            call_cli_bridge(
+                kind,
+                &model,
+                &system_prompt,
+                &current_user_prompt,
+                CliBridge {
+                    workspace: Some(&workspace_root),
+                    timeout_secs: attempt_timeout_secs,
+                    secrets_env: Some(&state.config.secrets_env_path),
+                },
+                |_, _| {},
+            )
+            .await
+            .map(|out| ModelCallResult {
+                content: out.content,
+                prompt_tokens: out.prompt_tokens,
+                completion_tokens: out.completion_tokens,
+                reasoning_chars: out.reasoning.chars().count(),
+                finish_reason: None,
+            })
+            .map_err(CallError::Transient)
         } else {
             call_loopback(
                 &state,
@@ -2270,36 +2288,21 @@ async fn call_loopback(
 }
 
 /// Call a logged-in subscription CLI bridge.
-async fn call_cli_bridge(
-    node: &str,
+pub(crate) async fn call_cli_bridge(
+    kind: SubscriptionBridgeKind,
     model: &str,
     system: &str,
     user: &str,
-    workspace_root: &Path,
-) -> Result<ModelCallResult, String> {
-    let kind = cli_bridge_kind(node).ok_or_else(|| format!("unknown CLI bridge node: {node}"))?;
-    let sys_opt = if system.is_empty() {
-        None
-    } else {
-        Some(system)
-    };
-    let out = run_cli_bridge_prompt(
-        kind,
-        Some(model),
-        sys_opt,
-        user,
-        Some(workspace_root),
-        VERIFY_TIMEOUT_SECS,
-        |_kind, _chunk| {},
-    )
-    .await?;
-    Ok(ModelCallResult {
-        content: out.content,
-        prompt_tokens: out.prompt_tokens,
-        completion_tokens: out.completion_tokens,
-        reasoning_chars: 0,
-        finish_reason: None,
-    })
+    bridge: CliBridge<'_>,
+    on_event: impl FnMut(murmur_core::SwarmTokenKind, &str),
+) -> Result<CliBridgeResult, String> {
+    let out = bridge
+        .run_cli_bridge_prompt(kind, Some(model), (!system.is_empty()).then_some(system), user, on_event)
+        .await?;
+    if !out.ok {
+        return Err(out.error.unwrap_or_else(|| format!("{} failed", kind.display_name())));
+    }
+    Ok(out)
 }
 
 /// Write raw `bytes` to `target_path` atomically via a temp sibling + rename.
@@ -2329,7 +2332,7 @@ fn write_atomic(target_path: &Path, content: &str) -> std::io::Result<()> {
 /// Kills a shell command and everything it started, unless it finished first. Dropping it covers
 /// both timeouts and cancelled jobs.
 #[cfg(unix)]
-struct KillGroup(Option<rustix::process::Pid>);
+pub(crate) struct KillGroup(pub(crate) Option<rustix::process::Pid>);
 
 #[cfg(unix)]
 impl Drop for KillGroup {

@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use murmur_core::{SubscriptionBridgeKind, SubscriptionBridgeStatus, SwarmTokenKind};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
-use tokio::time::{timeout, Duration};
+use tokio::time::{Duration, Instant, timeout_at};
 
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
@@ -160,6 +160,10 @@ pub enum CliStreamEvent {
 
 /// Parses NDJSON output from `claude -p --output-format stream-json --verbose`.
 pub fn parse_claude_stream_json_line(line: &str) -> Vec<CliStreamEvent> {
+    parse_claude_line(line, true)
+}
+
+fn parse_claude_line(line: &str, include_result_text: bool) -> Vec<CliStreamEvent> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -230,11 +234,12 @@ pub fn parse_claude_stream_json_line(line: &str) -> Vec<CliStreamEvent> {
             }
         }
         Some("result") => {
-            // Check for error
-            if value.get("is_error").and_then(|e| e.as_bool()).unwrap_or(false) {
+            let is_error = value.get("is_error").and_then(|e| e.as_bool()).unwrap_or(false);
+            if is_error {
                 let error_msg = value
                     .get("error")
                     .and_then(|e| e.as_str())
+                    .or_else(|| value.get("result").and_then(|r| r.as_str()))
                     .unwrap_or("Unknown error")
                     .to_string();
                 events.push(CliStreamEvent::Error(error_msg));
@@ -256,8 +261,9 @@ pub fn parse_claude_stream_json_line(line: &str) -> Vec<CliStreamEvent> {
                 });
             }
 
-            // If there's a result string, emit as output
-            if let Some(result_str) = value.get("result").and_then(|r| r.as_str())
+            // Claude usually repeats the assistant's answer in the final result.
+            if include_result_text && !is_error
+                && let Some(result_str) = value.get("result").and_then(|r| r.as_str())
                 && !result_str.is_empty()
             {
                 events.push(CliStreamEvent::Output(result_str.to_string()));
@@ -336,7 +342,7 @@ pub fn parse_codex_jsonl_line(line: &str) -> Vec<CliStreamEvent> {
         Some("error") | Some("turn.failed") => {
             let error_msg = value
                 .get("error")
-                .and_then(|e| e.as_str())
+                .and_then(|e| e.as_str().or_else(|| e.get("message")?.as_str()))
                 .or_else(|| value.get("message").and_then(|m| m.as_str()))
                 .unwrap_or("Unknown error")
                 .to_string();
@@ -367,66 +373,110 @@ pub async fn run_cli_bridge_prompt<F>(
     prompt: &str,
     workspace: Option<&Path>,
     timeout_secs: u64,
-    mut on_event: F,
+    on_event: F,
 ) -> Result<CliBridgeResult, String>
 where
     F: FnMut(SwarmTokenKind, &str),
 {
-    // Build the full prompt with system if provided
-    let full_prompt = match system {
-        Some(sys) => format!("{}\n\n{}", sys, prompt),
-        None => prompt.to_string(),
-    };
+    CliBridge {
+        workspace,
+        timeout_secs,
+        secrets_env: None,
+    }
+    .run_cli_bridge_prompt(kind, model, system, prompt, on_event)
+    .await
+}
 
-    let explicit_model = model
-        .map(str::trim)
-        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
-    // Build command based on kind
-    let (mut cmd, binary_name) = match kind {
-        SubscriptionBridgeKind::ClaudeCli => {
-            let mut c = Command::new("claude");
-            c.arg("-p")
-                .arg(&full_prompt)
-                .arg("--output-format")
-                .arg("stream-json")
-                .arg("--verbose")
-                .arg("--permission-mode")
-                .arg("default");
-            if let Some(m) = explicit_model {
-                c.arg("--model").arg(m);
-            }
-            (c, "claude")
-        }
-        SubscriptionBridgeKind::CodexCli => {
-            let mut c = Command::new("codex");
-            c.arg("exec").arg("--json");
-            if let Some(m) = explicit_model {
-                c.arg("--model").arg(m);
-            }
-            c.arg(&full_prompt);
-            (c, "codex")
-        }
-    };
+/// Daemon calls use the same prompt runner but strip the daemon's provider keys
+/// from the child environment, just like Swarm Chat.
+pub(crate) struct CliBridge<'a> {
+    pub workspace: Option<&'a Path>,
+    pub timeout_secs: u64,
+    pub secrets_env: Option<&'a Path>,
+}
 
-    // Configure process
+impl CliBridge<'_> {
+    pub(crate) async fn run_cli_bridge_prompt(
+        self,
+        kind: SubscriptionBridgeKind,
+        model: Option<&str>,
+        system: Option<&str>,
+        prompt: &str,
+        on_event: impl FnMut(SwarmTokenKind, &str),
+    ) -> Result<CliBridgeResult, String> {
+        let Self { workspace, timeout_secs, secrets_env } = self;
+        // Build the full prompt with system if provided
+        let full_prompt = match system {
+            Some(sys) => format!("{}\n\n{}", sys, prompt),
+            None => prompt.to_string(),
+        };
+
+        let explicit_model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
+        if explicit_model.is_some_and(|m| m.starts_with('-')) {
+            return Err("CLI model names cannot start with '-'".to_string());
+        }
+
+        // Keep this directory alive for the whole command, including the final wait.
+        let temporary;
+        let cwd = match workspace {
+            Some(path) => path,
+            None => {
+                temporary = tempfile::tempdir().map_err(|e| format!("Cannot create CLI workspace: {e}"))?;
+                temporary.path()
+            }
+        };
+        let mut cmd = match kind {
+            SubscriptionBridgeKind::ClaudeCli => {
+                let mut cmd = Command::new("claude");
+                cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "default"]);
+                cmd
+            }
+            SubscriptionBridgeKind::CodexCli => {
+                let mut cmd = Command::new("codex");
+                cmd.args(["exec", "--json"]);
+                if workspace.is_none() {
+                    cmd.arg("--skip-git-repo-check");
+                }
+                cmd
+            }
+        };
+        if let Some(model) = explicit_model {
+            cmd.arg("--model").arg(model);
+        }
+        if let Some(path) = secrets_env {
+            for key in murmur_core::list_secret_env_keys(path) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.arg("--").arg(full_prompt).current_dir(cwd);
+        run_bridge_command(cmd, kind, timeout_secs, on_event).await
+    }
+}
+
+async fn run_bridge_command(
+    mut cmd: Command,
+    kind: SubscriptionBridgeKind,
+    timeout_secs: u64,
+    mut on_event: impl FnMut(SwarmTokenKind, &str),
+) -> Result<CliBridgeResult, String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let binary_name = kind.display_name();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
-    if let Some(ws) = workspace {
-        cmd.current_dir(ws);
-    }
-
-    // Spawn the process
-    let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn {}: {}", binary_name, e))?;
-
+    let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn {binary_name}: {e}"))?;
+    #[cfg(unix)]
+    let mut group = crate::orchestrator::worker::KillGroup(
+        child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32)),
+    );
     let stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
-    let stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
-
-    let mut reader = BufReader::new(stdout).lines();
-    let mut stderr_reader = BufReader::new(stderr).lines();
-
+    let mut stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
     let mut result = CliBridgeResult {
         ok: false,
         content: String::new(),
@@ -436,90 +486,109 @@ where
         error: None,
     };
 
-    // Read stdout lines with timeout
-    let timeout_dur = Duration::from_secs(timeout_secs);
-
-    loop {
-        let line_future = reader.next_line();
-        match timeout(timeout_dur, line_future).await {
-            Ok(Ok(Some(line))) => {
-                let events = match kind {
-                    SubscriptionBridgeKind::ClaudeCli => {
-                        parse_claude_stream_json_line(&line)
+    let read_stdout = async {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Some(line) = lines.next_line().await? {
+            let events = match kind {
+                SubscriptionBridgeKind::ClaudeCli => parse_claude_line(&line, result.content.is_empty()),
+                SubscriptionBridgeKind::CodexCli => parse_codex_jsonl_line(&line),
+            };
+            for event in events {
+                match event {
+                    CliStreamEvent::Thinking(text) => {
+                        result.reasoning.push_str(&text);
+                        on_event(SwarmTokenKind::Thinking, &text);
                     }
-                    SubscriptionBridgeKind::CodexCli => {
-                        parse_codex_jsonl_line(&line)
+                    CliStreamEvent::Output(text) => {
+                        result.content.push_str(&text);
+                        on_event(SwarmTokenKind::Output, &text);
                     }
-                };
-
-                for event in events {
-                    match event {
-                        CliStreamEvent::Thinking(text) => {
-                            result.reasoning.push_str(&text);
-                            on_event(SwarmTokenKind::Thinking, &text);
-                        }
-                        CliStreamEvent::Output(text) => {
-                            result.content.push_str(&text);
-                            on_event(SwarmTokenKind::Output, &text);
-                        }
-                        CliStreamEvent::ToolCall(text) => {
-                            on_event(SwarmTokenKind::ToolCall, &text);
-                        }
-                        CliStreamEvent::Usage {
-                            prompt_tokens,
-                            completion_tokens,
-                        } => {
-                            result.prompt_tokens = prompt_tokens;
-                            result.completion_tokens = completion_tokens;
-                        }
-                        CliStreamEvent::Error(err) => {
-                            result.error = Some(err);
-                        }
+                    CliStreamEvent::ToolCall(text) => on_event(SwarmTokenKind::ToolCall, &text),
+                    CliStreamEvent::Usage { prompt_tokens, completion_tokens } => {
+                        result.prompt_tokens = prompt_tokens;
+                        result.completion_tokens = completion_tokens;
                     }
+                    CliStreamEvent::Error(err) => result.error = Some(err),
                 }
             }
-            Ok(Ok(None)) => break, // EOF
-            Ok(Err(e)) => {
-                return Err(format!("Error reading stdout from {}: {}", binary_name, e));
-            }
-            Err(_) => {
-                // Timeout - kill the process
-                let _ = child.kill().await;
-                return Err(format!("{} timed out after {} seconds", binary_name, timeout_secs));
-            }
         }
+        Ok::<_, std::io::Error>(())
+    };
+    // Drain diagnostics concurrently so a full stderr pipe cannot stall the CLI.
+    let mut diagnostics = Vec::new();
+    let read_stderr = async {
+        (&mut stderr).take(16 * 1024).read_to_end(&mut diagnostics).await?;
+        tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await
+    };
+    let run = async { tokio::try_join!(read_stdout, read_stderr, child.wait()) };
+    let (_, _, status) = timeout_at(deadline, run)
+        .await
+        .map_err(|_| format!("{binary_name} timed out after {timeout_secs} seconds"))?
+        .map_err(|e| format!("Error running {binary_name}: {e}"))?;
+    #[cfg(unix)]
+    {
+        group.0 = None;
     }
 
-    // Wait for the process to finish
-    let status = child.wait().await.map_err(|e| format!("Failed to wait on {}: {}", binary_name, e))?;
-
-    // Collect stderr
-    let mut stderr_output = String::new();
-    while let Ok(Some(line)) = stderr_reader.next_line().await {
-        stderr_output.push_str(&line);
-        stderr_output.push('\n');
-    }
-
-    if status.success() {
-        result.ok = true;
-        Ok(result)
-    } else {
-        let err_msg = result.error.unwrap_or_else(|| {
-            if stderr_output.is_empty() {
-                format!("{} exited with non-zero status", binary_name)
-            } else {
-                stderr_output.trim().to_string()
-            }
+    result.ok = status.success() && result.error.is_none();
+    if !status.success() && result.error.is_none() {
+        let stderr = String::from_utf8_lossy(&diagnostics);
+        result.error = Some(if stderr.trim().is_empty() {
+            format!("{binary_name} exited with {status}")
+        } else {
+            stderr.trim().to_owned()
         });
-        result.error = Some(err_msg.clone());
-        result.ok = false;
-        Ok(result)
     }
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_deadline_includes_streaming_and_exit_after_eof() {
+        for script in [
+            "while :; do echo '{}'; sleep 0.05; done",
+            "exec 1>&- 2>&-; sleep 10",
+        ] {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script);
+            let run = run_bridge_command(cmd, SubscriptionBridgeKind::CodexCli, 1, |_, _| {});
+            let err = tokio::time::timeout(Duration::from_secs(4), run)
+                .await
+                .expect("CLI outlived its timeout")
+                .unwrap_err();
+            assert!(err.contains("timed out"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_stream_uses_the_final_result_only_as_a_fallback() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(r#"
+            echo '{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}'
+            echo '{"type":"result","result":"hello","usage":{"output_tokens":3}}'
+        "#);
+        let result = run_bridge_command(cmd, SubscriptionBridgeKind::ClaudeCli, 5, |_, _| {})
+            .await.unwrap();
+        assert!(result.ok);
+        assert_eq!(result.content, "hello");
+        assert_eq!(result.completion_tokens, 3);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_turn_is_an_error_even_if_the_cli_exits_successfully() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(r#"echo '{"type":"turn.failed","error":{"message":"failed"}}'"#);
+        let result = run_bridge_command(cmd, SubscriptionBridgeKind::CodexCli, 5, |_, _| {})
+            .await.unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.error.as_deref(), Some("failed"));
+    }
 
     #[test]
     fn test_parse_claude_stream_json_line_thinking() {

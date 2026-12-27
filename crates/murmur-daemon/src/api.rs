@@ -138,6 +138,11 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalPeerAddr {
 }
 
 impl OptionalPeerAddr {
+    /// Starting a local agent requires a known loopback peer.
+    pub(crate) fn is_loopback(&self) -> bool {
+        self.0.is_some_and(|addr| addr.ip().is_loopback())
+    }
+
     /// `true` when the request is known to come from another machine.
     pub(crate) fn is_remote(&self) -> bool {
         self.0.is_some_and(|addr| !addr.ip().is_loopback())

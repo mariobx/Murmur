@@ -6124,6 +6124,150 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_delegate_cli_models() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Run only this test in a child so no other test can see the fake CLIs or HOME.
+    const CHILD: &str = "MURMUR_CLI_TEST_HOME";
+    let Some(home) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let fake = r#"#!/bin/sh
+set -eu
+[ -z "${MURMUR_TEST_PRIVATE_KEY+x}" ] || exit 77
+name=${0##*/}
+pwd -P > "$HOME/$name.cwd"
+printf '%s\n' "$@" > "$HOME/$name.args"
+case "$*" in
+    *stream-until-timeout*) while :; do echo '{}'; sleep 0.05; done ;;
+    *fail-now*) echo 'fake CLI failed' >&2; exit 1 ;;
+    *'expected right'*) word=right ;;
+    *) word=wrong ;;
+esac
+case "$name" in
+    codex)
+        printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$word"
+        echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}' ;;
+    claude)
+        echo '{"type":"result","result":"from claude","usage":{"input_tokens":3,"output_tokens":1}}' ;;
+esac
+"#;
+        for bin in ["codex", "claude"] {
+            let path = home.join(bin);
+            fs::write(&path, fake).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mcp_delegate_cli_models", "--nocapture"])
+            .current_dir(&home)
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::join_paths([home.as_path(), "/bin".as_ref(), "/usr/bin".as_ref()]).unwrap(),
+            )
+            .env("HOME", &home)
+            .env(CHILD, &home)
+            .env("MURMUR_TEST_PRIVATE_KEY", "fixture")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let home = std::path::PathBuf::from(home);
+    fs::write(home.join("secrets.env"), "MURMUR_TEST_PRIVATE_KEY=fixture").unwrap();
+    let state = build_test_daemon(
+        closed_local_url(),
+        closed_local_url(),
+        closed_local_url(),
+        home.join("secrets.env"),
+    );
+    let peer = std::net::SocketAddr::from(([192, 168, 1, 50], 40_000));
+    let app = build_router(Arc::clone(&state))
+        .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+    let (remote, _remote_handle) = spawn_axum(app).await;
+    let (unknown, _unknown_handle) = spawn_axum(build_router(Arc::clone(&state))).await;
+    let localhost = std::net::SocketAddr::from(([127, 0, 0, 1], 40_001));
+    let app = build_router(state)
+        .layer(axum::Extension(axum::extract::ConnectInfo(localhost)));
+    let (local, _local_handle) = spawn_axum(app).await;
+    let client = reqwest::Client::new();
+    let run = async |url: &str, tool: &str, args: Value| {
+        let (status, body) = call_mcp_tool(&client, url, None, tool, args).await;
+        assert_eq!(status, StatusCode::OK);
+        let result = &body["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        (result["isError"] == true, serde_json::from_str::<Value>(text).unwrap_or(json!(text)))
+    };
+
+    let codex = json!({"model": "codex-cli/default", "prompt": "--a prompt"});
+    let claude = json!({"model": "claude-cli/default", "prompt": "-another prompt"});
+    for task in [&codex, &claude] {
+        let mixed = json!({"tasks": [{"model": "gpu/coder", "prompt": "hi"}, task]});
+        for (tool, args) in [("delegate", task.clone()), ("delegate_parallel", mixed)] {
+            for url in [&remote, &unknown] {
+                let (err, result) = run(url, tool, args.clone()).await;
+                assert!(
+                    err && result.to_string().contains("restricted to loopback"),
+                    "{result}"
+                );
+            }
+        }
+    }
+    for bin in ["codex", "claude"] {
+        assert!(!home.join(format!("{bin}.args")).exists(), "remote peer ran {bin}");
+    }
+
+    let workspace = home.join("project folder");
+    fs::create_dir(&workspace).unwrap();
+    let batch = json!({"workspace": workspace, "tasks": [codex, claude]});
+    let (err, result) = run(&local, "delegate_parallel", batch).await;
+    assert!(!err, "{result}");
+    assert_eq!(result["succeeded"], 2);
+    assert_eq!(result["results"][0]["content"], "wrong");
+    assert_eq!(result["results"][1]["content"], "from claude");
+    let log = |file: &str| fs::read_to_string(home.join(file)).unwrap();
+    for (bin, prompt) in [("codex", "--a prompt"), ("claude", "-another prompt")] {
+        assert_eq!(log(&format!("{bin}.cwd")).trim(), workspace.to_str().unwrap());
+        let args = log(&format!("{bin}.args"));
+        assert!(!args.lines().any(|arg| arg == "--model"), "{args}");
+        assert!(args.ends_with(&format!("--\n{prompt}\n")), "{args}");
+    }
+
+    let (err, result) = run(&local, "delegate", json!({
+        "model": "codex-cli/test-model", "prompt": "Say right", "system": "Be brief",
+        "verify_cmd": "grep -qx right answer.txt || { echo expected right; exit 1; }",
+        "retries": 1
+    })).await;
+    assert!(!err, "{result}");
+    assert_eq!(result["verified"], true);
+    assert_eq!(result["attempts"], 2);
+    assert_eq!(result["content"], "right");
+    assert_eq!(result["usage"]["completion_tokens"], 2);
+    let args = log("codex.args");
+    assert!(args.contains("--model\ntest-model\n"), "{args}");
+    assert!(args.contains("Be brief\n\nSay right"), "{args}");
+    assert!(args.contains("expected right"), "{args}");
+    let cwd = std::path::PathBuf::from(log("codex.cwd").trim());
+    assert!(cwd.is_absolute() && !cwd.exists(), "temporary folder left behind: {cwd:?}");
+
+    let (err, result) = run(&local, "delegate", json!({
+        "model": "claude-cli/sonnet", "prompt": "fail-now"
+    })).await;
+    assert!(err, "{result}");
+    assert_eq!(result["ok"], false, "{result}");
+    assert!(result.to_string().contains("fake CLI failed"), "{result}");
+    assert!(log("claude.args").contains("--model\nsonnet\n"));
+
+    let streaming = run(&local, "delegate", json!({
+        "model": "codex-cli/default", "prompt": "stream-until-timeout", "timeout_secs": 1
+    }));
+    let (err, result) = tokio::time::timeout(Duration::from_secs(5), streaming).await.unwrap();
+    assert!(err && result["error"].as_str().unwrap().contains("timed out"), "{result}");
+}
+
 /// The model's first answer is wrong. It corrects it once it sees the failed check.
 #[tokio::test]
 async fn delegate_checks_the_answer_and_retries() {
