@@ -40,9 +40,9 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
         id: "codex",
         name: "Codex CLI",
         vendor: "OpenAI",
-        adapter_bins: &["codex-acp", "codex"],
-        args: &["acp"],
-        install_hint: "npm install -g @openai/codex",
+        adapter_bins: &["codex-acp"],
+        args: &[],
+        install_hint: "npm install -g @agentclientprotocol/codex-acp",
     },
     HarnessSpec {
         id: "gemini-cli",
@@ -215,13 +215,20 @@ pub const BUILTIN_HARNESSES: &[HarnessSpec] = &[
 ];
 
 pub fn list_harnesses(custom_cmd: Option<&str>) -> Vec<HarnessInfo> {
+    list_harnesses_with(custom_cmd, find_in_path)
+}
+
+fn list_harnesses_with(
+    custom_cmd: Option<&str>,
+    find: fn(&str) -> Option<PathBuf>,
+) -> Vec<HarnessInfo> {
     let mut out: Vec<HarnessInfo> = BUILTIN_HARNESSES
         .iter()
         .map(|spec| {
             let installed = spec
                 .adapter_bins
                 .iter()
-                .any(|bin| find_in_path(bin).is_some());
+                .any(|bin| find(bin).is_some());
             HarnessInfo {
                 id: spec.id,
                 name: spec.name,
@@ -252,6 +259,15 @@ pub fn build_launch(
     custom_cmd: Option<&str>,
     secrets_env: &Path,
 ) -> Result<Launch, String> {
+    build_launch_with(harness_id, custom_cmd, secrets_env, find_in_path)
+}
+
+fn build_launch_with(
+    harness_id: Option<&str>,
+    custom_cmd: Option<&str>,
+    secrets_env: &Path,
+    find: fn(&str) -> Option<PathBuf>,
+) -> Result<Launch, String> {
     match harness_id {
         Some("custom") => {
             let cmd = custom_cmd
@@ -266,7 +282,7 @@ pub fn build_launch(
                 .next()
                 .ok_or_else(|| "custom_acp_command is empty".to_string())?;
             let args: Vec<String> = parts.map(str::to_string).collect();
-            let program = find_in_path(prog).unwrap_or_else(|| PathBuf::from(prog));
+            let program = find(prog).unwrap_or_else(|| PathBuf::from(prog));
             let env_remove = list_secret_env_keys(secrets_env);
 
             Ok(Launch {
@@ -281,10 +297,10 @@ pub fn build_launch(
             })
         }
         Some("claude-code") => {
-            let adapter = find_in_path("claude-agent-acp").ok_or_else(|| {
+            let adapter = find("claude-agent-acp").ok_or_else(|| {
                 "claude-agent-acp not found in PATH. Install with: npm install -g @agentclientprotocol/claude-agent-acp".to_string()
             })?;
-            let claude = find_in_path("claude")
+            let claude = find("claude")
                 .ok_or_else(|| "Claude Code is not installed".to_string())?;
             Ok(Launch::claude_code(adapter, &claude, secrets_env))
         }
@@ -297,7 +313,7 @@ pub fn build_launch(
             let (bin_name, program) = spec
                 .adapter_bins
                 .iter()
-                .find_map(|bin| find_in_path(bin).map(|p| (*bin, p)))
+                .find_map(|bin| find(bin).map(|p| (*bin, p)))
                 .ok_or_else(|| {
                     format!(
                         "harness '{}' is not installed. {}",
@@ -328,16 +344,16 @@ pub fn build_launch(
                 if spec
                     .adapter_bins
                     .iter()
-                    .any(|bin| find_in_path(bin).is_some())
+                    .any(|bin| find(bin).is_some())
                 {
-                    return build_launch(Some(spec.id), custom_cmd, secrets_env);
+                    return build_launch_with(Some(spec.id), custom_cmd, secrets_env, find);
                 }
             }
 
             if let Some(cmd) = custom_cmd
                 && !cmd.trim().is_empty()
             {
-                return build_launch(Some("custom"), custom_cmd, secrets_env);
+                return build_launch_with(Some("custom"), custom_cmd, secrets_env, find);
             }
 
             let hints: Vec<String> = BUILTIN_HARNESSES
@@ -348,6 +364,43 @@ pub fn build_launch(
                 "no ACP harness found in PATH. Install one of the following or set custom_acp_command in config.toml:\n{}",
                 hints.join("\n")
             ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Simulate PATH without changing process-wide state or picking up global installs.
+    fn cli_only(bin: &str) -> Option<PathBuf> {
+        (bin == "codex").then(|| Path::new("bin").join(bin))
+    }
+
+    fn adapter_only(bin: &str) -> Option<PathBuf> {
+        (bin == "codex-acp").then(|| Path::new("bin").join(bin))
+    }
+
+    #[test]
+    fn codex_cli_alone_is_not_an_acp_harness() {
+        let hint = "npm install -g @agentclientprotocol/codex-acp";
+        let harnesses = list_harnesses_with(None, cli_only);
+        let codex = harnesses.iter().find(|h| h.id == "codex").unwrap();
+        assert!(!codex.installed);
+        assert_eq!(codex.install_hint, hint);
+        let error = build_launch_with(Some("codex"), None, Path::new(""), cli_only).unwrap_err();
+        assert!(error.contains(hint));
+        assert!(build_launch_with(None, None, Path::new(""), cli_only).is_err());
+    }
+
+    #[test]
+    fn codex_launches_the_adapter_without_a_subcommand() {
+        let harnesses = list_harnesses_with(None, adapter_only);
+        assert!(harnesses.iter().any(|h| h.id == "codex" && h.installed));
+        for selection in [Some("codex"), None] {
+            let launch = build_launch_with(selection, None, Path::new(""), adapter_only).unwrap();
+            assert_eq!(launch.program, Path::new("bin").join("codex-acp"));
+            assert!(launch.args.is_empty());
         }
     }
 }
