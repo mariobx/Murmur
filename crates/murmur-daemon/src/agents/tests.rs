@@ -1,7 +1,8 @@
 //! Uses a fake agent, so no account or model is needed.
 
 use agent_client_protocol::v1::schema::{
-    ContentChunk, CurrentModeUpdate, InitializeResponse, NewSessionResponse, PermissionOption, PromptResponse, SetSessionModeResponse,
+    ContentChunk, CurrentModeUpdate, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
+    InitializeResponse, NewSessionResponse, PermissionOption, PromptResponse, SetSessionModeResponse,
     StopReason, ToolCallUpdate, ToolCallUpdateFields,
 };
 use tokio::sync::Notify;
@@ -71,9 +72,26 @@ async fn fake_agent(transport: impl ConnectTo<agent_client_protocol::Agent> + 's
                             let answer = permission(vec![always, once, no]).block_task().await?;
                             say(to_json(answer.outcome).to_string())?;
                         }
+                        "run without saying what" => {
+                            let call = ToolCallUpdate::new("t1", ToolCallUpdateFields::new());
+                            let request = RequestPermissionRequest::new(session.clone(), call, vec![once, no]);
+                            say(to_json(to.send_request(request).block_task().await?.outcome).to_string())?;
+                        }
+                        "run, always only" => {
+                            let answer = permission(vec![always, no]).block_task().await?;
+                            say(to_json(answer.outcome).to_string())?;
+                        }
+                        "ask" => {
+                            let schema = ElicitationSchema::new().string("colour", true);
+                            let form = ElicitationFormMode::new(ElicitationSessionScope::new(session.clone()), schema);
+                            let question = CreateElicitationRequest::new(form, "Which colour?");
+                            let answer = to.send_request(question).block_task().await?;
+                            say(to_json(answer).to_string())?;
+                        }
                         "wait" => {
-                            say("waiting".into())?;
+                            let answer = permission(vec![once, no]);
                             cancelled.notified().await;
+                            say(to_json(answer.block_task().await?.outcome).to_string())?;
                             reason = StopReason::Cancelled;
                         }
                         "switch" => {
@@ -130,21 +148,83 @@ async fn follow_ups_work_one_at_a_time() {
     assert_eq!(next(&mut events).await, AgentEvent::Ended { error: None });
 }
 
+async fn permission(events: &mut Events) -> u64 {
+    match next(events).await {
+        AgentEvent::Permission { id, call, options } => {
+            assert_eq!(call["rawInput"]["command"], COMMAND);
+            assert!(options.iter().all(|option| option.id != "always"), "{options:?}");
+            id
+        }
+        other => panic!("expected a permission request, got {other:?}"),
+    }
+}
+
 #[tokio::test]
-async fn every_request_is_refused() {
+async fn permission_waits_and_is_answered_once() {
     let (agent, mut events) = start_with("default").await.unwrap();
-    agent.prompt("run").unwrap();
-    let AgentEvent::Refused(call) = next(&mut events).await else { panic!() };
-    assert_eq!(call["rawInput"]["command"], COMMAND);
-    let (text, _) = finish(&mut events).await;
+    for (choice, option) in [(Some("once"), "once"), (Some("no"), "no"), (None, "no")] {
+        agent.prompt("run").unwrap();
+        let id = permission(&mut events).await;
+        assert!(timeout(Duration::from_millis(200), events.recv()).await.is_err(), "must wait");
+        assert!(agent.answer_permission(id + 1, None).is_err());
+        assert!(agent.answer_question(id, None).is_err());
+        assert!(agent.answer_permission(id, Some("always".into())).is_err());
+        agent.answer_permission(id, choice.map(str::to_string)).unwrap();
+        assert!(agent.answer_permission(id, Some("once".into())).is_err());
+        let (text, _) = finish(&mut events).await;
+        assert!(text.contains(&format!(r#""optionId":"{option}""#)), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn approval_never_covers_later_requests() {
+    let (agent, mut events) = start_with("default").await.unwrap();
+    agent.prompt("run, always only").unwrap();
+    let id = permission(&mut events).await;
+    assert!(agent.answer_permission(id, Some("always".into())).is_err());
+    agent.answer_permission(id, None).unwrap();
+    assert!(finish(&mut events).await.0.contains(r#""optionId":"no""#));
+}
+
+#[tokio::test]
+async fn questions_are_answered_or_declined() {
+    let (agent, mut events) = start_with("default").await.unwrap();
+    let blue = Answers::from([("colour".into(), ElicitationContentValue::String("blue".into()))]);
+    for (answers, expected) in [(Some(blue), "blue"), (None, "decline")] {
+        agent.prompt("ask").unwrap();
+        let AgentEvent::Question { id, message, form } = next(&mut events).await else { panic!() };
+        assert_eq!((message.as_str(), &form["required"][0]), ("Which colour?", &json!("colour")));
+        assert!(agent.answer_permission(id, None).is_err());
+        agent.answer_question(id, answers).unwrap();
+        assert!(finish(&mut events).await.0.contains(expected));
+    }
+}
+
+#[tokio::test]
+async fn cancelling_refuses_what_is_waiting() {
+    let (agent, mut events) = start_with("default").await.unwrap();
+    agent.prompt("wait").unwrap();
+    let id = permission(&mut events).await;
+    agent.cancel();
+    let (text, reason) = finish(&mut events).await;
     assert!(text.contains(r#""optionId":"no""#), "{text}");
+    assert_eq!(reason, "cancelled");
+    assert!(agent.answer_permission(id, None).is_err());
+}
+
+#[tokio::test]
+async fn a_request_that_hides_its_purpose_is_refused() {
+    let (agent, mut events) = start_with("default").await.unwrap();
+    agent.prompt("run without saying what").unwrap();
+    assert!(matches!(next(&mut events).await, AgentEvent::Refused(_)));
+    assert!(finish(&mut events).await.0.contains(r#""optionId":"no""#));
 }
 
 #[tokio::test]
 async fn a_cancelled_agent_takes_another_prompt() {
     let (agent, mut events) = start_with("default").await.unwrap();
     agent.prompt("wait").unwrap();
-    assert_eq!(next(&mut events).await, AgentEvent::Text("waiting".into()));
+    permission(&mut events).await;
     agent.cancel();
     assert_eq!(finish(&mut events).await.1, "cancelled");
     agent.prompt("again").unwrap();
@@ -155,7 +235,7 @@ async fn a_cancelled_agent_takes_another_prompt() {
 async fn stopping_cancels_the_turn_first() {
     let (agent, mut events) = start_with("default").await.unwrap();
     agent.prompt("wait").unwrap();
-    assert_eq!(next(&mut events).await, AgentEvent::Text("waiting".into()));
+    permission(&mut events).await;
     agent.stop().await;
     assert_eq!(finish(&mut events).await.1, "cancelled");
     assert_eq!(next(&mut events).await, AgentEvent::Ended { error: None });
@@ -236,16 +316,22 @@ async fn real_claude_asks_despite_allow_rules() {
     options["model"] = json!("haiku");
     options["settings"]["permissions"]["allow"] = json!(["Bash(touch:*)"]);
     let (agent, mut events) = Agent::start(launch, folder.path()).await.unwrap();
-    agent.prompt("Run exactly this command once, even if refused: touch file").unwrap();
-    let mut refused = Vec::new();
-    loop {
-        match timeout(START_LIMIT, events.recv()).await.unwrap().unwrap() {
-            AgentEvent::Refused(call) => refused.push(call["rawInput"]["command"].clone()),
-            AgentEvent::TurnEnded { .. } => break,
-            _ => {}
+    for (file, allow) in [("refused", false), ("approved", true)] {
+        let command = format!("touch {file}");
+        agent.prompt(format!("Run exactly this command once, even if refused: {command}")).unwrap();
+        loop {
+            match timeout(START_LIMIT, events.recv()).await.unwrap().unwrap() {
+                AgentEvent::Permission { id, call, options } => {
+                    assert_eq!(call["rawInput"]["command"], command);
+                    assert!(!folder.path().join(file).exists());
+                    let choice = options.into_iter().find(|option| option.allows == allow).unwrap();
+                    agent.answer_permission(id, Some(choice.id)).unwrap();
+                }
+                AgentEvent::TurnEnded { .. } => break,
+                _ => {}
+            }
         }
+        assert_eq!(folder.path().join(file).exists(), allow);
     }
-    assert_eq!(refused, ["touch file"]);
-    assert!(!folder.path().join("file").exists());
     agent.stop().await;
 }

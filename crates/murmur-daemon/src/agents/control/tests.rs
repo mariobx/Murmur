@@ -2,7 +2,8 @@ use murmur_core::{TelemetryCollector, TelemetryStore};
 
 use super::*;
 
-/// Repeats what it is told. "wait" goes on until it is cancelled.
+/// Repeats what it is told. "wait" goes on until it is cancelled, and "run" asks for permission
+/// and repeats the answer.
 const ECHO: &str = r#"
 sleep 300 & echo $! > child
 send() { echo "{\"jsonrpc\":\"2.0\",$1}"; }
@@ -12,9 +13,16 @@ while read -r l; do
     *'"initialize"'*) send "\"id\":$id,\"result\":{\"protocolVersion\":1}" ;;
     *'"session/new"'*) send "\"id\":$id,\"result\":{\"sessionId\":\"s1\"}" ;;
     *'"session/cancel"'*) send "\"id\":$turn,\"result\":{\"stopReason\":\"cancelled\"}" ;;
+    *'"optionId"'*)
+      send "\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$(echo "$l" | sed 's/.*"optionId":"\([^"]*\)".*/\1/')\"}}}"
+      send "\"id\":$turn,\"result\":{\"stopReason\":\"end_turn\"}" ;;
     *'"session/prompt"'*)
       turn=$id
       text=$(echo "$l" | sed 's/.*"text":"\([^"]*\)".*/\1/')
+      if [ "$text" = run ]; then
+        send "\"id\":77,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"t1\",\"rawInput\":{\"command\":\"make\"}},\"options\":[{\"optionId\":\"always\",\"name\":\"Always\",\"kind\":\"allow_always\"},{\"optionId\":\"once\",\"name\":\"Once\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"No\",\"kind\":\"reject_once\"}]}"
+        continue
+      fi
       send "\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"you said $text\"}}}"
       [ "$text" = wait ] || send "\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}" ;;
   esac
@@ -141,6 +149,46 @@ async fn an_agent_can_be_started_messaged_cancelled_and_removed() {
 }
 
 #[tokio::test]
+async fn a_permission_request_waits_for_one_answer() {
+    let daemon = daemon(true, true).await;
+    let id = daemon.start().await;
+    let mut next = 0;
+    for (option, given) in [(json!("once"), "once"), (json!("no"), "no"), (Value::Null, "no")] {
+        daemon.say(&id, "run").await;
+        let (events, after) = daemon.read(&id, next, "permission").await;
+        let request = events.last().unwrap();
+        assert_eq!(request["data"]["call"]["rawInput"]["command"], "make");
+        assert_eq!(request["data"]["options"].as_array().unwrap().len(), 2);
+        let (_, list) = daemon.call(Method::GET, "", Value::Null).await;
+        assert_eq!(list["agents"][0]["waiting"], json!([request]));
+
+        let number = request["data"]["id"].as_u64().unwrap();
+        let answer = |kind: &str, number: u64, body| {
+            let path = format!("/{id}/{kind}/{number}");
+            let daemon = &daemon;
+            async move { daemon.call(Method::POST, &path, body).await.0 }
+        };
+        for wrong in [
+            answer("permissions", number, json!({ "option": "always" })).await,
+            answer("permissions", number + 1, json!({ "option": "once" })).await,
+            answer("questions", number, json!({ "answers": {} })).await,
+        ] {
+            assert_eq!(wrong, StatusCode::CONFLICT);
+        }
+        assert_eq!(answer("permissions", number, json!({ "option": option })).await, StatusCode::OK);
+        assert_eq!(answer("permissions", number, json!({ "option": "once" })).await, StatusCode::CONFLICT);
+
+        let (events, after) = daemon.read(&id, after, "turn_ended").await;
+        assert_eq!(events[0], json!({ "type": "settled", "data": { "id": number, "answer": option } }));
+        assert_eq!(events[1]["data"], given);
+        let (_, list) = daemon.call(Method::GET, "", Value::Null).await;
+        assert_eq!(list["agents"][0]["waiting"], json!([]));
+        next = after;
+    }
+    daemon.state.agents.stop_all().await;
+}
+
+#[tokio::test]
 async fn stopping_the_daemon_stops_its_agents() {
     let daemon = daemon(true, true).await;
     daemon.start().await;
@@ -173,6 +221,7 @@ async fn it_is_off_without_the_setting_or_a_token() {
         for (method, path) in [
             (Method::GET, ""), (Method::POST, ""), (Method::DELETE, "/x"), (Method::GET, "/x/events"),
             (Method::POST, "/x/messages"), (Method::POST, "/x/cancel"),
+            (Method::POST, "/x/permissions/1"), (Method::POST, "/x/questions/1"),
         ] {
             let (status, _) = daemon.call(method, path, json!({ "folder": "/", "text": "" })).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{setting} {token} {path}");
@@ -187,6 +236,7 @@ async fn every_route_needs_the_token() {
     for (method, path) in [
         (Method::GET, ""), (Method::POST, ""), (Method::DELETE, "/x"), (Method::GET, "/x/events"),
         (Method::POST, "/x/messages"), (Method::POST, "/x/cancel"),
+        (Method::POST, "/x/permissions/1"), (Method::POST, "/x/questions/1"),
     ] {
         for token in [None, Some("wrong")] {
             let mut request = daemon.client.request(method.clone(), format!("{}{path}", daemon.url));

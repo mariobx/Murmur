@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::{Agent, AgentEvent, Launch, to_json};
+use super::{Agent, AgentEvent, Answers, Launch, lock, to_json};
 use crate::cli_bridge::find_in_path;
 use crate::state::DaemonState;
 use crate::token::AgentToken;
@@ -34,10 +34,6 @@ const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(25);
 
 type Refusal = (StatusCode, String);
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 fn refuse((status, error): Refusal) -> Response {
     (status, Json(json!({ "ok": false, "error": error }))).into_response()
@@ -88,12 +84,25 @@ struct Log {
     first: u64,
     bytes: usize,
     ended: bool,
+    /// Requests that still need an answer. Kept apart, so that they are never dropped.
+    waiting: BTreeMap<u64, Value>,
 }
 
 impl Log {
     fn push(&mut self, event: AgentEvent) {
         self.ended |= matches!(event, AgentEvent::Ended { .. });
+        let (waits, settled) = match &event {
+            AgentEvent::Permission { id, .. } | AgentEvent::Question { id, .. } => (Some(*id), None),
+            AgentEvent::Settled { id, .. } => (None, Some(*id)),
+            _ => (None, None),
+        };
         let event = to_json(event);
+        if let Some(id) = waits {
+            self.waiting.insert(id, event.clone());
+        }
+        if let Some(id) = settled {
+            self.waiting.remove(&id);
+        }
         let size = event.to_string().len();
         self.bytes += size;
         self.events.push_back((event, size));
@@ -136,12 +145,14 @@ impl Entry {
 
     fn describe(&self, id: &str) -> Value {
         let working = lock(&self.agent).as_ref().is_some_and(Agent::is_working);
+        let log = lock(&self.log);
         json!({
             "id": id,
             "session_id": self.session_id,
             "folder": self.folder,
             "working": working,
-            "ended": lock(&self.log).ended,
+            "waiting": log.waiting.values().collect::<Vec<_>>(),
+            "ended": log.ended,
         })
     }
 
@@ -227,6 +238,8 @@ pub fn router(state: &Arc<DaemonState>) -> Router<Arc<DaemonState>> {
         .route("/api/v1/agents/{id}/events", get(events))
         .route("/api/v1/agents/{id}/messages", post(message))
         .route("/api/v1/agents/{id}/cancel", post(cancel))
+        .route("/api/v1/agents/{id}/permissions/{request}", post(answer_permission))
+        .route("/api/v1/agents/{id}/questions/{request}", post(answer_question))
         .route_layer(axum::middleware::from_fn_with_state(Arc::clone(state), guard))
 }
 
@@ -358,6 +371,49 @@ async fn cancel(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -
             Json(json!({ "ok": true })).into_response()
         }
         Err(refusal) => refuse(refusal),
+    }
+}
+
+#[derive(Deserialize)]
+struct PermissionAnswer {
+    /// The id of one of the request's options, or null to refuse.
+    option: Option<String>,
+}
+
+async fn answer_permission(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, request)): Path<(String, u64)>,
+    Json(PermissionAnswer { option }): Json<PermissionAnswer>,
+) -> Response {
+    answer(&state, &id, |agent| agent.answer_permission(request, option))
+}
+
+#[derive(Deserialize)]
+struct QuestionAnswer {
+    /// What was filled in, by field, or null to decline.
+    answers: Option<Answers>,
+}
+
+async fn answer_question(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, request)): Path<(String, u64)>,
+    Json(QuestionAnswer { answers }): Json<QuestionAnswer>,
+) -> Response {
+    answer(&state, &id, |agent| agent.answer_question(request, answers))
+}
+
+fn answer(state: &DaemonState, id: &str, give: impl FnOnce(&Agent) -> Result<(), String>) -> Response {
+    let entry = match state.agents.get(id) {
+        Ok(entry) => entry,
+        Err(refusal) => return refuse(refusal),
+    };
+    let given = match lock(&entry.agent).as_ref() {
+        Some(agent) => give(agent),
+        None => Err("the agent has stopped".into()),
+    };
+    match given {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(error) => refuse((StatusCode::CONFLICT, error)),
     }
 }
 
