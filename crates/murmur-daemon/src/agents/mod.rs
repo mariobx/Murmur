@@ -640,6 +640,21 @@ async fn list_chats(
         .map_err(|e| e.to_string())
 }
 
+/// Says in plain words that Claude Code still runs this chat in the background.
+fn explain(error: Error, chat: &SessionId) -> Error {
+    let reason = error.data.as_ref().map(|data| &data["startupFailureReason"]);
+    if reason.is_none_or(|reason| reason != "session_held_by_background") {
+        return error;
+    }
+    let id: String = chat.to_string().chars().take(8).collect();
+    let message = format!(
+        "This chat is still running in the background. To continue it here, first run \
+         `claude stop {id}` in a terminal on the machine murmurd runs on. That cuts off what it is \
+         doing and keeps the conversation."
+    );
+    Error::new(error.code, message)
+}
+
 async fn open_session(
     shared: &Shared,
     agent: &ConnectionTo<agent_client_protocol::Agent>,
@@ -658,7 +673,7 @@ async fn open_session(
         Opening::Saved(chat) => {
             *lock(&shared.earlier) = Some(VecDeque::new());
             let id = chat.session_id.clone();
-            agent.send_request(chat).block_task().await?;
+            agent.send_request(chat).block_task().await.map_err(|e| explain(e, &id))?;
             id
         }
     };
