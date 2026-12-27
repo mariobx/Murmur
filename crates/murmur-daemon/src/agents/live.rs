@@ -71,21 +71,28 @@ async fn query(req: &mut Request) -> Result<Value, String> {
     Ok(json!({"threads":threads,"notice":"View only. Read and reply in the original client."}))
 }
 
-pub(super) async fn already_open(name: &str, folder: &Path, id: &str) -> bool {
+pub(super) async fn already_open(name: &str, folder: &Path, id: &str) -> Result<bool, String> {
     let harness = match murmur_core::normalize_harness_name(name).to_lowercase().as_str() {
         "codex" => "codex",
         "claude code" => "claude-code",
-        "opencode" => "opencode",
-        _ => return false,
+        "opencode" | "poe" => {
+            let address = match std::env::var("MURMUR_OPENCODE_ADDR") {
+                Ok(value) => value,
+                Err(std::env::VarError::NotPresent) => return Ok(false),
+                Err(_) => return Err("Invalid OpenCode server address.".into()),
+            };
+            return super::vendor_live::opencode_running(&address, id).await;
+        }
+        _ => return Ok(false),
     };
     let mut req = Request {
         harness: harness.into(), folder: folder.into(), id: None, instance: None, text: None,
         delivery: Delivery::Queue,
     };
     let Ok(Ok(data)) = tokio::time::timeout(Duration::from_secs(5), query(&mut req)).await else {
-        return false;
+        return Ok(false);
     };
-    data["threads"].as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == id))
+    Ok(data["threads"].as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == id)))
 }
 
 #[cfg(unix)]

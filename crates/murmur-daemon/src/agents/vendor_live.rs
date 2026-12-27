@@ -67,6 +67,36 @@ async fn get(client: &Client, url: Url) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|_| INVALID.into())
 }
 
+fn opencode_client() -> Result<Client, String> {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| UNAVAILABLE.into())
+}
+
+async fn running_ids(client: &Client, url: &Url) -> Result<HashSet<String>, String> {
+    let active = get(client, url.join("session/active").map_err(|_| INVALID)?).await?;
+    let mut running = HashSet::new();
+    for (id, status) in active["data"].as_object().ok_or(INVALID)? {
+        if !id.starts_with("ses") || status["type"] != "running" {
+            return Err(INVALID.into());
+        }
+        running.insert(id.clone());
+    }
+    Ok(running)
+}
+
+// A failed lookup cannot establish that a second writer is safe. Check
+// active IDs directly, including workers hidden from the live chat picker.
+pub(super) async fn opencode_running(address: &str, id: &str) -> Result<bool, String> {
+    let url = local_server(address)?;
+    let client = opencode_client()?;
+    let ids = tokio::time::timeout(Duration::from_secs(2), running_ids(&client, &url))
+        .await.map_err(|_| "OpenCode did not confirm session status in time.")??;
+    Ok(ids.contains(id))
+}
+
 // https://opencode.ai/docs/openapi.json — session.active lists running IDs
 // only. session.list is directory-filtered and supplies location.directory.
 async fn opencode(address: &str, folder: &Path) -> Result<Vec<Value>, String> {
@@ -81,19 +111,8 @@ async fn opencode(address: &str, folder: &Path) -> Result<Vec<Value>, String> {
         return Err("Choose an existing project folder.".into());
     }
     let directory = folder.to_str().ok_or("Project path must be UTF-8.")?;
-    let client = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| UNAVAILABLE)?;
-    let active = get(&client, url.join("session/active").map_err(|_| INVALID)?).await?;
-    let mut running = HashSet::new();
-    for (id, status) in active["data"].as_object().ok_or(INVALID)? {
-        if !id.starts_with("ses") || status["type"] != "running" {
-            return Err(INVALID.into());
-        }
-        running.insert(id.as_str());
-    }
+    let client = opencode_client()?;
+    let mut running = running_ids(&client, &url).await?;
     let mut result = Vec::new();
     let mut cursors = HashSet::new();
     let mut page = url.clone();
@@ -155,6 +174,26 @@ mod tests {
         let result = opencode(&address, folder).await;
         handle.abort();
         result
+    }
+
+    #[tokio::test]
+    async fn resume_checks_the_exact_active_id_and_propagates_unavailable_status() {
+        for (status, body, expected) in [
+            (200, json!({"data":{"ses_worker":{"type":"running"}}}), Some(true)),
+            (200, json!({"data":{"ses_other":{"type":"running"}}}), Some(false)),
+            (200, json!({"partial":true}), None),
+            (403, json!({"data":{}}), None),
+            (503, json!({"data":{}}), None),
+        ] {
+            let code = axum::http::StatusCode::from_u16(status).unwrap();
+            let server = Router::new().route("/api/session/active", get(move || async move { (code, Json(body)) }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let handle = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+            let answer = opencode_running(&address, "ses_worker").await;
+            handle.abort();
+            assert_eq!(answer.ok(), expected);
+        }
     }
 
     #[test]

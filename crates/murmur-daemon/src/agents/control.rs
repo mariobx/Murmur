@@ -301,9 +301,9 @@ impl Agents {
         launch.approve_all = approve_all;
         let name = launch.name;
         if let Some(id) = chat.as_deref()
-            && super::live::already_open(name, &folder, id).await
+            && super::live::already_open(name, &folder, id).await.map_err(failed)?
         {
-            return Err((StatusCode::CONFLICT, "That chat is already open. Select it under Live.".into()));
+            return Err((StatusCode::CONFLICT, "That chat is already open. Use Live or the original client.".into()));
         }
         let (agent, events) = Agent::start(launch, &folder, chat.clone()).await.map_err(failed)?;
         let entry = Arc::new(Entry {
