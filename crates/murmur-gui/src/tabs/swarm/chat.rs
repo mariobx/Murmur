@@ -338,10 +338,10 @@ fn draw_line(ui: &mut Ui, line: &ChatLine) {
             ui.styled_text(text, small(12.0), TEXT_PRIMARY);
         }),
         ChatLine::Agent(text) => {
-            ui.styled_text(text.trim_end(), small(12.0), SWARM_OUTPUT_INK);
+            draw_markdown(ui, text, 12.0, SWARM_OUTPUT_INK);
         }
         ChatLine::Thought(text) => {
-            ui.styled_text(text.trim_end(), small(11.0), SWARM_THINK_INK);
+            draw_markdown(ui, text, 11.0, SWARM_THINK_INK);
         }
         ChatLine::Tool { title, status, .. } => {
             let (label, color) = match status.as_str() {
