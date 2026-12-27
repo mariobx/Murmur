@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::{Agent, AgentEvent, Answers, Launch, lock, report, to_json};
+use super::{Agent, AgentEvent, Answers, Launch, lock, report, saved_chats, to_json};
 use crate::cli_bridge::find_in_path;
 use crate::state::DaemonState;
 use crate::token::AgentToken;
@@ -243,8 +243,9 @@ impl Agents {
         }
     }
 
-    /// Whether another agent may be added.
-    fn room(running: &Running) -> Result<(), Refusal> {
+    /// Whether another agent may be added. Two agents in one chat would not see each other's
+    /// messages.
+    fn room(running: &Running, chat: Option<&str>) -> Result<(), Refusal> {
         if running.closed {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "murmurd is stopping".into()));
         }
@@ -255,15 +256,32 @@ impl Agents {
             let error = format!("there are already {MAX_AGENTS} agents; remove one first");
             return Err((StatusCode::CONFLICT, error));
         }
+        if chat.is_some_and(|chat| running.agents.values().any(|entry| entry.session_id == chat)) {
+            return Err((StatusCode::CONFLICT, "this chat is already open in Murmur".into()));
+        }
         Ok(())
     }
 
-    async fn start(&self, state: &Arc<DaemonState>, folder: PathBuf) -> Result<Value, Refusal> {
-        if !folder.is_absolute() || !folder.is_dir() {
-            let error = format!("{} is not the full path of a folder", folder.display());
-            return Err((StatusCode::BAD_REQUEST, error));
+    fn check_folder(folder: &std::path::Path) -> Result<(), Refusal> {
+        if folder.is_absolute() && folder.is_dir() {
+            return Ok(());
         }
-        Self::room(&lock(&self.running))?;
+        Err((StatusCode::BAD_REQUEST, format!("{} is not the full path of a folder", folder.display())))
+    }
+
+    async fn start(
+        &self,
+        state: &Arc<DaemonState>,
+        StartRequest { folder, chat }: StartRequest,
+    ) -> Result<Value, Refusal> {
+        Self::check_folder(&folder)?;
+        // The agent looks for a file with this name.
+        let is_id =
+            |chat: &str| !chat.is_empty() && chat.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if chat.as_deref().is_some_and(|chat| !is_id(chat)) {
+            return Err((StatusCode::BAD_REQUEST, "this is not the id of a chat".into()));
+        }
+        Self::room(&lock(&self.running), chat.as_deref())?;
         let failed = |error| (StatusCode::BAD_GATEWAY, error);
         let mut id = [0; 8];
         getrandom::fill(&mut id).map_err(|e| failed(e.to_string()))?;
@@ -272,7 +290,7 @@ impl Agents {
         let folder = folder.canonicalize().map_err(|e| failed(e.to_string()))?;
         let launch = (self.launch)(&state.config).map_err(failed)?;
         let name = launch.name;
-        let (agent, events) = Agent::start(launch, &folder).await.map_err(failed)?;
+        let (agent, events) = Agent::start(launch, &folder, chat.clone()).await.map_err(failed)?;
         let entry = Arc::new(Entry {
             name,
             node: compose_orchestrator_id(name, folder.to_str(), None),
@@ -286,7 +304,8 @@ impl Agents {
         let added = {
             let mut running = lock(&self.running);
             // Things may have changed while the agent was starting.
-            Self::room(&running).map(|()| running.agents.insert(id.clone(), Arc::clone(&entry)))
+            Self::room(&running, chat.as_deref())
+                .map(|()| running.agents.insert(id.clone(), Arc::clone(&entry)))
         };
         if let Err(refusal) = added {
             entry.stop().await;
@@ -333,6 +352,7 @@ impl Agents {
 pub fn router(state: &Arc<DaemonState>) -> Router<Arc<DaemonState>> {
     Router::new()
         .route("/api/v1/agents", post(start))
+        .route("/api/v1/agents/chats", get(chats))
         .route("/api/v1/agents/{id}", delete(remove))
         .route("/api/v1/agents/{id}/events", get(events))
         .route("/api/v1/agents/{id}/messages", post(message))
@@ -425,12 +445,37 @@ async fn switch(State(state): State<Arc<DaemonState>>, Json(SwitchRequest { on }
 #[derive(Deserialize)]
 struct StartRequest {
     folder: PathBuf,
+    /// The id of a saved chat to continue.
+    chat: Option<String>,
 }
 
 async fn start(State(state): State<Arc<DaemonState>>, Json(request): Json<StartRequest>) -> Response {
-    match state.agents.start(&state, request.folder).await {
+    match state.agents.start(&state, request).await {
         Ok(agent) => Json(agent).into_response(),
         Err(refusal) => refuse(refusal),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChatsQuery {
+    folder: PathBuf,
+}
+
+/// Lists the saved chats of a folder.
+async fn chats(
+    State(state): State<Arc<DaemonState>>,
+    Query(ChatsQuery { folder }): Query<ChatsQuery>,
+) -> Response {
+    if let Err(refusal) = Agents::check_folder(&folder) {
+        return refuse(refusal);
+    }
+    let listed = match (state.agents.launch)(&state.config) {
+        Ok(launch) => saved_chats(launch, &folder).await,
+        Err(error) => Err(error),
+    };
+    match listed {
+        Ok(chats) => Json(json!({ "chats": chats })).into_response(),
+        Err(error) => refuse((StatusCode::BAD_GATEWAY, error)),
     }
 }
 

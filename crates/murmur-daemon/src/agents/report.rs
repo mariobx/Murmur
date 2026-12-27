@@ -137,6 +137,9 @@ impl Traces {
             self.prompt.clone_from(text);
             return;
         }
+        if matches!(event, AgentEvent::Earlier { .. } | AgentEvent::Continued) {
+            return;
+        }
         // Hooks report a message before the agent starts on it, so this is known in time.
         if entry.hooked.load(Ordering::Relaxed) {
             return;

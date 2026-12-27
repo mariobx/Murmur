@@ -32,7 +32,10 @@ pub enum AgentCommand {
     SignOut,
     /// Turn agent control on or off. Turning it off ends every agent.
     Switch(bool),
-    Start { folder: String },
+    /// Fetch the saved chats of a folder.
+    ListChats { folder: String },
+    /// Start an agent, or continue the saved chat with this id.
+    Start { folder: String, chat: Option<String> },
     /// Follow this agent's conversation. Only one is followed at a time, because browsers allow
     /// few connections.
     Show(String),
@@ -71,11 +74,28 @@ pub struct AgentsState {
     pub starting: bool,
     /// The agent that was started last.
     pub started: Option<String>,
+    pub chats: Option<SavedChats>,
     /// The agent whose conversation is followed.
     pub shown: Option<String>,
     pub error: Option<String>,
     /// The daemon does not answer.
     pub lost: bool,
+}
+
+/// The saved chats of one folder. The list is empty until it has arrived.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SavedChats {
+    pub folder: String,
+    pub loading: bool,
+    pub list: Vec<SavedChat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SavedChat {
+    pub id: String,
+    pub title: String,
+    /// Seconds since it last changed, when the list was made.
+    pub age: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -201,6 +221,11 @@ impl AgentView {
                 self.push(ChatLine::You(text()));
             }
             "text" => self.say(text(), ChatLine::Agent),
+            "earlier" => {
+                let text = data["text"].as_str().unwrap_or_default().to_string();
+                self.push(if data["from_user"] == true { ChatLine::You(text) } else { ChatLine::Agent(text) });
+            }
+            "continued" => self.note("Continued here. Only the latest messages are shown, without tool calls.".into()),
             "thought" => self.say(text(), ChatLine::Thought),
             "tool" => self.add_tool(data),
             "permission" => {
@@ -443,9 +468,29 @@ impl Session {
                 self.update(|agents| agents.switching = None);
                 switched
             }
-            AgentCommand::Start { folder } => {
+            AgentCommand::ListChats { folder } => {
+                let loading = SavedChats { folder: folder.clone(), loading: true, list: Vec::new() };
+                self.update(|agents| agents.chats = Some(loading));
+                let query = reqwest::Url::parse_with_params("http://x", [("folder", &folder)]);
+                let query = query.map(|url| url.query().unwrap_or_default().to_string()).unwrap_or_default();
+                let mut listed = self.call(Method::GET, &format!("/chats?{query}"), None).await;
+                self.update(|agents| {
+                    // Another folder may have been asked for since.
+                    if let Some(chats) = agents.chats.as_mut().filter(|chats| chats.folder == folder) {
+                        chats.loading = false;
+                        match &mut listed {
+                            Ok(reply) => {
+                                chats.list = serde_json::from_value(reply["chats"].take()).unwrap_or_default();
+                            }
+                            Err(_) => agents.chats = None,
+                        }
+                    }
+                });
+                listed
+            }
+            AgentCommand::Start { folder, chat } => {
                 self.update(|agents| agents.starting = true);
-                let started = self.call(Method::POST, "", Some(json!({ "folder": folder }))).await;
+                let started = self.call(Method::POST, "", Some(json!({ "folder": folder, "chat": chat }))).await;
                 // The new agent has to be in the list before it can be shown.
                 if started.is_ok() {
                     let _ = self.refresh().await;
@@ -454,6 +499,7 @@ impl Session {
                     agents.starting = false;
                     if let Ok(agent) = &started {
                         agents.started = agent["id"].as_str().map(str::to_string);
+                        agents.chats = None;
                     }
                 });
                 started
@@ -660,6 +706,17 @@ mod tests {
         yes["data"]["options"] = json!([{ "id": "yes", "name": "Yes", "allows": true }]);
         assert_eq!(outcome(&after(json!([yes, approved]))), Some("Approved"));
         assert_eq!(outcome(&after(json!([yes, settled]))), Some("Refused"));
+    }
+
+    #[test]
+    fn a_continued_chat_shows_its_earlier_messages() {
+        let earlier = |from_user, text| json!({ "type": "earlier", "data": { "from_user": from_user, "text": text } });
+        let agent = after(json!([earlier(true, "hi"), earlier(false, "Hello"), earlier(false, "More"),
+            { "type": "continued" }]));
+        let [ChatLine::You(_), ChatLine::Agent(first), ChatLine::Agent(_), ChatLine::Note(_)] = &lines(&agent)[..]
+        else { panic!("{:?}", lines(&agent)) };
+        assert_eq!(first, "Hello");
+        assert!(!agent.working && !agent.waiting);
     }
 
     #[test]
