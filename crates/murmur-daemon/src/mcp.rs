@@ -1885,9 +1885,11 @@ async fn handle_report_status(state: &Arc<DaemonState>, args: &Value, local: boo
     // without touching armed recurring crons.
     if status.eq_ignore_ascii_case("idle") {
         state.reconcile_idle_mcp_subagents(&orchestrator, ts_ms);
+        let _guard = state.task_runs.lock().unwrap_or_else(|e| e.into_inner());
         for mut task in state.list_all_tasks() {
             if !task.is_external
                 || task.state != murmur_core::TaskOrbState::Running
+                || task.vendor_task_id.is_some() || task.last_output == "background"
                 || !task.orchestrator.eq_ignore_ascii_case(&orchestrator)
             {
                 continue;
@@ -2336,6 +2338,7 @@ fn handle_schedule_task(state: &Arc<DaemonState>, args: &Value) -> Value {
         action_kind,
         state: TaskOrbState::Armed,
         is_external: false,
+        vendor_task_id: None,
         ephemeral_oneshot,
         cron_expr,
         check_cmd: args
@@ -2470,6 +2473,26 @@ mod tests {
         InferenceMetrics, LocalEngineStatus, MemoryHeadroom, ModelSlotInfo, RemoteNodeStatus,
         TelemetryCollector, WakeLockMode, WakeLockStatus,
     };
+
+    #[tokio::test]
+    async fn idle_report_preserves_hooks_background_commands() {
+        let state = Arc::new(DaemonState::new(murmur_core::AppConfig::default(),
+            murmur_core::TelemetryStore::open_in_memory().unwrap(), TelemetryCollector::new()));
+        for (id, output) in [("ext-cmd-fg", ""), ("ext-cmd-bg", "background")] {
+            state.upsert_scheduled_task(&ScheduledTaskRecord {
+                id: id.into(),
+                last_output: output.into(),
+                orchestrator: "Antigravity".into(),
+                is_external: true,
+                state: TaskOrbState::Running,
+                updated_at_ms: now_epoch_ms(),
+                ..Default::default()
+            }, false);
+        }
+        handle_report_status(&state, &json!({"orchestrator":"Antigravity","status":"idle"}), false).await;
+        assert_eq!(state.get_task("ext-cmd-fg").unwrap().state, TaskOrbState::Done);
+        assert_eq!(state.get_task("ext-cmd-bg").unwrap().state, TaskOrbState::Running);
+    }
 
     #[test]
     fn invalid_schedules_never_create_ghost_tasks() {

@@ -172,6 +172,9 @@ pub struct ScheduledTaskRecord {
     pub ephemeral_oneshot: bool,
     /// True when observed via external harness hooks rather than executed by `murmurd`.
     pub is_external: bool,
+    /// Vendor command identity, independent of the RPC that started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_task_id: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +209,7 @@ impl Default for ScheduledTaskRecord {
             state: TaskOrbState::Armed,
             ephemeral_oneshot: false,
             is_external: false,
+            vendor_task_id: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             last_run_at_ms: None,

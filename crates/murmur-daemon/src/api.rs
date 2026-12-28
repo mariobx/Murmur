@@ -2159,6 +2159,7 @@ async fn create_task_handler(
         action_kind: req.action_kind,
         state: murmur_core::TaskOrbState::Armed,
         is_external: false,
+        vendor_task_id: None,
         ephemeral_oneshot: req
             .ephemeral_oneshot
             .unwrap_or(req.trigger_kind == murmur_core::TaskTriggerKind::OneShot),

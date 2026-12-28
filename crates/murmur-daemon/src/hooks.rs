@@ -6,6 +6,7 @@ pub(crate) use output::HookOutput;
 mod delegated;
 pub use delegated::Delegation;
 mod schedules;
+mod commands;
 
 pub(crate) use codex_projects::CodexProjects;
 
@@ -629,6 +630,12 @@ pub async fn antigravity_hook(
                             });
                         }
                     }
+                }
+                "PreInvocation" | "SessionStart" => {
+                    capture_external_task_orb(
+                        &state, hook_event, "", None, None, &payload, &sub.parent_orch,
+                        ws_path.as_deref().or(sub.workspace.as_deref()), Some(&sub.request_id), now_ms,
+                    );
                 }
                 "Stop" => {
                     capture_external_task_orb(
@@ -2883,14 +2890,17 @@ fn capture_external_task_orb(
     use murmur_core::{ScheduledTaskRecord, TaskActionKind, TaskOrbState, TaskTriggerKind};
 
     let scope = schedules::scope_key(orchestrator, workspace, payload);
+    let observation = schedules::Observation {
+        orchestrator, workspace, parent: parent_request_id, scope: &scope, now_ms,
+    };
+    let result = ["result", "tool_response", "toolResponse"].iter()
+        .find_map(|key| payload.get(key).filter(|v| !v.is_null()));
     if schedules::is_schedule_tool(tool_name) {
-        if hook_event == "PostToolUse"
-            && let Some(input) = args
-            && let Some(result) = payload.get("result").or_else(|| payload.get("tool_response"))
-                .or_else(|| payload.get("toolResponse"))
-        {
-            schedules::Observation { orchestrator, workspace, parent: parent_request_id, scope: &scope, now_ms }
-                .apply(state, tool_name, input, result, payload);
+        if hook_event == "PostToolUse" && let (Some(input), Some(result)) = (args, result) {
+            if tool_name == "manage_task" {
+                observation.manage_commands(state, input, result, payload);
+            }
+            observation.apply(state, tool_name, input, result, payload);
         }
         return;
     }
@@ -2898,13 +2908,6 @@ fn capture_external_task_orb(
     let suffix = tool_id.map(str::trim).filter(|s| !s.is_empty())
         .map(|s| format!("{scope}-{s}"))
         .unwrap_or_else(|| format!("{scope}-{now_ms}"));
-    let in_scope = |t: &ScheduledTaskRecord| {
-        t.is_external && t.orchestrator == orchestrator
-            && t.workspace.as_deref() == workspace
-            && t.parent_request_id.as_deref() == parent_request_id
-            && t.id.split('-').nth(2) == Some(scope.as_str())
-    };
-
     // Serialize observed updates with reconciliation and task deletion.
     let _guard = state.task_runs.lock().unwrap_or_else(|e| e.into_inner());
     if hook_event == "PreToolUse" {
@@ -2918,29 +2921,6 @@ fn capture_external_task_orb(
             // on the owning Core — never spawn duplicate `[CMD]` shell cards for them!
             if !is_daemon && is_murmur_orchestrate_cmd(&cmd_line) {
                 return;
-            }
-            // Keep at most 4 active background `[CMD]` cards per orchestrator so long sessions
-            // without a `Stop(fullyIdle: true)` boundary never bloat the canvas.
-            if !is_daemon {
-                let mut active_bg: Vec<ScheduledTaskRecord> = state
-                    .list_all_tasks()
-                    .into_iter()
-                    .filter(|t| {
-                        in_scope(t)
-                            && t.id.starts_with("ext-cmd-")
-                            && t.state == TaskOrbState::Running
-                            && t.last_output == "background"
-                            && t.orchestrator.eq_ignore_ascii_case(orchestrator)
-                    })
-                    .collect();
-                active_bg.sort_by_key(|t| t.created_at_ms);
-                while active_bg.len() >= 4 {
-                    let mut oldest = active_bg.remove(0);
-                    oldest.state = TaskOrbState::Done;
-                    oldest.last_ok = Some(true);
-                    oldest.updated_at_ms = now_ms;
-                    state.upsert_scheduled_task(&oldest, false);
-                }
             }
             let summary = non_empty_str(args.and_then(|a| a.get("toolSummary")))
                 .or_else(|| non_empty_str(args.and_then(|a| a.get("description"))));
@@ -2961,6 +2941,9 @@ fn capture_external_task_orb(
             } else {
                 format!("ext-cmd-{suffix}")
             };
+            if state.get_task(&id).is_some() {
+                return;
+            }
             let task = ScheduledTaskRecord {
                 id,
                 name,
@@ -2979,6 +2962,7 @@ fn capture_external_task_orb(
                 },
                 state: TaskOrbState::Running,
                 is_external: true,
+                vendor_task_id: None,
                 ephemeral_oneshot: !is_daemon,
                 cron_expr: None,
                 check_cmd: None,
@@ -3003,32 +2987,45 @@ fn capture_external_task_orb(
             state.upsert_scheduled_task(&task, true);
         }
     } else if hook_event == "PostToolUse" && is_shell_tool(tool_name) {
-        let is_daemon = args
-            .and_then(|a| a.get("IsDaemon"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        if is_daemon {
-            return;
-        }
         let cmd_id = format!("ext-cmd-{suffix}");
-        if tool_id.is_some()
-            && let Some(mut task) = state.get_task(&cmd_id)
-            && in_scope(&task)
-            && task.state == TaskOrbState::Running
+        let daemon_id = format!("ext-daemon-{suffix}");
+        let failed = schedules::failed(payload) || result.is_some_and(schedules::failed);
+        let handoff = result.filter(|_| !failed).and_then(commands::handoff);
+        let Some(mut task) = state.get_task(&cmd_id).or_else(|| state.get_task(&daemon_id)) else {
+            // The daemon can restart between the shell request and its handoff.
+            if let Some(remote) = handoff
+                && !is_murmur_orchestrate_cmd(&extract_shell_command_arg(args).unwrap_or_default())
+            {
+                observation.command_update(state, remote, TaskOrbState::Running);
+            }
+            return;
+        };
+        if tool_id.is_some() && observation.in_scope(&task)
+            && task.state == TaskOrbState::Running && task.vendor_task_id.is_none()
         {
             let error = non_empty_str(payload.get("error"));
+            if let Some(remote) = handoff {
+                task.vendor_task_id = Some(remote.to_owned());
+                task.last_output = "background".into();
+                task.updated_at_ms = now_ms;
+                state.upsert_scheduled_task(&task, true);
+                return;
+            }
+            if task.id == daemon_id && !failed {
+                return;
+            }
             let wait_ms = args
                 .and_then(|a| a.get("WaitMsBeforeAsync"))
                 .and_then(Value::as_u64);
             let elapsed_ms = now_ms.saturating_sub(task.created_at_ms).max(0) as u64;
-            let likely_backgrounded = error.is_none()
+            let likely_backgrounded = !failed
                 && wait_ms.is_some_and(|w| w > 0 && w <= 10_000 && elapsed_ms + 300 >= w);
             if likely_backgrounded {
                 task.last_output = "background".to_string();
                 task.updated_at_ms = now_ms;
                 state.upsert_scheduled_task(&task, true);
             } else {
-                let ok = error.is_none();
+                let ok = !failed;
                 task.state = if ok {
                     TaskOrbState::Done
                 } else {
@@ -3046,15 +3043,16 @@ fn capture_external_task_orb(
         let fully_idle = payload
             .get("fullyIdle")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
         for mut task in state.list_all_tasks() {
-            if !in_scope(&task)
+            if !observation.in_scope(&task)
                 || !task.id.starts_with("ext-cmd-")
                 || task.state != TaskOrbState::Running
             {
                 continue;
             }
-            if fully_idle || task.last_output != "background" {
+            // Only a timing guess can be superseded by an explicit idle signal.
+            if task.vendor_task_id.is_none() && (fully_idle || task.last_output != "background") {
                 task.state = TaskOrbState::Done;
                 task.last_ok = Some(true);
                 task.updated_at_ms = now_ms;
@@ -3067,35 +3065,28 @@ fn capture_external_task_orb(
             .as_deref()
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        let bg_finished = input_lower.contains("finished with result")
-            || input_lower.contains("command exited with code");
-        let bg_failed = bg_finished
-            && input_lower.contains("command exited with code")
-            && !input_lower.contains("command exited with code 0");
+        if let Some((remote, status)) = commands::notification(payload) {
+            observation.command_update(state, remote, status);
+        }
 
         for mut task in state.list_all_tasks() {
-            if !in_scope(&task) {
+            if !observation.in_scope(&task) {
                 continue;
             }
-            if task.id.starts_with("ext-cmd-") && task.state == TaskOrbState::Running {
-                let stale = now_ms.saturating_sub(task.updated_at_ms) > 180_000;
-                if (bg_finished && task.last_output == "background") || stale {
-                    task.state = if bg_failed {
-                        TaskOrbState::Failed
-                    } else {
-                        TaskOrbState::Done
-                    };
-                    task.last_ok = Some(!bg_failed);
-                    task.updated_at_ms = now_ms;
-                    state.upsert_scheduled_task(&task, true);
-                }
-                continue;
-            }
-            if task.id.starts_with("ext-daemon-") && task.state == TaskOrbState::Running {
-                let stale = now_ms.saturating_sub(task.updated_at_ms) > 1_800_000;
-                if stale {
+            let daemon = task.id.starts_with("ext-daemon-");
+            if (task.id.starts_with("ext-cmd-") || daemon) && task.state == TaskOrbState::Running {
+                let background = task.vendor_task_id.is_some() || task.last_output == "background";
+                let ttl = if background {
+                    12 * 60 * 60 * 1_000
+                } else if daemon {
+                    1_800_000
+                } else {
+                    180_000
+                };
+                if now_ms.saturating_sub(task.updated_at_ms) > ttl {
                     task.state = TaskOrbState::Done;
-                    task.last_ok = Some(true);
+                    task.last_ok = None;
+                    task.last_output = commands::STALE.into();
                     task.updated_at_ms = now_ms;
                     state.upsert_scheduled_task(&task, false);
                 }
@@ -3128,7 +3119,7 @@ fn capture_external_task_orb(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use murmur_core::{AppConfig, SwarmPhase, TelemetryCollector, TelemetryStore};
+    use murmur_core::{AppConfig, SwarmPhase, TaskOrbState, TelemetryCollector, TelemetryStore};
 
     pub(super) fn test_state() -> Arc<DaemonState> {
         let store = TelemetryStore::open_in_memory().expect("in-memory sqlite");
@@ -3826,6 +3817,226 @@ mod tests {
         assert_eq!(state.get_task(&timer.id).unwrap().state, TaskOrbState::Killed);
     }
 
+    fn command_event(event: &str) -> Value {
+        json!({"hookEventName": event, "conversationId": "conv-1", "workspacePaths": ["/work/project"]})
+    }
+
+    async fn background(state: &Arc<DaemonState>, n: u32, daemon: bool) -> String {
+        let mut call = command_event("PreToolUse");
+        call["toolCall"] = json!({
+            "id": format!("rpc-{n}"), "name": "run_command",
+            "args": {"CommandLine": "long build", "IsDaemon": daemon, "WaitMsBeforeAsync": 60000}
+        });
+        observe(state, call.clone()).await;
+        let remote = format!("conv-1/task-{n}");
+        call["hookEventName"] = json!("PostToolUse");
+        match n % 3 {
+            0 => call["result"] = json!(format!("Tool is running as a background task with task id: {remote}")),
+            1 => call["tool_response"] = json!({"task_id":remote}),
+            _ => call["toolResponse"] = json!({"text":format!("Tool is running as a background task with task id: {remote}")}),
+        }
+        observe(state, call).await;
+        let task = state.list_all_tasks().into_iter()
+            .find(|t| t.vendor_task_id.as_deref() == Some(&remote)).unwrap();
+        assert_eq!(task.state, TaskOrbState::Running);
+        assert_eq!(task.last_output, "background");
+        task.id
+    }
+
+    fn manage(action: &str, id: &str, result: Value) -> Value {
+        let mut event = command_event("PostToolUse");
+        event["toolCall"] = json!({"id":"other-rpc","name":"manage_task","args":{"Action":action,"TaskId":id}});
+        event["result"] = result;
+        event
+    }
+
+    #[tokio::test]
+    async fn background_command_survives_turn_and_600s_heartbeat_even_after_restart() {
+        let state = test_state();
+        let id = background(&state, 17367, false).await;
+        for idle in [None, Some(false), Some(true)] {
+            let mut stop = command_event("Stop");
+            if let Some(idle) = idle {
+                stop["fullyIdle"] = json!(idle);
+            }
+            observe(&state, stop).await;
+            assert_eq!(state.get_task(&id).unwrap().state, TaskOrbState::Running);
+        }
+        let mut old = state.get_task(&id).unwrap();
+        old.updated_at_ms -= 600_000;
+        state.upsert_scheduled_task(&old, false);
+        observe(&state, command_event("SessionStart")).await;
+        assert_eq!(state.get_task(&id).unwrap(), old);
+        let mut pulse = command_event("PreInvocation");
+        pulse["lastUserInput"] = json!("[sender=conv-1/task-17367] Background command is still running after 600s: long build");
+        let mut events = state.local_swarm_tx.subscribe();
+        observe(&state, pulse.clone()).await;
+        let live = state.get_task(&id).unwrap();
+        assert_eq!(live.state, TaskOrbState::Running);
+        assert!(live.updated_at_ms > old.updated_at_ms);
+        assert_eq!(live.run_count, 1);
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event|
+            matches!(event, SwarmEvent::TaskOrb { task, heartbeat: true, .. } if task.id == id)));
+        let restarted = test_state();
+        observe(&restarted, pulse.clone()).await;
+        observe(&restarted, pulse).await;
+        let tasks = restarted.list_all_tasks();
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].id.starts_with("ext-cmd-"));
+        assert_eq!(tasks[0].vendor_task_id, old.vendor_task_id);
+        assert_eq!(tasks[0].state, TaskOrbState::Running);
+    }
+
+    #[tokio::test]
+    async fn manage_status_recovers_one_running_command_and_kill_is_confirmed() {
+        let state = test_state();
+        let id = background(&state, 17367, false).await;
+        let remote = "conv-1/task-17367";
+        let mut old = state.get_task(&id).unwrap();
+        old.updated_at_ms -= 610_000;
+        state.upsert_scheduled_task(&old, false);
+        let status = manage("status", remote, json!("Status: RUNNING\nLog: arbitrary text"));
+        observe(&state, status.clone()).await;
+        assert!(state.get_task(&id).unwrap().updated_at_ms > old.updated_at_ms);
+        assert_eq!(state.list_all_tasks().len(), 1);
+        let restarted = test_state();
+        observe(&restarted, status.clone()).await;
+        let task = restarted.list_all_tasks().pop().unwrap();
+        assert_eq!(task.state, TaskOrbState::Running);
+        assert!(task.id.starts_with("ext-cmd-") && !task.id.contains('/'));
+        assert!(!task.name.contains("arbitrary"));
+        for result in [json!("not killed"), json!("Killed conv-1/task-17368"), json!({"success":false})] {
+            observe(&restarted, manage("kill", remote, result)).await;
+            assert_eq!(restarted.get_task(&task.id).unwrap().state, TaskOrbState::Running);
+        }
+        observe(&restarted, manage("kill", remote, json!("Task killed successfully"))).await;
+        observe(&restarted, status).await;
+        assert_eq!(restarted.get_task(&task.id).unwrap().state, TaskOrbState::Killed);
+        let daemon = background(&state, 17368, true).await;
+        observe(&state, manage("kill", "conv-1/task-17368", json!({"killed":true}))).await;
+        assert_eq!(state.get_task(&daemon).unwrap().state, TaskOrbState::Killed);
+        assert_eq!(state.get_task(&id).unwrap().state, TaskOrbState::Running);
+    }
+
+    #[tokio::test]
+    async fn background_completion_requires_exact_sender_and_preserves_siblings() {
+        for (exit, expected) in [(0, TaskOrbState::Done), (1, TaskOrbState::Failed), (137, TaskOrbState::Failed)] {
+            let state = test_state();
+            let id = background(&state, 17367, false).await;
+            let sibling = background(&state, 17368, false).await;
+            let prefix = background(&state, 173670, false).await;
+            let mut event = command_event("PreInvocation");
+            for prompt in [
+                "Why does it say Command exited with code 1?",
+                "Task id \"conv-1/task-17367\" finished with result: Command exited with code 1. What went wrong?",
+                "Explain Task id \"conv-1/task-17367\" finished with result: Command exited with code 0",
+                "[sender=conv-1/task-17368] Task id \"conv-1/task-17367\" finished with result: Command exited with code 1",
+                "Background command is still running after 600s: conv-1/task-17367",
+            ] {
+                event["lastUserInput"] = json!(prompt);
+                observe(&state, event.clone()).await;
+                assert_eq!(state.get_task(&id).unwrap().state, TaskOrbState::Running);
+            }
+            event["lastUserInput"] = json!(format!(
+                "<notification sender=\"conv-1/task-17367\">Task id \"conv-1/task-17367\" finished with result:\nCommand exited with code {exit}</notification>"
+            ));
+            observe(&state, event).await;
+            assert_eq!(state.get_task(&id).unwrap().state, expected);
+            assert_eq!(state.get_task(&sibling).unwrap().state, TaskOrbState::Running);
+            assert_eq!(state.get_task(&prefix).unwrap().state, TaskOrbState::Running);
+        }
+    }
+
+    #[tokio::test]
+    async fn manage_list_tracks_each_id_without_evicting_the_fifth_command() {
+        let state = test_state();
+        for n in 1..=5 {
+            background(&state, n, false).await;
+        }
+        assert_eq!(state.list_all_tasks().iter().filter(|t| t.state == TaskOrbState::Running).count(), 5);
+        observe(&state, manage("list", "", json!(
+            "Task ID: conv-1/task-1\nStatus: DONE\nTask ID: conv-1/task-2\nStatus: FAILED\nTask ID: conv-1/task-6\nStatus: RUNNING"
+        ))).await;
+        observe(&state, manage("list", "", json!({"tasks":[
+            {"task_id":"conv-1/task-3","status":"KILLED"},
+            {"task_id":"conv-1/task-4","status":"COMPLETED"},
+            {"task_id":"conv-1/task-7","status":"RUNNING"}
+        ]}))).await;
+        let state_of = |remote: &str| state.list_all_tasks().into_iter()
+            .find(|t| t.vendor_task_id.as_deref() == Some(remote)).unwrap().state;
+        assert_eq!(state_of("conv-1/task-1"), TaskOrbState::Done);
+        assert_eq!(state_of("conv-1/task-2"), TaskOrbState::Failed);
+        assert_eq!(state_of("conv-1/task-3"), TaskOrbState::Killed);
+        assert_eq!(state_of("conv-1/task-4"), TaskOrbState::Done);
+        assert_eq!(state_of("conv-1/task-5"), TaskOrbState::Running);
+        assert_eq!(state_of("conv-1/task-6"), TaskOrbState::Running);
+        background(&state, 78, false).await;
+        let mut event = command_event("PreInvocation");
+        event["lastUserInput"] = json!("sender=conv-1/task-7 Command exited with code 1");
+        observe(&state, event).await;
+        assert_eq!(state_of("conv-1/task-7"), TaskOrbState::Failed);
+        assert_eq!(state_of("conv-1/task-78"), TaskOrbState::Running);
+    }
+
+    #[tokio::test]
+    async fn restart_between_request_and_handoff_accepts_only_confirmed_evidence() {
+        let state = test_state();
+        let mut event = command_event("PostToolUse");
+        event["toolCall"] = json!({"id":"missing","name":"run_command","args":{}});
+        event["result"] = json!("Tool is running as a background task with task id: conv-1/task-9");
+        event["error"] = json!("request failed");
+        observe(&state, event.clone()).await;
+        assert!(state.list_all_tasks().is_empty());
+        event["error"] = Value::Null;
+        observe(&state, event).await;
+        let task = state.list_all_tasks().pop().unwrap();
+        assert_eq!(task.state, TaskOrbState::Running);
+        let mut end = command_event("PreInvocation");
+        end["lastUserInput"] = json!("[System] Task id \"conv-1/task-9\" finished with result: success");
+        observe(&state, end).await;
+        assert_eq!(state.get_task(&task.id).unwrap().state, TaskOrbState::Done);
+    }
+
+    #[tokio::test]
+    async fn only_foreground_commands_expire_after_three_minutes() {
+        let state = test_state();
+        let id = background(&state, 17367, false).await;
+        let mut event = command_event("PreToolUse");
+        event["toolCall"] = json!({"id":"fg","name":"run_command","args":{"CommandLine":"build"}});
+        observe(&state, event).await;
+        for mut task in state.list_all_tasks() {
+            task.updated_at_ms -= 181_000;
+            state.upsert_scheduled_task(&task, false);
+        }
+        observe(&state, command_event("PreInvocation")).await;
+        let mut active = state.get_task(&id).unwrap();
+        assert_eq!(active.state, TaskOrbState::Running);
+        let other = state.list_all_tasks().into_iter().find(|t| t.id != id).unwrap();
+        assert_eq!(other.state, TaskOrbState::Done);
+        active.updated_at_ms -= 12 * 60 * 60 * 1_000;
+        state.upsert_scheduled_task(&active, false);
+        observe(&state, command_event("SessionStart")).await;
+        assert_eq!(state.get_task(&id).unwrap().state, TaskOrbState::Done);
+        assert_eq!(state.get_task(&id).unwrap().last_ok, None);
+        observe(&state, manage("status", "conv-1/task-17367", json!("Status: RUNNING"))).await;
+        assert_eq!(state.get_task(&id).unwrap().state, TaskOrbState::Running);
+    }
+
+    #[tokio::test]
+    async fn mismatched_status_and_other_sessions_cannot_close_a_background_command() {
+        let state = test_state();
+        let id = background(&state, 17367, false).await;
+        let remote = "conv-1/task-17367";
+        let mut wrong_scope = manage("status", remote, json!("Status: DONE"));
+        wrong_scope["conversationId"] = json!("conv-2");
+        observe(&state, wrong_scope).await;
+        observe(&state, manage("status", remote, json!("Task ID: conv-1/task-42\nStatus: FAILED"))).await;
+        observe(&state, manage("status", remote, json!("Log: Status: FAILED"))).await;
+        assert_eq!(state.get_task(&id).unwrap().state, TaskOrbState::Running);
+        observe(&state, manage("status", remote, json!({"status":"FAILED","task_id":remote}))).await;
+        assert_eq!(state.get_task(&id).unwrap().state, TaskOrbState::Failed);
+    }
+
     #[tokio::test]
     async fn antigravity_running_shell_command_stays_live_while_backgrounded_and_closes_on_fully_idle_stop() {
         let state = test_state();
@@ -3884,6 +4095,12 @@ mod tests {
         let bg = state.get_task(&cmd_task.id).expect("task still present");
         assert_eq!(bg.state, murmur_core::TaskOrbState::Running);
         assert_eq!(bg.last_output, "background");
+
+        observe(&state, json!({
+            "hookEventName": "Stop", "conversationId": "fuzz-parent-1",
+            "workspacePaths": ["/home/mario/Work/FuzzerLLM"]
+        })).await;
+        assert_eq!(state.get_task(&cmd_task.id).unwrap().state, TaskOrbState::Running);
 
         // 3. Stop(fullyIdle: false) keeps background command Running
         let _ = antigravity_hook(

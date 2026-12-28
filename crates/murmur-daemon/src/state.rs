@@ -2117,6 +2117,15 @@ impl DaemonState {
         list
     }
 
+    /// Include recently finished commands so a late status cannot revive a killed orb.
+    pub(crate) fn external_command(&self, scope: &str, remote: &str) -> Option<ScheduledTaskRecord> {
+        self.external_tasks.lock().ok()?.values().find(|task| {
+            task.vendor_task_id.as_deref() == Some(remote)
+                && task.id.split('-').nth(2) == Some(scope)
+                && (task.id.starts_with("ext-cmd-") || task.id.starts_with("ext-daemon-"))
+        }).cloned()
+    }
+
     pub fn get_task(&self, id: &str) -> Option<ScheduledTaskRecord> {
         if let Ok(ext) = self.external_tasks.lock()
             && let Some(t) = ext.get(id)
@@ -5013,6 +5022,7 @@ mod tests {
                 action_kind: murmur_core::TaskActionKind::External,
                 state: TaskOrbState::Armed,
                 is_external: true,
+                vendor_task_id: None,
                 ephemeral_oneshot: false,
                 cron_expr: Some("*/5 * * * *".to_string()),
                 check_cmd: None,
@@ -5040,6 +5050,7 @@ mod tests {
                 action_kind: murmur_core::TaskActionKind::External,
                 state: TaskOrbState::Running,
                 is_external: true,
+                vendor_task_id: None,
                 ephemeral_oneshot: true,
                 cron_expr: None,
                 check_cmd: None,
@@ -5067,6 +5078,7 @@ mod tests {
                 action_kind: murmur_core::TaskActionKind::External,
                 state: TaskOrbState::Running,
                 is_external: true,
+                vendor_task_id: None,
                 ephemeral_oneshot: false,
                 cron_expr: None,
                 check_cmd: None,
@@ -5195,6 +5207,7 @@ mod tests {
             action_kind: murmur_core::TaskActionKind::External,
             state: task_state,
             is_external: true,
+            vendor_task_id: None,
             ephemeral_oneshot: oneshot,
             cron_expr: cron.map(ToString::to_string),
             check_cmd: None,

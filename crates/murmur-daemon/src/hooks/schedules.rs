@@ -14,7 +14,7 @@ pub(super) fn scope_key(orchestrator: &str, workspace: Option<&str>, payload: &V
     format!("{:x}", Sha256::digest(fields.to_string()))
 }
 
-fn task_id(scope: &str, remote_id: &str) -> String {
+pub(super) fn task_id(scope: &str, remote_id: &str) -> String {
     // Keep the persisted task ID usable in a single URL segment, even for path-like vendor IDs.
     format!("ext-sched-{scope}-{:x}", Sha256::digest(remote_id))
 }
@@ -23,7 +23,7 @@ pub(super) fn is_schedule_tool(tool: &str) -> bool {
     matches!(tool, "schedule" | "manage_task" | "CronCreate" | "CronDelete")
 }
 
-fn failed(value: &Value) -> bool {
+pub(super) fn failed(value: &Value) -> bool {
     value.get("error").is_some_and(|e| {
         !e.is_null() && e != false && !e.as_str().is_some_and(|s| s.trim().is_empty())
     }) || value.get("is_error") == Some(&Value::Bool(true))
@@ -32,7 +32,7 @@ fn failed(value: &Value) -> bool {
         || matches!(value.get("status").and_then(Value::as_str), Some("failed" | "error" | "denied"))
 }
 
-fn structured_id(value: &Value) -> Option<&str> {
+pub(super) fn structured_id(value: &Value) -> Option<&str> {
     ["TaskId", "task_id", "taskId", "id"].iter().find_map(|key| {
         value.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty())
     })
@@ -40,7 +40,7 @@ fn structured_id(value: &Value) -> Option<&str> {
 
 // Antigravity 1.6.4 returns human-readable text containing a conversation-scoped task path.
 // Accept the nested system-generated form as a distinct identity, never just the last component.
-fn task_paths(text: &str) -> impl Iterator<Item = &str> {
+pub(super) fn task_paths(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '/' | '.'))
         .map(|s| s.trim_end_matches('.'))
         .filter(|s| {
@@ -68,7 +68,7 @@ fn response_id(result: &Value) -> Option<&str> {
     ids.all(|id| id == first).then_some(first)
 }
 
-fn confirmed_delete(result: &Value, requested: &str) -> bool {
+pub(super) fn confirmed_delete(result: &Value, requested: &str) -> bool {
     if let Some(text) = result.as_str() {
         if task_paths(text).any(|id| id != requested) {
             return false;
