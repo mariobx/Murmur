@@ -5,7 +5,7 @@ Uses Google's official `google-colab-cli` (`colab`) to provision a Colab GPU
 runtime (T4 / L4 / G4 / A100 / H100), start a fast prebuilt CUDA `llama-server`
 or `vllm` OpenAI-compatible server with modern 2026 coding models, forward the
 port directly over `colab ssh --proxy-mode` (zero Cloudflare throttling, with
-automatic `cloudflared` or Tailscale fallback), and auto-register the live
+optional `cloudflared` or Tailscale support), and auto-register the live
 endpoint with Murmur (`POST /api/v1/google/colab/connect`).
 
 Install prerequisite once:
@@ -489,7 +489,10 @@ def build_remote_bootstrap_script(
             subprocess.run(["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"], check=True)
             proc = subprocess.Popen(["ollama", "serve"], env={{**os.environ, "OLLAMA_HOST": f"127.0.0.1:{{REMOTE_PORT}}"}}, stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
             time.sleep(3)
-            subprocess.run(["ollama", "pull", custom_repo or "qwen3.5:9b"], check=True)
+            served_name = custom_repo or "qwen3.5:9b"
+            subprocess.run(["ollama", "pull", served_name], check=True,
+                           env={{**os.environ, "OLLAMA_HOST": f"127.0.0.1:{{REMOTE_PORT}}"}})
+            print(f"MURMUR_META_ENGINE=ollama|{{served_name}}", flush=True)
 
         headers = {{"Authorization": f"Bearer {{API_KEY}}"}} if engine != "ollama" else {{}}
         ready = False
@@ -752,15 +755,18 @@ def main(argv: list[str] | None = None) -> int:
                 print("Local tunnel state:", json.dumps(local_info))
         return 0
 
+    effective_tunnel = args.tunnel
+    if effective_tunnel == "ssh" and not shutil.which("ssh"):
+        print("[murmur-colab] Install OpenSSH or select a different tunnel before starting a GPU.", file=sys.stderr)
+        return 2
+    if args.engine == "ollama" and effective_tunnel != "ssh":
+        print("[murmur-colab] Ollama requires a private SSH tunnel.", file=sys.stderr)
+        return 2
+
     allocated_gpu = ensure_session_provisioned(
         colab_bin, auth_flags, args.session, args.gpu, args.high_mem
     )
-
     api_key = secrets.token_urlsafe(24)
-    effective_tunnel = args.tunnel
-    if effective_tunnel == "ssh" and not shutil.which("ssh"):
-        print("[murmur-colab] local `ssh` not found; falling back to cloudflared", flush=True)
-        effective_tunnel = "cloudflared"
 
     boot_src = build_remote_bootstrap_script(
         model_choice=args.model,
@@ -768,7 +774,7 @@ def main(argv: list[str] | None = None) -> int:
         tunnel_mode=effective_tunnel,
         remote_port=args.remote_port,
         api_key=api_key,
-        tailscale_authkey=os.environ.get("TAILSCALE_AUTHKEY"),
+        tailscale_authkey=os.environ.get("TAILSCALE_AUTHKEY") if effective_tunnel == "tailscale" else None,
     )
 
     with tempfile.NamedTemporaryFile("w", suffix=".py", prefix="murmur_colab_boot_", delete=False) as tf:
@@ -798,7 +804,7 @@ def main(argv: list[str] | None = None) -> int:
                     served_name = parts[1]
             elif s.startswith("MURMUR_TUNNEL_URL="):
                 tunnel_url = s.split("=", 1)[1].strip()
-            print(s, flush=True)
+            print(s.replace(api_key, "[redacted]"), flush=True)
         rc = exec_proc.wait()
         if rc != 0:
             raise RuntimeError(f"Remote Colab bootstrap failed with exit code {rc}")
@@ -847,10 +853,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_register:
         try:
             resp = post_murmur_colab_connect(args.murmur_url, connect_uri, args.node_name)
-            print(f"[murmur-colab] Murmur connected: {resp.get('message', resp)}", flush=True)
-        except urllib.error.URLError as err:
-            print(f"[murmur-colab] Could not reach Murmur at {args.murmur_url}: {err}", file=sys.stderr)
-            print(f"Connect manually with: {connect_uri}", flush=True)
+        except (OSError, ValueError):
+            print("[murmur-colab] Registration failed. Check Murmur or use --stop to free the GPU.", file=sys.stderr)
+            return 1
+        if not isinstance(resp, dict) or resp.get("ok") is not True or resp.get("online") is not True:
+            print("[murmur-colab] Murmur could not confirm the endpoint. Refresh or use --stop to free the GPU.", file=sys.stderr)
+            return 1
 
     print(
         f"[murmur-colab] LIVE  node={args.node_name}  model={served_name}  "
