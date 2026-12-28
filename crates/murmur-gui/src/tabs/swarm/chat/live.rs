@@ -87,18 +87,13 @@ impl ChatState {
     }
 
     fn finish_delivery(&mut self, view: &LiveChats) {
-        let Some((target, before, draft)) = &self.queueing else { return };
+        let Some((target, before, _)) = &self.queueing else { return };
         if view.complete && view.attempts == *before { return; }
-        if view.attempts > *before && view.receipt.as_deref()
-            .is_some_and(|id| identity(view.instance.as_deref(), id) == *target) {
-            let current = if self.agent.as_ref() == Some(target) {
-                Some(&mut self.draft)
-            } else {
-                self.drafts.get_mut(target)
-            };
-            if let Some(text) = current && text == draft { text.clear(); }
+        let accepted = view.attempts > *before && view.receipt.as_deref()
+            .is_some_and(|id| identity(view.instance.as_deref(), id) == *target);
+        if let Some((key, _, draft)) = self.queueing.take() {
+            self.finish_submission(key, draft, accepted);
         }
-        self.queueing = None;
         self.poll = None;
     }
 
@@ -126,16 +121,19 @@ impl ChatState {
         self.poll = Some(web_time::Instant::now());
         Some(AgentCommand::Live {
             folder:self.folder.clone(), harness, id, instance:same.then(|| view.instance.clone()).flatten(),
-            text:None, delivery:LiveDelivery::Auto,
+            text:None, images:vec![], delivery:LiveDelivery::Auto,
         })
     }
 
     fn submit_live(&mut self, view: &LiveChats, id: String, delivery: LiveDelivery) -> AgentCommand {
-        self.queueing = Some((identity(view.instance.as_deref(), &id), view.attempts, self.draft.clone()));
+        let text = std::mem::take(&mut self.draft);
+        let key = identity(view.instance.as_deref(), &id);
+        let images = self.images.submit(&key);
+        self.queueing = Some((key, view.attempts, text.clone()));
         self.scrolled_up = false;
         AgentCommand::Live {
             folder:self.folder.clone(), harness:view.harness.clone(), id:Some(id),
-            instance:view.instance.clone(), text:Some(self.draft.clone()), delivery,
+            instance:view.instance.clone(), text:Some(text), images, delivery,
         }
     }
 }
@@ -212,7 +210,10 @@ pub(super) fn draw_external(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataSt
         ui.styled_text("Loading recent messages…", small(11.0), TEXT_SECONDARY);
         return;
     }
+    // Antigravity calls a held session active even when the model is idle.
+    let working = view.harness != "antigravity" && view.active(&id);
     let agent = AgentView { id:id.clone(), chat:view.lines.clone(), cut:true,
+        node: view.harness.clone(), working, sending: view.sending && chat.queueing.is_some(),
         ..view.questions.as_deref().cloned().unwrap_or_default() };
     if view.instance.is_none() {
         if view.harness == "antigravity" {
@@ -226,17 +227,20 @@ pub(super) fn draw_external(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataSt
         if agent.chat.is_empty() {
             ui.styled_text("No messages available.", small(11.0), TEXT_MUTED);
         } else {
-            draw_conversation(ui, &agent, chat, command);
+            draw_conversation(ui, &agent, chat, command, !live.agents.lost);
         }
         return;
     }
-    draw_conversation(ui, &agent, chat, command);
+    draw_conversation(ui, &agent, chat, command, !live.agents.lost);
     let top = ui.used().max.y;
-    let enter = draw_message_input(ui, chat, "Message Codex");
+    let target = identity(view.instance.as_deref(), &id);
+    let supports_images = view.harness == "codex";
+    let enter = draw_message_input(ui, chat, "Message Codex", supports_images);
     let slash = slash_name(&chat.draft).is_some();
     let active = view.threads.iter().any(|t| t.id == id && t.status == "active");
     let sending = view.sending || chat.queueing.is_some();
-    let ready = command.is_none() && !sending && !chat.draft.trim().is_empty() && !slash;
+    let ready = command.is_none() && !sending && !slash && chat.images.ready(&target)
+        && if chat.images.has(&target) { supports_images } else { !chat.draft.trim().is_empty() };
     let msg = if slash { "Run this in Codex." }
         else if sending { "Sending…" }
         else if active { "Send steers this turn" }
@@ -244,6 +248,7 @@ pub(super) fn draw_external(ui: &mut Ui, chat: &mut ChatState, live: &LiveDataSt
     let clicked = live_buttons(ui, active, ready, msg);
     if let Some(delivery) = clicked.or_else(|| (enter && ready).then_some(LiveDelivery::Auto)) {
         *command = Some(chat.submit_live(view, id, delivery));
+        ui.ctx.request_repaint();
     }
     let height = ui.used().max.y - top + 4.0;
     if (height - chat.composer_h).abs() > 0.5 {
@@ -374,7 +379,7 @@ mod tests {
         assert!(matches!(command, Some(AgentCommand::Live {
             id: Some(id), text: Some(text), delivery: LiveDelivery::Auto, ..
         }) if id == "one" && text == "send this"));
-        assert_eq!(chat.draft, "send this");
+        assert!(chat.draft.is_empty());
         chat.draft = "next draft".into();
         live.agents.live.attempts += 1;
         live.agents.live.receipt = Some("one".into());
@@ -402,6 +407,18 @@ mod tests {
         assert_eq!(chat.draft, "other draft");
         chat.choose(Some("live:server:one".into()));
         assert!(chat.draft.is_empty());
+    }
+
+    #[test]
+    fn failure_after_typing_preserves_both_drafts_for_the_same_chat() {
+        let (mut chat, mut live) = open_chat();
+        chat.submit_live(&live.agents.live, "one".into(), LiveDelivery::Auto);
+        assert!(chat.draft.is_empty());
+        chat.draft = "next".into();
+        live.agents.live.attempts += 1;
+        chat.finish_delivery(&live.agents.live);
+        assert_eq!(chat.draft, "next");
+        assert_eq!(chat.unsent["live:server:one"][0].0, "send this");
     }
 
     #[test]

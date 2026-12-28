@@ -231,6 +231,38 @@ pub(super) fn active_palette(
     })
 }
 
+/// The glass carries the action, so even a monochrome frame leaves the
+/// worker state visible. Keep the fill dark enough for secondary text.
+pub(super) fn action_glass(
+    brand: EndpointBrand,
+    phase: SwarmPhase,
+    action: Color,
+    route: Color,
+) -> Color {
+    let hue = match phase {
+        SwarmPhase::ToolCalling => action.lerp(SEMANTIC_BLUE, 0.74),
+        SwarmPhase::Streaming => action.lerp(Color::hex(0x00B350), 0.68),
+        SwarmPhase::Done => DOT_OK,
+        SwarmPhase::Error => DOT_BAD,
+        SwarmPhase::Prompting | SwarmPhase::Thinking => action,
+    };
+    let tint = if phase.is_terminal() {
+        hue
+    } else {
+        // A local worker's assigned color is its identity.
+        hue.lerp(route, if brand.vendor_color().is_none() { 0.62 } else { 0.12 })
+    };
+    brand.card_glass_tint(route).lerp(tint, 0.23)
+}
+
+pub(super) fn task_palette(brand: EndpointBrand, state: TaskOrbState) -> Option<[Color; 4]> {
+    if state == TaskOrbState::Running {
+        active_palette(brand, SwarmPhase::ToolCalling, false)
+    } else {
+        None
+    }
+}
+
 pub(super) fn frame(
     p: &mut Painter<'_>,
     rect: Rect,
@@ -386,6 +418,7 @@ pub(super) fn draw_core_trace(
 pub(super) struct OutputSweep {
     turns: f32,
     pending: f32,
+    rate_gain: f32,
 }
 
 impl OutputSweep {
@@ -396,15 +429,26 @@ impl OutputSweep {
         }
     }
 
-    pub(super) fn tick(&mut self, dt: f32) -> bool {
-        if self.pending == 0.0 {
+    pub(super) fn stop(&mut self) {
+        self.pending = 0.0;
+        self.rate_gain = 0.0;
+    }
+
+    pub(super) fn tick(&mut self, dt: f32, tps: f64) -> bool {
+        if !self.active() {
             return false;
         }
-        let step = (self.pending * (1.0 - (-7.0 * dt).exp())).min(dt * 0.48);
+        // Smooth rate changes over ~110 ms. Only the distance queued by
+        // actual output can move the tips, regardless of the reported rate.
+        let rate = if tps.is_finite() { tps.clamp(0.0, 240.0) as f32 } else { 0.0 };
+        let target = rate / (rate + 55.0);
+        self.rate_gain += (target - self.rate_gain) * (1.0 - (-9.0 * dt).exp());
+        let travel = dt * (1.0 + 2.6 * self.rate_gain);
+        let step = (self.pending * (1.0 - (-7.0 * travel).exp())).min(travel * 0.48);
         self.turns = (self.turns + step).fract();
         self.pending -= step;
         if self.pending < 0.001 {
-            self.pending = 0.0;
+            self.stop();
         }
         true
     }
@@ -468,20 +512,101 @@ impl OutputSweep {
 fn output_motion_is_bounded_and_settles_after_each_burst() {
     let mut small = OutputSweep::default();
     small.push(0);
-    assert!(!small.tick(0.016));
+    assert!(!small.tick(0.016, 100.0));
     small.push(6);
     let mut large = OutputSweep::default();
     large.push(usize::MAX);
     for _ in 0..60 {
-        small.tick(1.0 / 60.0);
-        large.tick(1.0 / 60.0);
+        small.tick(1.0 / 60.0, 0.0);
+        large.tick(1.0 / 60.0, 0.0);
     }
     assert!(small.phase() > 0.0 && small.phase() < large.phase());
     assert!(large.phase() <= 0.241);
     assert!(!small.active() && !large.active());
     let stopped = large.phase();
-    assert!(!large.tick(0.5));
+    assert!(!large.tick(0.5, 100.0));
     assert_eq!(large.phase(), stopped);
+}
+
+#[test]
+fn output_rate_is_smoothed_clamped_and_cannot_restart_motion() {
+    let distance = |rate| {
+        let mut sweep = OutputSweep::default();
+        sweep.push(400);
+        for _ in 0..8 {
+            sweep.tick(1.0 / 60.0, rate);
+        }
+        sweep.phase()
+    };
+    assert_eq!(distance(f64::NAN), distance(0.0));
+    assert_eq!(distance(-5.0), distance(0.0));
+    assert!(distance(10.0) < distance(50.0));
+    assert!(distance(50.0) < distance(240.0));
+    assert_eq!(distance(240.0), distance(f64::MAX));
+
+    let mut sweep = OutputSweep::default();
+    sweep.push(400);
+    sweep.tick(0.016, 240.0);
+    let first = sweep.phase();
+    sweep.tick(0.016, 240.0);
+    assert!(sweep.phase() - first > first);
+    sweep.stop();
+    assert!(!sweep.tick(0.016, 240.0));
+}
+
+#[test]
+fn worker_motion_uses_its_reported_or_measured_rate_until_a_tool_call() {
+    let mut canvas = SwarmCanvasState::default();
+    for (id, rate) in [("estimated", 0.0), ("reported", 50.0), ("fast", 180.0)] {
+        let dispatch = serde_json::from_value(serde_json::json!({
+            "kind": "dispatch", "ts_ms": 100, "request_id": id, "orchestrator": "Codex",
+            "node": "kimi", "backend": "remote", "model": "k3", "asked_model": "k3",
+            "stream": true,
+        })).unwrap();
+        canvas.live_graph.ingest_event(&dispatch, None);
+        for ts_ms in [110, 310] {
+            canvas.live_graph.ingest_event(&SwarmEvent::Token {
+                ts_ms, request_id: id.into(), correlation_id: None, node: "kimi".into(),
+                model: "k3".into(), token_kind: SwarmTokenKind::Output,
+                text: "x".repeat(36), decode_tps: rate,
+            }, None);
+        }
+    }
+    // 36 bytes in 200 ms at 3.6 bytes/token = 50 tokens/s.
+    canvas.tick(0.04, None);
+    let graph = &mut canvas.live_graph;
+    let distance = |id: &str| graph.wire_anims[id].sweep.phase();
+    assert!(distance("estimated") > 0.0);
+    assert!((distance("estimated") - distance("reported")).abs() < 0.0001);
+    assert!(distance("reported") < distance("fast"));
+    graph.ingest_event(&SwarmEvent::Token {
+        ts_ms: 400, request_id: "fast".into(), correlation_id: None,
+        node: "kimi".into(), model: "k3".into(), token_kind: SwarmTokenKind::ToolCall,
+        text: "shell".into(), decode_tps: 180.0,
+    }, None);
+    assert!(!graph.wire_anims["fast"].sweep.active());
+    assert!(graph.wire_anims["reported"].sweep.active());
+}
+
+#[test]
+fn glass_retains_blue_commands_green_output_and_distinct_terminal_states() {
+    for brand in [
+        EndpointBrand::OpenAi, EndpointBrand::Antigravity, EndpointBrand::Anthropic,
+        EndpointBrand::DeepSeek, EndpointBrand::Kimi, EndpointBrand::Nous,
+    ] {
+        let route = brand.vendor_color().unwrap();
+        let cmd = action_glass(brand, SwarmPhase::ToolCalling, SEMANTIC_TEAL, route);
+        let output = action_glass(brand, SwarmPhase::Streaming, DOT_OK, route);
+        let done = action_glass(brand, SwarmPhase::Done, DOT_OK, route);
+        let error = action_glass(brand, SwarmPhase::Error, DOT_BAD, route);
+        assert!(cmd.b > cmd.g && cmd.b > cmd.r, "{brand:?}");
+        assert!(output.g > output.b && output.g > output.r, "{brand:?}");
+        assert!(done.g > done.r && done.g > done.b, "{brand:?}");
+        assert!(error.r > error.g && error.r > error.b, "{brand:?}");
+        for glass in [cmd, output, done, error] {
+            assert!(glass.luma() < 0.32, "{brand:?}");
+        }
+    }
 }
 
 #[test]

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::theme::glass_label;
 
 pub(super) fn draw_oled_dot_grid(
     p: &mut Painter<'_>,
@@ -464,7 +465,7 @@ fn task_ink(
     orb: &TaskOrbNode,
     cores: &[(String, Vec2, SwarmOrchestratorState)],
     highlighted: bool,
-) -> impl Fn(u64, f32) -> Color {
+) -> (EndpointBrand, impl Fn(u64, f32) -> Color) {
     let from_pod = |pod: &EndpointPod| (pod.brand, pod.color);
     let (brand, owner) = match &orb.anchor {
         TaskOrbAnchor::Core(key) => {
@@ -475,10 +476,7 @@ fn task_ink(
             graph.pods.get(&run.endpoint_id)
                 .filter(|p| p.node == run.node && p.model == run.model)
                 .map(from_pod)
-                .unwrap_or_else(|| {
-                    let brand = infer_endpoint_brand(&run.node, &run.model, run.backend, None, None);
-                    (brand, brand.vendor_color().unwrap_or(SEMANTIC_TEAL))
-                })
+                .unwrap_or_else(|| (run.brand, run.brand.vendor_color().unwrap_or(SEMANTIC_TEAL)))
         }),
     }.unwrap_or((EndpointBrand::Generic, SEMANTIC_TEAL));
     let (action, limit) = match orb.task.state {
@@ -493,10 +491,13 @@ fn task_ink(
                 (TEXT_SECONDARY.lerp(owner, 0.12), 0.18)
             }
         }
+        TaskOrbState::Running => (SEMANTIC_TEAL.lerp(SEMANTIC_BLUE, 0.62).lerp(owner, 0.14), 0.84),
         _ => (SEMANTIC_TEAL.lerp(owner, 0.14), 0.84),
     };
     let seed = orb.order_idx;
-    move |offset, amount: f32| brand.action_ink(action, seed.wrapping_add(offset), amount.min(limit))
+    (brand, move |offset, amount: f32| {
+        brand.action_ink(action, seed.wrapping_add(offset), amount.min(limit))
+    })
 }
 
 /// Pass 2: Curved Bezier conduits with living heartbeat motion for glassed-out Task Orbs.
@@ -568,7 +569,7 @@ pub(super) fn draw_task_orb_conduits(
         let is_running = orb.task.state == TaskOrbState::Running;
         let is_pulsing = is_running || orb.heartbeat_t > 0.05;
 
-        let ink = task_ink(graph, orb, &cores, is_selected || is_hovered);
+        let (_, ink) = task_ink(graph, orb, &cores, is_selected || is_hovered);
         let base_col = ink(0, 0.36);
 
         let wire_alpha = if is_selected || is_hovered {
@@ -1214,7 +1215,12 @@ pub(super) fn draw_center_core(
             )
         };
 
-        let footer_text = if status_text == "NEEDS YOU" {
+        let private_worker = peer.as_ref().and_then(|_| graph.runs.values().find(|r|
+            !r.phase.is_terminal() && presence::is_private_worker(r)
+                && SwarmGraph::normalize_orch_key(&r.orchestrator) == *core_key));
+        let footer_text = if let Some(r) = private_worker {
+            format!("{} · {}", truncate_chars(&r.model, 12), private_elapsed(r))
+        } else if status_text == "NEEDS YOU" {
             "Waiting for your answer".to_string()
         } else if core_active_routes > 0 {
             format!(
@@ -1240,9 +1246,10 @@ pub(super) fn draw_center_core(
             .weight(Weight::Semibold)
             .mono();
         let sub_st = TextStyle::new((9.2 * z).clamp(7.5, 12.8))
+            .weight(Weight::Medium)
             .wrap((core_rect.width() - 32.0 * z).max(40.0))
             .align(TextAlign::Center);
-        let sub_single_st = TextStyle::new((9.2 * z).clamp(7.5, 12.8));
+        let sub_single_st = TextStyle::new((9.2 * z).clamp(7.5, 12.8)).weight(Weight::Medium);
         let foot_st = TextStyle::new((9.0 * z).clamp(6.4, 13.0))
             .weight(Weight::Semibold)
             .mono();
@@ -1358,7 +1365,7 @@ pub(super) fn draw_center_core(
                 p.stroke(mr, Corner::Capsule, 0.9, core_rim_col.alpha(0.62));
                 let text_win = mr.shrink2(vec2((6.0 * z).clamp(3.0, 8.0), 0.5)).intersect(inner_clip);
                 if text_win.is_positive() {
-                    let badge_col = core_rim_col.lerp(TEXT_PRIMARY, 0.45);
+                    let badge_col = glass_label(core_rim_col);
                     if draw_marquee_text(
                         &mut p,
                         text_win,
@@ -1375,9 +1382,9 @@ pub(super) fn draw_center_core(
 
             let foot_y = core_rect.max.y - 24.0 * z - foot_lay.size.y * 0.5;
             let foot_col = if core_active_routes > 0 {
-                DOT_OK
+                glass_label(DOT_OK)
             } else {
-                TEXT_MUTED
+                TEXT_SECONDARY
             };
 
             let sub_max_y = foot_y - 4.0 * z;
@@ -1551,7 +1558,7 @@ pub(super) fn draw_endpoint_pods(
 
         let mut pod_mat = card_mat;
         if !ui.ctx.theme.reduce_transparency {
-            let tint_col = pod.brand.card_glass_tint(node_col);
+            let tint_col = brand_ink::action_glass(pod.brand, phase, action, node_col);
             pod_mat.tint = Some(tint_col.alpha(if pod.brand == EndpointBrand::Kimi {
                 0.86
             } else {
@@ -1652,8 +1659,11 @@ pub(super) fn draw_endpoint_pods(
         } else {
             truncate_chars(&pod.model, 15)
         };
-        let phase_label = phase.label();
-        let tps_label = if let Some(r) = run
+        let private = run.filter(|r| presence::is_private_worker(r));
+        let phase_label = if private.is_some() && phase == SwarmPhase::Prompting { "RUNNING" } else { phase.label() };
+        let tps_label = if let Some(r) = private {
+            private_elapsed(r)
+        } else if let Some(r) = run
             && active_threads == 1 && !r.phase.is_terminal() && tps > 0.0
         {
             run_speed_label(r)
@@ -1697,9 +1707,9 @@ pub(super) fn draw_endpoint_pods(
         let meta_st = TextStyle::new((9.0 * z).clamp(7.4, 12.0))
             .weight(Weight::Medium)
             .mono();
-        let prev_st = TextStyle::new(prev_font_sz).mono();
-        let foot_st = TextStyle::new((8.4 * z).clamp(6.8, 11.2))
-            .weight(Weight::Medium)
+        let prev_st = TextStyle::new(prev_font_sz).weight(Weight::Medium).mono();
+        let foot_st = TextStyle::new((8.8 * z).clamp(7.2, 11.6))
+            .weight(Weight::Semibold)
             .mono();
         let mono_char_st = TextStyle::new((8.4 * z).clamp(6.8, 11.0)).weight(Weight::Bold);
 
@@ -1758,11 +1768,7 @@ pub(super) fn draw_endpoint_pods(
                 }
             })
             .unwrap_or(0.0);
-        let pod_exit_dur = if phase == SwarmPhase::Error {
-            LIVE_ERROR_EXIT_SECS
-        } else {
-            LIVE_EXIT_FADE_SECS
-        };
+        let pod_exit_dur = presence::worker_exit(run, phase).1;
         let pod_cooldown_rem = (1.0 - pod.cooldown_elapsed / pod_exit_dur).clamp(0.0, 1.0);
 
         let mut p = ui.ctx.painter(ui.layer, inner_clip);
@@ -1803,7 +1809,7 @@ pub(super) fn draw_endpoint_pods(
             BG_BLACK.lerp(node_col, 0.14).alpha(0.84),
         );
         p.stroke(nb_rect, Corner::Radius(4.5 * z), 1.0, node_col.alpha(0.75));
-        p.text_centered(nb_rect, &node_lay, node_col.lerp(TEXT_PRIMARY, 0.38), 1.0);
+        p.text_centered(nb_rect, &node_lay, glass_label(node_col), 1.0);
 
         let model_x = nb_rect.max.x + 5.0 * z;
         let model_max_x = arc_center.x - arc_r - 5.0 * z;
@@ -1870,13 +1876,13 @@ pub(super) fn draw_endpoint_pods(
             p.text(
                 vec2(sx, cy2 - tps_lay.size.y * 0.5),
                 &tps_lay,
-                if tps > 0.0 { DOT_OK } else { TEXT_MUTED },
+                if tps > 0.0 { glass_label(DOT_OK) } else { TEXT_SECONDARY },
             );
             sx += tps_lay.size.x + 5.0 * z;
             if let Some(ref tl) = tok_lay
                 && sx + tl.size.x <= row2_right_limit
             {
-                p.text(vec2(sx, cy2 - tl.size.y * 0.5), tl, TEXT_MUTED);
+                p.text(vec2(sx, cy2 - tl.size.y * 0.5), tl, TEXT_SECONDARY);
             }
         }
         if let Some(ref sl) = sub_lay {
@@ -1887,7 +1893,7 @@ pub(super) fn draw_endpoint_pods(
                 let sr = Rect::from_min_size(vec2(sx_pill, row2_y), vec2(sw, ph_h));
                 p.fill(sr, Corner::Capsule, node_col.alpha(0.20));
                 p.stroke(sr, Corner::Capsule, 1.0, node_col.alpha(0.68));
-                p.text_centered(sr, sl, node_col.lerp(TEXT_PRIMARY, 0.55), 1.0);
+                p.text_centered(sr, sl, glass_label(node_col), 1.0);
             }
         }
 
@@ -1901,7 +1907,7 @@ pub(super) fn draw_endpoint_pods(
             max: vec2(inner.max.x, prev_bottom),
         };
         if prev_rect.height() >= 14.0 {
-            p.fill(prev_rect, Corner::Radius(6.5 * z), BG_BLACK.alpha(0.56));
+            p.fill(prev_rect, Corner::Radius(6.5 * z), BG_BLACK.alpha(0.68));
             p.stroke(prev_rect, Corner::Radius(6.5 * z), 1.0, BORDER_SUBTLE);
 
             let text_clip = prev_rect.shrink((4.0 * z).max(2.0)).intersect(inner_clip);
@@ -1914,7 +1920,7 @@ pub(super) fn draw_endpoint_pods(
                     if ly + 6.0 > text_clip.max.y {
                         break;
                     }
-                    p.text(vec2(text_clip.min.x + 2.0, ly), lay, preview_col);
+                    p.text(vec2(text_clip.min.x + 2.0, ly), lay, glass_label(preview_col));
                     ly += line_step;
                 }
                 p.clip = old_clip;
@@ -1925,9 +1931,9 @@ pub(super) fn draw_endpoint_pods(
         let foot_col = if thermal_warn {
             DOT_WARN
         } else if pod.brand.is_cloud_vendor() {
-            node_col.lerp(TEXT_SECONDARY, 0.45)
+            glass_label(node_col)
         } else {
-            TEXT_MUTED
+            TEXT_SECONDARY
         };
         let foot_dot_r = (2.2 * z).clamp(1.5, 3.0);
         let foot_dot_c = vec2(inner.min.x + foot_dot_r + 1.0, foot_y + foot_lay.size.y * 0.5);
@@ -2121,7 +2127,7 @@ pub(super) fn draw_subagent_petals(
         );
         let mut petal_mat = card_mat;
         if !ui.ctx.theme.reduce_transparency {
-            let tint = petal_brand.card_glass_tint(petal_accent);
+            let tint = brand_ink::action_glass(petal_brand, phase, phase_col, petal_accent);
             petal_mat.tint = Some(tint.alpha(if petal_brand == EndpointBrand::Kimi {
                 0.86
             } else {
@@ -2218,7 +2224,7 @@ pub(super) fn draw_subagent_petals(
         let tag_st = TextStyle::new((8.5 * z).clamp(7.0, 11.5))
             .weight(Weight::Medium)
             .mono();
-        let prev_st = TextStyle::new(prev_font_sz).mono();
+        let prev_st = TextStyle::new(prev_font_sz).weight(Weight::Medium).mono();
 
         let badge_lay = ui.layout_text(&petal.badge_label, &lbl_st);
         let task_lay = task_tag.as_deref().map(|t| ui.layout_text(t, &tag_st));
@@ -2259,11 +2265,7 @@ pub(super) fn draw_subagent_petals(
                 }
             })
             .unwrap_or(0.0);
-        let petal_exit_dur = if phase == SwarmPhase::Error {
-            LIVE_ERROR_EXIT_SECS
-        } else {
-            LIVE_EXIT_FADE_SECS
-        };
+        let petal_exit_dur = presence::worker_exit(run, phase).1;
         let petal_cooldown_rem = (1.0 - petal.cooldown_elapsed / petal_exit_dur).clamp(0.0, 1.0);
 
         let petal_mono_ch: String = run
@@ -2342,18 +2344,18 @@ pub(super) fn draw_subagent_petals(
             p.text(
                 vec2(mx, row2_y),
                 m_lay,
-                petal_accent.lerp(TEXT_PRIMARY, 0.42),
+                glass_label(petal_accent),
             );
             mx += m_lay.size.x + 6.0 * z;
         }
         if let Some(ref tl) = task_lay {
-            p.text(vec2(mx, row2_y), tl, petal_accent.lerp(TEXT_PRIMARY, 0.45));
+            p.text(vec2(mx, row2_y), tl, glass_label(petal_accent));
             mx += tl.size.x + 6.0 * z;
         }
         p.text(
             vec2(mx, row2_y),
             &tps_lay,
-            if tps > 0.0 { DOT_OK } else { TEXT_SECONDARY },
+            if tps > 0.0 { glass_label(DOT_OK) } else { TEXT_SECONDARY },
         );
 
         let prev_top = row2_y + tps_lay.size.y + 4.0 * z;
@@ -2362,7 +2364,7 @@ pub(super) fn draw_subagent_petals(
             max: inner.max,
         };
         if prev_rect.height() >= 12.0 {
-            p.fill(prev_rect, Corner::Radius(5.5 * z), BG_BLACK.alpha(0.54));
+            p.fill(prev_rect, Corner::Radius(5.5 * z), BG_BLACK.alpha(0.68));
             let text_clip = prev_rect.shrink((3.0 * z).max(1.5)).intersect(inner_clip);
             if text_clip.is_positive() {
                 p.clip = text_clip;
@@ -2372,7 +2374,7 @@ pub(super) fn draw_subagent_petals(
                     if ly + 5.0 > text_clip.max.y {
                         break;
                     }
-                    p.text(vec2(text_clip.min.x + 1.5, ly), lay, preview_col);
+                    p.text(vec2(text_clip.min.x + 1.5, ly), lay, glass_label(preview_col));
                     ly += step;
                 }
             }
@@ -2506,7 +2508,7 @@ pub(super) fn draw_tool_sparks(
                 if is_selected || is_hovered {
                     TEXT_PRIMARY
                 } else {
-                    col.lerp(TEXT_PRIMARY, 0.55)
+                    glass_label(col)
                 },
             );
         }
@@ -2682,7 +2684,8 @@ pub(super) fn draw_task_orbs(
             0.90
         } * fade;
 
-        let ink = task_ink(graph, orb, &cores, is_selected || is_hovered);
+        let (brand, ink) = task_ink(graph, orb, &cores, is_selected || is_hovered);
+        let palette = brand_ink::task_palette(brand, orb.task.state);
         let accent_col = ink(0, 0.36);
         let hi_col = ink(1, 0.62).lerp(Color::WHITE, if is_pulsing { 0.32 } else { 0.22 });
 
@@ -2743,7 +2746,7 @@ pub(super) fn draw_task_orbs(
         let status_st = TextStyle::new((7.8 * z).clamp(6.4, 10.2))
             .weight(Weight::Semibold)
             .mono();
-        let sub_st = TextStyle::new((8.0 * z).clamp(6.5, 10.4)).mono();
+        let sub_st = TextStyle::new((8.6 * z).clamp(7.0, 11.0)).weight(Weight::Medium).mono();
         let ring_st = TextStyle::new((6.8 * z).clamp(5.6, 9.2))
             .weight(Weight::Bold)
             .mono();
@@ -2760,10 +2763,13 @@ pub(super) fn draw_task_orbs(
             rounded_rect_rim_port(orb.pos, TASK_ORB_SIZE * sc, 13.0 * sc, anchor_c);
         let entry_port = state.camera.world_to_screen(o_port_w, vp_center);
 
-        let corner = Corner::Radius((13.0 * z).clamp(7.5, 17.5));
+        let radius = (13.0 * z).clamp(7.5, 17.5);
+        let corner = Corner::Radius(radius);
         let mut orb_mat = card_mat;
         if !ui.ctx.theme.reduce_transparency {
-            let tint_col = if is_sleeping && !is_selected && !is_hovered {
+            let tint_col = if is_running {
+                brand_ink::action_glass(brand, SwarmPhase::ToolCalling, SEMANTIC_TEAL, accent_col)
+            } else if is_sleeping && !is_selected && !is_hovered {
                 BG_SURFACE.lerp(TEXT_MUTED, 0.08)
             } else {
                 BG_SURFACE.lerp(accent_col, if is_pulsing { 0.14 } else { 0.07 })
@@ -2821,7 +2827,7 @@ pub(super) fn draw_task_orbs(
 
             // Signature 2-tone Liquid Glass top specular bar (matching Pods & Petals!)
             let bar_inset = (12.0 * z).clamp(5.0, 16.0);
-            if orb_rect.width() > bar_inset * 2.0 + 12.0 {
+            if palette.is_none() && orb_rect.width() > bar_inset * 2.0 + 12.0 {
                 let top_y = orb_rect.min.y + 1.2;
                 let bar_w = (1.7 * z).clamp(1.0, 2.4);
                 let bar_a = if is_pulsing || is_selected { 0.88 } else { 0.42 };
@@ -2853,6 +2859,11 @@ pub(super) fn draw_task_orbs(
                 },
                 stroke_col,
             );
+            if let Some(colors) = palette {
+                brand_ink::frame(
+                    &mut p, orb_rect, radius, colors, accent_col, is_hovered || is_selected,
+                );
+            }
         }
 
         let pad = (8.0 * z).clamp(4.0, 11.0);
@@ -2863,7 +2874,9 @@ pub(super) fn draw_task_orbs(
         }
 
         let mut p = ui.ctx.painter(ui.layer, inner_clip);
-        p.opacity = presence;
+        // Dim the sleeping task's glass separately so its countdown and command
+        // stay readable. Preserve the existing selection focus and exit fade.
+        p.opacity = fade;
 
         // Right-aligned bespoke circular Cadence / Countdown Progress Ring (unique to Tasks!)
         let ring_r = (13.0 * z).clamp(8.5, 17.5);
@@ -3028,7 +3041,7 @@ pub(super) fn draw_task_orbs(
                 BG_BLACK.lerp(accent_col, 0.14).alpha(0.82),
             );
             p.stroke(nb_rect, Corner::Radius(4.0 * z), 0.9, accent_col.alpha(0.62));
-            p.text_centered(nb_rect, &badge_lay, accent_col.lerp(TEXT_PRIMARY, 0.42), 1.0);
+            p.text_centered(nb_rect, &badge_lay, glass_label(accent_col), 1.0);
         }
         let name_x = (nb_rect.max.x + 4.5 * z).min(text_max_x);
         if text_max_x > name_x + 8.0 {
@@ -3076,7 +3089,7 @@ pub(super) fn draw_task_orbs(
             p.text(
                 vec2(sub_x, st_rect.center().y - sub_lay.size.y * 0.5),
                 &sub_lay,
-                TEXT_MUTED,
+                TEXT_SECONDARY,
             );
             p.clip = old_clip;
         }
@@ -4063,7 +4076,7 @@ pub(super) fn draw_live_fleet_dock(
                     name_x += 15.0;
                 }
                 let name_col = if active || sel {
-                    col.lerp(TEXT_PRIMARY, 0.45)
+                    glass_label(col)
                 } else if down || chip.entry.online || chip.entry.primary_pod_id.is_some()
                 {
                     TEXT_SECONDARY
@@ -4080,7 +4093,7 @@ pub(super) fn draw_live_fleet_dock(
                 let meta_col = if active {
                     TEXT_PRIMARY
                 } else if down || matches!(chip.entry.standby, "Unconfirmed" | "No models") {
-                    chip.entry.health_color().lerp(TEXT_PRIMARY, 0.25)
+                    glass_label(chip.entry.health_color())
                 } else {
                     TEXT_MUTED
                 };
@@ -4589,7 +4602,7 @@ pub(super) fn draw_swarm_hover_tooltip(
             p.text(
                 vec2(x + 10.0, y + (row_h - tag_lay.size.y) * 0.5),
                 &tag_lay,
-                tip.color.lerp(TEXT_PRIMARY, 0.35),
+                glass_label(tip.color),
             );
             let title_x = x + 10.0 + tag_lay.size.x + 8.0;
             let old_clip = p.clip;
@@ -4617,7 +4630,7 @@ pub(super) fn draw_swarm_hover_tooltip(
                 }
                 .intersect(old_clip);
                 p.clip = det_clip;
-                p.text(vec2(x, y), dl, TEXT_PRIMARY.alpha(0.88));
+                p.text(vec2(x, y), dl, TEXT_PRIMARY);
                 p.clip = old_clip;
                 y += dl.size.y.min(44.0);
             }
@@ -5048,6 +5061,43 @@ pub(super) fn draw_replay_scrubber_bar(
 }
 
 #[test]
+fn running_shell_and_scheduled_tasks_use_their_owners_full_frame() {
+    use murmur_core::TaskActionKind;
+    for (owner, expected) in [
+        ("Codex · test", EndpointBrand::OpenAi),
+        ("Antigravity · work", EndpointBrand::Antigravity),
+        ("Gemini", EndpointBrand::Gemini),
+    ] {
+        for (trigger_kind, action_kind) in [
+            (TaskTriggerKind::OneShot, TaskActionKind::Shell),
+            (TaskTriggerKind::Cron, TaskActionKind::ModelPrompt),
+        ] {
+            let mut graph = SwarmGraph::default();
+            graph.upsert_task_orb(ScheduledTaskRecord {
+                id: "test".into(), orchestrator: owner.into(), trigger_kind, action_kind,
+                state: TaskOrbState::Running, updated_at_ms: 42, ..Default::default()
+            }, true);
+            let cores = graph.active_cores();
+            let orb = &graph.task_orbs["test"];
+            let (brand, _) = task_ink(&graph, orb, &cores, false);
+            assert_eq!(brand, expected);
+            let palette = brand_ink::task_palette(brand, orb.task.state).unwrap();
+            if brand == EndpointBrand::OpenAi {
+                assert!(palette[0].luma() - palette[1].luma() > 0.4);
+            } else {
+                assert_eq!(palette, GOOGLE_WAVE_COLORS);
+            }
+            for state in [
+                TaskOrbState::Done, TaskOrbState::Failed, TaskOrbState::Killed,
+                TaskOrbState::Paused, TaskOrbState::Armed, TaskOrbState::Waiting,
+            ] {
+                assert!(brand_ink::task_palette(brand, state).is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn branded_routes_and_tasks_preserve_terminal_status_across_all_palette_variants() {
     let mut graph = SwarmGraph::default();
     for (phase, state) in [
@@ -5062,7 +5112,7 @@ fn branded_routes_and_tasks_preserve_terminal_status_across_all_palette_variants
             ..Default::default()
         }, false);
         let cores = graph.active_cores();
-        let task = task_ink(&graph, &graph.task_orbs["check"], &cores, false);
+        let (_, task) = task_ink(&graph, &graph.task_orbs["check"], &cores, false);
         for seed in 0..4 {
             let route = route_ink(EndpointBrand::Antigravity, seed, phase, Color::WHITE, SEMANTIC_TEAL);
             for color in [route, task(seed, 0.84)] {

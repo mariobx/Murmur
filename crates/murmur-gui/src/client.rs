@@ -627,15 +627,7 @@ async fn fetch_initial_data(
             changed = true;
         }
 
-        let bench_url = format!("{base_url}/api/v1/benchmarks");
-        if let Ok(resp) = http.get(&bench_url).send().await
-            && resp.status().is_success()
-            && let Ok(bench) = resp.json::<BenchmarksResponse>().await
-            && let Ok(mut g) = state.lock()
-        {
-            g.benchmarks = bench.benchmarks;
-            changed = true;
-        }
+        changed |= fetch_benchmarks_inner(http, base_url, state).await;
 
         if fetch_coding_evals_inner(http, base_url, state).await {
             changed = true;
@@ -1462,6 +1454,23 @@ async fn auto_configure_task(
     wake_ui(&waker);
 }
 
+async fn fetch_benchmarks_inner(
+    http: &reqwest::Client,
+    base_url: &str,
+    state: &Arc<Mutex<LiveDataState>>,
+) -> bool {
+    if let Ok(resp) = http.get(format!("{base_url}/api/v1/benchmarks")).send().await
+        && resp.status().is_success()
+        && let Ok(bench) = resp.json::<BenchmarksResponse>().await
+        && let Ok(mut g) = state.lock()
+        && !g.benchmark_running && g.benchmarks != bench.benchmarks
+    {
+        g.benchmarks = bench.benchmarks;
+        return true;
+    }
+    false
+}
+
 async fn fetch_coding_evals_inner(
     http: &reqwest::Client,
     base_url: &str,
@@ -1845,7 +1854,7 @@ fn prefix_peer_request_id(id: &str, peer_name: &str) -> String {
 fn rewrite_peer_event(event: SwarmEvent, peer_name: &str) -> SwarmEvent {
     let mut rewritten = event.with_peer_node(peer_name);
     match &mut rewritten {
-        SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } => {}
+        SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } | SwarmEvent::PrivateProgress { .. } => {}
         SwarmEvent::Dispatch {
             request_id,
             parent_request_id,
@@ -1924,7 +1933,7 @@ fn push_swarm_event(
         Some(peer_name) => {
             // Only accept peer Dispatch/Token/Complete so peer heartbeats never overwrite
             // the primary orchestrator's name, goal, or active status.
-            if matches!(event, SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. }) {
+            if matches!(event, SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } | SwarmEvent::PrivateProgress { .. }) {
                 return false;
             }
             // Drop cross-host proxied duplicates already observed from the primary daemon.
@@ -2716,6 +2725,7 @@ async fn worker_loop(
                         _ = evals_tick.tick() => {
                             let refresh = async {
                                 let mut woke = fetch_coding_evals_inner(&http, &base_url, &state).await;
+                                woke |= fetch_benchmarks_inner(&http, &base_url, &state).await;
                                 if fetch_traces_inner(&http, &base_url, &trace_filter, &state).await {
                                     woke = true;
                                 }
@@ -3346,7 +3356,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut inbox = CommandInbox::new(rx);
         let send = |id: &str| ClientCommand::Agent(AgentCommand::Send {
-            id: id.into(), text: "message".into(),
+            id: id.into(), text: "message".into(), images: vec![],
         });
         tx.send(ClientCommand::FetchHistory("1h".into())).unwrap();
         tx.send(send("first")).unwrap();

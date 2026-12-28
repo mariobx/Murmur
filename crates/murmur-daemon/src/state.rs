@@ -840,6 +840,8 @@ impl SwarmTracker {
     /// (or `None` when suppressing a bare MCP-init phantom pulse).
     pub fn apply(&mut self, event: &SwarmEvent, now_ms: i64) -> Option<SwarmEvent> {
         match event {
+            // Private progress is live-only and never part of the shared feed.
+            SwarmEvent::PrivateProgress { .. } => return None,
             SwarmEvent::OrchestratorPulse {
                 ts_ms,
                 orchestrator,
@@ -2421,6 +2423,12 @@ impl DaemonState {
     /// any live external JSONL/JSON records on disk (deduplicated so out-of-band appends reload
     /// immediately on file mtime/size change).
     pub fn coding_evals_response(&self) -> CodingEvalsResponse {
+        self.coding_evals_for_task(None)
+    }
+
+    // Filter before aggregation so the rates, sample counts, and last run all
+    // refer to the same task. The shared cache contains only all-task results.
+    pub(crate) fn coding_evals_for_task(&self, task: Option<&str>) -> CodingEvalsResponse {
         let evals_path = &self.config.storage.coding_evals_path;
         let profiles_path = &self.config.storage.model_profiles_path;
         let evals_sig = file_mtime_sig(evals_path);
@@ -2437,7 +2445,8 @@ impl DaemonState {
             )
         };
 
-        if let Ok(cache) = self.coding_eval_cache.lock()
+        if task.is_none()
+            && let Ok(cache) = self.coding_eval_cache.lock()
             && cache.evals_sig == evals_sig
             && cache.profiles_sig == profiles_sig
             && cache.db_eval_count == db_evals.len()
@@ -2504,13 +2513,26 @@ impl DaemonState {
             );
         }
 
+        merged_evals.retain(|rec| {
+            // Older native workers counted unverified writes as passes. Preserve
+            // imported results from backends with their own verification format.
+            let backend = rec.backend.trim();
+            if rec.verify_cmd.trim().is_empty()
+                && (backend.eq_ignore_ascii_case("loopback") || backend.eq_ignore_ascii_case("cli_bridge"))
+            {
+                return false;
+            }
+            let kind = rec.task_type.trim();
+            let kind = if kind.is_empty() { "code" } else { kind };
+            task.is_none_or(|wanted| kind.eq_ignore_ascii_case(wanted))
+        });
         let total_records = merged_evals.len();
         let summaries = aggregate_coding_evals_with_profiles(&merged_evals, &profile_map);
         let resp = CodingEvalsResponse {
             total_records,
             summaries,
         };
-        if let Ok(mut cache) = self.coding_eval_cache.lock() {
+        if task.is_none() && let Ok(mut cache) = self.coding_eval_cache.lock() {
             cache.evals_sig = evals_sig;
             cache.profiles_sig = profiles_sig;
             cache.db_eval_count = db_eval_count;

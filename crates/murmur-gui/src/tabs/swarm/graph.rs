@@ -725,6 +725,59 @@ impl SwarmGraph {
     }
 
     pub(super) fn layout_task_orbs(&mut self, immediate: bool) {
+        self.position_task_orbs(if immediate { 1.0 } else { 0.0 });
+    }
+
+    fn position_task_orbs(&mut self, alpha: f32) {
+        if self.task_orbs.is_empty() { return; }
+
+        // Rectangles are expanded by the task card dimensions, so a point test
+        // on its center checks the entire card. Keep the current and destination
+        // canvases separate: a moving parent must not change the final layout.
+        fn blocked(p: Vec2, boxes: &[Rect]) -> bool {
+            boxes.iter().any(|r| {
+                p.x > r.min.x && p.x < r.max.x && p.y > r.min.y && p.y < r.max.y
+            })
+        }
+
+        // On either axis the forbidden positions form a union of intervals.
+        // Exit the whole connected interval instead of repeatedly shoving pairs
+        // back into each other. Ties prefer a lower row over crossing the parent.
+        fn clearance(p: Vec2, boxes: &[Rect]) -> Vec2 {
+            if !blocked(p, boxes) { return p; }
+            let mut spans = Vec::new();
+            let mut best = p;
+            let mut distance = f32::INFINITY;
+            for vertical in [true, false] {
+                spans.clear();
+                for r in boxes {
+                    if vertical && p.x > r.min.x && p.x < r.max.x {
+                        spans.push((r.min.y, r.max.y));
+                    } else if !vertical && p.y > r.min.y && p.y < r.max.y {
+                        spans.push((r.min.x, r.max.x));
+                    }
+                }
+                spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let axis = if vertical { p.y } else { p.x };
+                let (mut lo, mut hi) = spans[0];
+                for &(start, end) in &spans[1..] {
+                    if start > hi {
+                        if hi >= axis { break; }
+                        lo = start;
+                    }
+                    hi = hi.max(end);
+                }
+                for edge in [hi, lo] {
+                    let gap = (edge - axis).abs();
+                    if gap < distance {
+                        distance = gap;
+                        best = if vertical { vec2(p.x, edge) } else { vec2(edge, p.y) };
+                    }
+                }
+            }
+            best
+        }
+
         let mut by_anchor: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for orb in self.ordered_task_orbs() {
             let key = match &orb.anchor {
@@ -735,24 +788,27 @@ impl SwarmGraph {
             by_anchor.entry(key).or_default().push(orb.task.id.clone());
         }
 
-        // Gather static canvas obstacles (Cores, Pods, Petals) so Task Cards NEVER overlap any node.
-        let mut obstacles: Vec<(Vec2, Vec2)> = Vec::new();
-        for (ck, _, _) in self.active_cores() {
-            obstacles.push((self.core_pos_for_key(&ck), CORE_SIZE + vec2(32.0, 32.0)));
+        let mut targets = Vec::new();
+        let mut visible = Vec::new();
+        let mut reserve = |pos: Vec2, target: Vec2, size: Vec2| {
+            targets.push(Rect::from_center_size(target, size + TASK_ORB_SIZE));
+            visible.push(Rect::from_center_size(pos, size + TASK_ORB_SIZE));
+        };
+        for (_, pos, _) in self.active_cores() {
+            reserve(pos, pos, CORE_SIZE + vec2(32.0, 32.0));
         }
         for pod in self.pods.values() {
-            if pod.fade_t > 0.05 {
-                obstacles.push((pod.target_pos, POD_SIZE + vec2(26.0, 26.0)));
-            }
+            reserve(pod.pos, pod.target_pos, POD_SIZE + vec2(26.0, 26.0));
         }
         for petal in self.petals.values() {
-            if petal.fade_t > 0.05 {
-                obstacles.push((petal.target_pos, PETAL_SIZE + vec2(22.0, 22.0)));
-            }
+            reserve(petal.pos, petal.target_pos, PETAL_SIZE + vec2(22.0, 22.0));
+        }
+        for spark in self.sparks.values() {
+            reserve(spark.pos, spark.target_pos, SPARK_SIZE + vec2(16.0, 16.0));
         }
 
         // 1. Place Task Cards along a clean lower satellite arc beneath their owning Core/Pod/Petal.
-        let mut placed: Vec<(String, Vec2, Vec2, bool)> = Vec::new();
+        let mut placed = Vec::with_capacity(self.task_orbs.len());
         for (anchor_key, ids) in by_anchor {
             let count = ids.len();
             let (base_pos, drop_y) = if let Some(k) = anchor_key.strip_prefix("core:") {
@@ -783,93 +839,47 @@ impl SwarmGraph {
                 let items_in_row = (count - row * cols).min(cols);
                 let offset_i = col as f32 - (items_in_row.saturating_sub(1) as f32) * 0.5;
                 let x = base_pos.x + offset_i * step_x;
-                let arch_drop = if row == 0 {
-                    (offset_i.abs() * 14.0).min(28.0)
-                } else {
-                    0.0
-                };
+                // Leave room for the lowest point of the arch on every later row.
+                let arch_drop = if row == 0 { offset_i.abs() * 14.0 } else { 14.0 };
                 let y = base_pos.y + drop_y + (row as f32) * step_y + arch_drop;
-                let pinned_by_user = self
-                    .task_orbs
-                    .get(&tid)
-                    .is_some_and(|o| o.user_offset.length() > 1.0);
-                placed.push((tid, vec2(x, y), base_pos, pinned_by_user));
+                let offset = self.task_orbs[&tid].user_offset;
+                placed.push((tid, vec2(x, y) + offset, offset != Vec2::ZERO));
             }
         }
 
-        // 2. Iterative AABB clearance solver against Cores/Pods/Petals and sibling Task Cards
-        //    so Task Cards always stay cleanly separated with lush Bezier conduit room.
-        let orb_half = TASK_ORB_SIZE * 0.5;
-        let sibling_pad = vec2(18.0, 16.0);
-        for _ in 0..16 {
-            let mut moved = false;
-            for item in &mut placed {
-                if item.3 {
-                    continue;
-                }
-                let mut pos = item.1;
-                let anchor = item.2;
-                for &(obs_c, obs_s) in &obstacles {
-                    let req_x = orb_half.x + obs_s.x * 0.5;
-                    let req_y = orb_half.y + obs_s.y * 0.5;
-                    let dx = pos.x - obs_c.x;
-                    let dy = pos.y - obs_c.y;
-                    let ox = req_x - dx.abs();
-                    let oy = req_y - dy.abs();
-                    if ox > 0.0 && oy > 0.0 {
-                        // Prefer pushing downward or horizontally away from the obstacle while
-                        // staying beneath the owning Core.
-                        if oy <= ox * 1.15 && (pos.y >= anchor.y || dy >= 0.0) {
-                            let dir_y = if dy >= -6.0 { 1.0 } else { -1.0 };
-                            pos.y += dir_y * (oy + 2.0);
-                        } else {
-                            let dir_x = if dx >= 0.0 { 1.0 } else { -1.0 };
-                            pos.x += dir_x * (ox + 2.0);
-                        }
-                        moved = true;
-                    }
-                }
-                item.1 = pos;
+        // Reserve dragged positions first, followed by every free grid slot.
+        // Postponing blocked cards prevents a single collision from shifting
+        // the entire column beneath it.
+        placed.sort_by_key(|(_, _, pinned)| !*pinned);
+        let sibling = TASK_ORB_SIZE * 2.0 + vec2(36.0, 32.0);
+        let mut displaced = Vec::new();
+        for (index, (_, target, pinned)) in placed.iter_mut().enumerate() {
+            if *pinned {
+                *target = clearance(*target, &targets);
+            } else if blocked(*target, &targets) {
+                displaced.push(index);
+                continue;
             }
-            for i in 0..placed.len() {
-                for j in (i + 1)..placed.len() {
-                    let req_x = TASK_ORB_SIZE.x + sibling_pad.x;
-                    let req_y = TASK_ORB_SIZE.y + sibling_pad.y;
-                    let dx = placed[j].1.x - placed[i].1.x;
-                    let dy = placed[j].1.y - placed[i].1.y;
-                    let ox = req_x - dx.abs();
-                    let oy = req_y - dy.abs();
-                    if ox > 0.0 && oy > 0.0 {
-                        let sep = if ox <= oy {
-                            let s = if dx >= 0.0 { 1.0 } else { -1.0 };
-                            vec2(s * (ox * 0.5 + 1.0), 0.0)
-                        } else {
-                            let s = if dy >= 0.0 { 1.0 } else { -1.0 };
-                            vec2(0.0, s * (oy * 0.5 + 1.0))
-                        };
-                        if !placed[i].3 {
-                            placed[i].1 -= sep;
-                        }
-                        if !placed[j].3 {
-                            placed[j].1 += sep;
-                        }
-                        moved = true;
-                    }
-                }
-            }
-            if !moved {
-                break;
-            }
+            targets.push(Rect::from_center_size(*target, sibling));
         }
-
-        for (tid, base_target, _, _) in placed {
-            if let Some(orb) = self.task_orbs.get_mut(&tid) {
-                let target = base_target + orb.user_offset;
-                orb.target_pos = target;
-                if immediate || orb.spawn_t == 0.0 {
-                    orb.pos = target;
-                }
-            }
+        for index in displaced {
+            let target = &mut placed[index].1;
+            *target = clearance(*target, &targets);
+            targets.push(Rect::from_center_size(*target, sibling));
+        }
+        for (tid, target, _) in placed {
+            let Some(orb) = self.task_orbs.get_mut(&tid) else { continue };
+            orb.target_pos = target;
+            let next = if alpha >= 1.0 || orb.spawn_t == 0.0 {
+                target
+            } else {
+                orb.pos.lerp(target, alpha)
+            };
+            // Keep smooth motion whenever the interpolated card fits. If it
+            // would cross another card, prefer the destination so a barrier
+            // cannot trap it on the wrong side indefinitely.
+            orb.pos = if blocked(next, &visible) { clearance(target, &visible) } else { next };
+            visible.push(Rect::from_center_size(orb.pos, sibling));
         }
     }
 
@@ -1617,6 +1627,7 @@ impl SwarmGraph {
                     prompt_tokens: 0,
                     completion_tokens: 0,
                     reasoning_tokens: 0,
+                    private_chunks: 0,
                     streamed_chunks: 0,
                     streamed_bytes_acc: 0.0,
                     reasoning_bytes_acc: 0.0,
@@ -1793,6 +1804,18 @@ impl SwarmGraph {
 
                 self.prune_old_runs();
             }
+            SwarmEvent::PrivateProgress { request_id, ts_ms, chunks } => {
+                // No orphan route, no guessed owner, no speed calculated from network frames.
+                let Some(run) = self.runs.get_mut(request_id) else { return };
+                if !presence::is_private_worker(run) || run.phase.is_terminal()
+                    || *ts_ms < run.started_at_ms || *chunks <= run.private_chunks { return; }
+                run.phase = SwarmPhase::Streaming;
+                run.private_chunks = *chunks;
+                run.last_activity = now;
+                if let Some(wire) = self.wire_anims.get_mut(request_id) {
+                    wire.sweep.push(1);
+                }
+            }
             SwarmEvent::Token {
                 ts_ms,
                 request_id,
@@ -1842,6 +1865,7 @@ impl SwarmGraph {
 
                 let mut spark_spawn: Option<(SparkAnchor, SparkKind, String, String)> = None;
                 if let Some(run) = self.runs.get_mut(&canon_id) {
+                    if presence::is_private_worker(run) { return; }
                     if run.task_type.as_deref() == Some("subagent") && *ts_ms > 0 && *ts_ms < run.started_at_ms {
                         return;
                     }
@@ -1858,6 +1882,9 @@ impl SwarmGraph {
                     }
                     run.last_activity = now;
                     if *token_kind == SwarmTokenKind::ToolCall {
+                        if let Some(wire) = self.wire_anims.get_mut(&canon_id) {
+                            wire.sweep.stop();
+                        }
                         run.burst = None;
                         run.decode_tps = 0.0;
                     } else {
@@ -1998,6 +2025,7 @@ impl SwarmGraph {
                 wire.prompt_packet = None;
                 wire.flash_t = 1.0;
                 wire.flash_is_error = !*ok;
+                wire.sweep.stop();
 
                 if let Some(petal) = self.petals.get_mut(&canon_id) {
                     petal.flash_t = 1.0;
@@ -2044,6 +2072,7 @@ impl SwarmGraph {
         summaries: &[SwarmRunSummary],
         snapshot: Option<&DashboardSnapshot>,
     ) {
+        self.presence.hydrate_finished(summaries);
         // Reconstructing existing work must not emit a new dispatch pulse.
         let live_pulses = std::mem::take(&mut self.core_pulses);
         // Snapshots arrive newest first. Walk each parent chain once so even
@@ -2064,6 +2093,12 @@ impl SwarmGraph {
         for s in ordered {
             let existing_canon =
                 self.resolve_canonical_req_id(&s.request_id, s.correlation_id.as_deref());
+            // A delayed snapshot can predate an already displayed completion.
+            if !s.phase.is_terminal() && self.runs.get(&existing_canon).is_some_and(|run| {
+                run.phase.is_terminal() && presence::is_private_worker(run)
+            }) {
+                continue;
+            }
             // Do not spawn brand-new pods/petals on GUI open for runs that already finished
             // before the window opened (historical runs belong in Traces & Replay).
             if s.phase.is_terminal() && !self.runs.contains_key(&existing_canon) {
@@ -2094,7 +2129,9 @@ impl SwarmGraph {
 
             let canon_id = self.resolve_canonical_req_id(&s.request_id, s.correlation_id.as_deref());
             if let Some(run) = self.runs.get_mut(&canon_id) {
-                run.phase = s.phase;
+                if run.private_chunks == 0 || s.phase != SwarmPhase::Prompting {
+                    run.phase = s.phase;
+                }
                 run.ended_at_ms = s.ended_at_ms;
                 if !s.thinking_preview.is_empty() {
                     run.thinking_buf = s.thinking_preview.clone();
@@ -2884,7 +2921,15 @@ impl SwarmGraph {
         // 1. Advance traveling route beams (`travel_t: 0..1`) & flying Liquid Glass Prompt Capsules
         let mut arrived_rids: Vec<String> = Vec::new();
         for (rid, wire) in &mut self.wire_anims {
-            needs_fast_repaint |= wire.sweep.tick(dt);
+            if wire.sweep.active() {
+                // Use this worker's own text stream, never the endpoint aggregate
+                // or a count of private network frames.
+                let rate = self.runs.get(rid)
+                    .filter(|r| matches!(r.phase, SwarmPhase::Thinking | SwarmPhase::Streaming)
+                        && !presence::is_private_worker(r))
+                    .map_or(0.0, SwarmRun::effective_tps);
+                needs_fast_repaint |= wire.sweep.tick(dt, rate);
+            }
             if wire.travel_t < 1.0 {
                 wire.travel_t = (wire.travel_t + dt / 0.38).min(1.0);
                 needs_fast_repaint = true;
@@ -2991,12 +3036,16 @@ impl SwarmGraph {
         let mut expired_petals: Vec<String> = Vec::new();
         let petal_ids: Vec<String> = self.petals.keys().cloned().collect();
         for rid in petal_ids {
-            let run_phase = self.runs.get(&rid).map(|r| r.phase);
-            let is_terminal = run_phase.is_none_or(SwarmPhase::is_terminal);
-            let is_err = run_phase == Some(SwarmPhase::Error);
+            let run = self.runs.get(&rid);
+            let phase = run.map_or(SwarmPhase::Done, |r| r.phase);
+            if phase.is_terminal() && run.is_some_and(|r| self.presence.withdrawn_worker(r)) {
+                expired_petals.push(rid);
+                needs_fast_repaint = true;
+                continue;
+            }
             let pinned = is_petal_pinned(&rid, selection.as_ref());
             if let Some(petal) = self.petals.get_mut(&rid) {
-                if !is_terminal {
+                if !phase.is_terminal() {
                     petal.cooldown_elapsed = 0.0;
                     petal.fade_t = 1.0;
                     needs_fast_repaint = true;
@@ -3006,11 +3055,7 @@ impl SwarmGraph {
                         needs_fast_repaint = true;
                     }
                 } else {
-                    let (hold_s, total_s) = if is_err {
-                        (LIVE_ERROR_HOLD_SECS, LIVE_ERROR_EXIT_SECS)
-                    } else {
-                        (LIVE_EXIT_HOLD_SECS, LIVE_EXIT_FADE_SECS)
-                    };
+                    let (hold_s, total_s) = presence::worker_exit(run, phase);
                     let fade_span = (total_s - hold_s).max(0.2);
                     petal.cooldown_elapsed += dt * exit_speed_scale;
                     if petal.cooldown_elapsed >= total_s {
@@ -3047,21 +3092,20 @@ impl SwarmGraph {
                 pt.endpoint_id == pid
                     || matches!(&pt.parent, PetalParent::Pod(ep) if ep == &pid)
             });
-            let (all_pod_runs_terminal, any_error) = self
-                .pods
-                .get(&pid)
-                .map(|pod| {
-                    let all_term = pod
-                        .run_ids
-                        .iter()
-                        .all(|rid| self.runs.get(rid).is_none_or(|r| r.phase.is_terminal()));
-                    let err = self
-                        .runs
-                        .get(&pod.primary_run_id)
-                        .is_some_and(|r| r.phase == SwarmPhase::Error);
-                    (all_term, err)
-                })
-                .unwrap_or((true, false));
+            let all_pod_runs_terminal = self.pods.get(&pid).is_none_or(|pod| {
+                pod.run_ids
+                    .iter()
+                    .all(|rid| self.runs.get(rid).is_none_or(|r| r.phase.is_terminal()))
+            });
+            let run = self.runs.get(&primary_rid);
+            if all_pod_runs_terminal
+                && !has_live_petal
+                && run.is_some_and(|r| self.presence.withdrawn_worker(r))
+            {
+                expired_pods.push(pid);
+                needs_fast_repaint = true;
+                continue;
+            }
             let sel_ref = selection.as_ref();
             let direct_pinned = matches!(hovered, HitTarget::Pod(id) if id == &pid)
                 || matches!(hovered, HitTarget::Wire(rid) if rid == &primary_rid)
@@ -3086,11 +3130,8 @@ impl SwarmGraph {
                         needs_fast_repaint = true;
                     }
                 } else {
-                    let (hold_s, total_s) = if any_error {
-                        (LIVE_ERROR_HOLD_SECS, LIVE_ERROR_EXIT_SECS)
-                    } else {
-                        (LIVE_EXIT_HOLD_SECS, LIVE_EXIT_FADE_SECS)
-                    };
+                    let phase = run.map_or(SwarmPhase::Done, |r| r.phase);
+                    let (hold_s, total_s) = presence::worker_exit(run, phase);
                     let fade_span = (total_s - hold_s).max(0.2);
                     pod.cooldown_elapsed += dt * exit_speed_scale;
                     if pod.cooldown_elapsed >= total_s {
@@ -3178,7 +3219,7 @@ impl SwarmGraph {
 
         // 3A. Glassed-out Task Orbs: smooth heartbeat decay, persistent recurring tethers,
         // 8s flash-and-dissolve for completed one-shots, 0.6s dissolve for killed tasks.
-        self.layout_task_orbs(false);
+        self.position_task_orbs(1.0 - (-dt * 11.0).exp());
         let mut expired_tasks: Vec<String> = Vec::new();
         let task_ids: Vec<String> = self.task_orbs.keys().cloned().collect();
         for tid in task_ids {
@@ -3189,8 +3230,6 @@ impl SwarmGraph {
                 if orb.spawn_t < 0.999 {
                     needs_fast_repaint = true;
                 }
-                let pos_alpha = 1.0 - (-dt * 11.0).exp();
-                orb.pos = orb.pos.lerp(orb.target_pos, pos_alpha);
                 if (orb.pos - orb.target_pos).length() > 0.6 {
                     needs_fast_repaint = true;
                 }

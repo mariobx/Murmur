@@ -43,6 +43,9 @@ web-time = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rust-glass.workspace = true
+base64 = "0.22.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 
@@ -60,10 +63,10 @@ web-sys = { version = "0.3", features = ["Blob", "Document", "Element", "HtmlAnc
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Unifies with rust-glass's arboard dependency to enable native Wayland Ctrl+V/Ctrl+C clipboard.
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
 
 [target.'cfg(not(any(target_os = "linux", target_arch = "wasm32")))'.dependencies]
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 
 [dev-dependencies]
 tempfile.workspace = true

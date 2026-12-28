@@ -22,15 +22,15 @@ use super::signatures::{
     resolve_workspace_root, splice_line_slice,
 };
 use crate::cli_bridge::{CliBridge, CliBridgeResult};
-use crate::router::{resolve_remote_node, with_sanitized_header};
+use crate::router::{SwarmRunGuard, resolve_remote_node, with_sanitized_header};
 use crate::state::{DaemonState, now_epoch_ms};
 use murmur_core::{
-    CodingEvalRecord, MURMUR_HDR_AGENT, MURMUR_HDR_ATTEMPT, MURMUR_HDR_GOAL,
+    BackendKind, CodingEvalRecord, MURMUR_HDR_AGENT, MURMUR_HDR_ATTEMPT, MURMUR_HDR_GOAL,
     MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT, MURMUR_HDR_REASON, MURMUR_HDR_TASK,
     MURMUR_HDR_WORKSPACE, OrchestrateAttemptSummary, OrchestrateBatchRequest,
     OrchestrateBatchResponse, OrchestrateEditMode, OrchestrateFileRequest, OrchestrateFileResponse,
     RouteCandidate, RouteRecommendationResponse, RoutingScope, SubscriptionBridgeKind, SwarmEvent,
-    TaskKind,
+    SwarmTokenKind, TaskKind,
 };
 
 /// Maximum size (in bytes) for a single context or API signature file.
@@ -676,10 +676,8 @@ pub async fn run_orchestrate_file_tracked(
     let mut final_verify_output = String::new();
     let mut final_error: Option<String> = None;
     let mut lines_written: usize = 0;
-    let mut total_prompt_tokens: u64 = 0;
     let mut total_completion_tokens: u64 = 0;
-    let mut last_no_think = req.no_think.unwrap_or(false);
-    let mut had_non_perm_attempt = false;
+    let mut evals = HashMap::new();
     let mut wrote_target = false;
 
     let verify_cmd = req
@@ -753,7 +751,6 @@ pub async fn run_orchestrate_file_tracked(
                 }
             })
         };
-        last_no_think = effective_no_think;
 
         let max_tokens = current_max_tokens;
         let attempt_timeout_secs = auto_attempt_timeout_secs(
@@ -785,7 +782,9 @@ pub async fn run_orchestrate_file_tracked(
 
         let attempt_start = Instant::now();
         let call_result = if let Some(kind) = cli_bridge_kind(&node) {
-            call_cli_bridge(
+            let (request_id, mut run) =
+                CliWorkerRun::start(&state, &req, kind, &model, attempt + 1);
+            let result = call_cli_bridge(
                 kind,
                 &model,
                 &system_prompt,
@@ -793,21 +792,27 @@ pub async fn run_orchestrate_file_tracked(
                 CliBridge {
                     workspace: Some(&workspace_root),
                     account: None,
-                    delegate_id: None,
+                    delegate_id: Some(&request_id),
                     timeout_secs: attempt_timeout_secs,
                     secrets_env: Some(&state.config.secrets_env_path),
                 },
-                |_, _| {},
+                |token, text| {
+                    if let Some(chars) = run.observe(token, text) {
+                        update_job(&node, &model, attempt + 1, "streaming", chars, 0);
+                    }
+                },
             )
-            .await
-            .map(|out| ModelCallResult {
-                content: out.content,
-                prompt_tokens: out.prompt_tokens,
-                completion_tokens: out.completion_tokens,
-                reasoning_chars: out.reasoning.chars().count(),
-                finish_reason: None,
-            })
-            .map_err(CallError::Transient)
+            .await;
+            run.complete(&result);
+            result
+                .map(|out| ModelCallResult {
+                    content: out.content,
+                    prompt_tokens: out.prompt_tokens,
+                    completion_tokens: out.completion_tokens,
+                    reasoning_chars: out.reasoning.chars().count(),
+                    finish_reason: None,
+                })
+                .map_err(CallError::Transient)
         } else {
             call_loopback(
                 &state,
@@ -829,11 +834,9 @@ pub async fn run_orchestrate_file_tracked(
 
         match call_result {
             Ok(response) => {
-                had_non_perm_attempt = true;
                 if response.reasoning_chars > 0 {
                     observed_reasoning.insert(model_key.clone());
                 }
-                total_prompt_tokens += response.prompt_tokens;
                 total_completion_tokens += response.completion_tokens;
 
                 // Never write truncated mid-function output when the backend hit max_tokens
@@ -998,6 +1001,7 @@ pub async fn run_orchestrate_file_tracked(
                     (true, String::new())
                 };
 
+                let mut checked_by = verify_cmd.as_deref();
                 if verify_passed
                     && let Some(ref cmd) = verify_cmd
                     && detect_zero_tests_matched(cmd, &verify_output)
@@ -1008,67 +1012,51 @@ pub async fn run_orchestrate_file_tracked(
                             "\nverify failed: test command exited 0 but matched 0 tests (require_nonzero_tests=true); check module declarations or test filter",
                         );
                     } else {
+                        checked_by = None;
                         verify_output
                             .push_str("\n[warning: verify_cmd exited 0 but ran 0 matching tests]");
                     }
                 }
 
-                if verify_passed {
-                    final_verify_output = truncate_head_tail(
-                        verify_output.trim(),
-                        VERIFY_PASS_HEAD_BYTES,
-                        VERIFY_PASS_TAIL_BYTES,
-                    );
-                    history.push(OrchestrateAttemptSummary {
-                        attempt: attempt + 1,
-                        node: node.clone(),
-                        model: model.clone(),
-                        ok: true,
-                        verify_passed: true,
-                        elapsed_ms: attempt_elapsed,
-                        prompt_tokens: response.prompt_tokens,
-                        completion_tokens: response.completion_tokens,
-                        effective_tok_s: tok_s(response.completion_tokens, attempt_elapsed),
-                        error: None,
-                    });
-                    final_ok = true;
-                    final_node = node.clone();
-                    final_model = model.clone();
-                    final_error = None;
-                    emit_pulse(
-                        &state,
-                        &req,
-                        Some(format!("verify:{node}:{model}")),
-                        Some(format!("verify PASS · {} on {node}/{model}", req.target)),
-                    );
-                    break;
-                }
-
-                let capped_verify = truncate_head_tail(
-                    verify_output.trim(),
-                    VERIFY_FAIL_HEAD_BYTES,
-                    VERIFY_FAIL_TAIL_BYTES,
-                );
-                final_verify_output = capped_verify.clone();
-                let err_msg = format!("verify failed: {capped_verify}");
-                history.push(OrchestrateAttemptSummary {
+                let (head, tail) = if verify_passed {
+                    (VERIFY_PASS_HEAD_BYTES, VERIFY_PASS_TAIL_BYTES)
+                } else {
+                    (VERIFY_FAIL_HEAD_BYTES, VERIFY_FAIL_TAIL_BYTES)
+                };
+                final_verify_output = truncate_head_tail(verify_output.trim(), head, tail);
+                final_error = (!verify_passed).then(|| format!("verify failed: {final_verify_output}"));
+                final_node = node.clone();
+                final_model = model.clone();
+                let summary = OrchestrateAttemptSummary {
                     attempt: attempt + 1,
                     node: node.clone(),
                     model: model.clone(),
                     ok: true,
-                    verify_passed: false,
+                    verify_passed: verify_passed && checked_by.is_some(),
                     elapsed_ms: attempt_elapsed,
                     prompt_tokens: response.prompt_tokens,
                     completion_tokens: response.completion_tokens,
                     effective_tok_s: tok_s(response.completion_tokens, attempt_elapsed),
-                    error: Some(err_msg.clone()),
-                });
-                final_error = Some(err_msg);
-                final_node = node.clone();
-                final_model = model.clone();
+                    error: final_error.clone(),
+                };
+                score_checked_attempt(&mut evals, &summary, checked_by, req.task_type, effective_no_think);
+                history.push(summary);
+
+                if verify_passed {
+                    final_ok = true;
+                    let label = if checked_by.is_some() { "verify PASS" } else { "written, unverified" };
+                    emit_pulse(
+                        &state,
+                        &req,
+                        Some(format!("verify:{node}:{model}")),
+                        Some(format!("{label} · {} on {node}/{model}", req.target)),
+                    );
+                    break;
+                }
+
                 // Replace previous verification failure instead of stacking unbounded logs.
                 current_user_prompt = format!(
-                    "{base_user_prompt}\n\n# Previous verification failure (attempt {})\n{capped_verify}\nFix all reported errors.",
+                    "{base_user_prompt}\n\n# Previous verification failure (attempt {})\n{final_verify_output}\nFix all reported errors.",
                     attempt + 1
                 );
                 emit_pulse(
@@ -1084,14 +1072,10 @@ pub async fn run_orchestrate_file_tracked(
                         if *status == 403 {
                             state.mark_model_forbidden(&node, &model);
                         }
-                        if *status != 403 && *status != 404 {
-                            had_non_perm_attempt = true;
-                        }
                         blacklisted_models.insert(model_key.clone());
                         (0, 0, msg.clone())
                     }
                     CallError::NodeOffline(msg) => {
-                        had_non_perm_attempt = true;
                         blacklisted_nodes.insert(node.to_ascii_lowercase());
                         (0, 0, msg.clone())
                     }
@@ -1100,7 +1084,6 @@ pub async fn run_orchestrate_file_tracked(
                         prompt_tokens,
                         completion_tokens,
                     } => {
-                        had_non_perm_attempt = true;
                         if effective_no_think {
                             // Backend ignored no_think (e.g. Ollama thinking GGUF): allow 1 retry
                             // with full thinking budget before blacklisting.
@@ -1129,7 +1112,6 @@ pub async fn run_orchestrate_file_tracked(
                         completion_tokens,
                         fail_fast,
                     } => {
-                        had_non_perm_attempt = true;
                         let count = stall_counts.entry(model_key.clone()).or_insert(0);
                         *count += 1;
                         if *fail_fast || candidates.len() > 1 || *count >= 2 {
@@ -1137,13 +1119,9 @@ pub async fn run_orchestrate_file_tracked(
                         }
                         (*prompt_tokens, *completion_tokens, msg.clone())
                     }
-                    CallError::Transient(msg) => {
-                        had_non_perm_attempt = true;
-                        (0, 0, msg.clone())
-                    }
+                    CallError::Transient(msg) => (0, 0, msg.clone()),
                 };
 
-                total_prompt_tokens += pt;
                 total_completion_tokens += ct;
                 let summary_err = format!("call error: {err_msg}");
                 history.push(OrchestrateAttemptSummary {
@@ -1186,32 +1164,7 @@ pub async fn run_orchestrate_file_tracked(
         .map(|h| h.ok && h.verify_passed)
         .unwrap_or(false);
 
-    // Do not pollute coding_evals with invalid "default" or pure 403/404 permission/missing errors.
-    let should_record_eval = !history.is_empty()
-        && had_non_perm_attempt
-        && !final_model.trim().is_empty()
-        && !final_model.eq_ignore_ascii_case("default");
-    if should_record_eval {
-        let record = CodingEvalRecord {
-            ts: now_epoch_ms().to_string(),
-            node: final_node.clone(),
-            model_id: final_model.clone(),
-            backend: if is_cli_bridge_node(&final_node) {
-                "cli_bridge".to_string()
-            } else {
-                "loopback".to_string()
-            },
-            task_type: req.task_type.as_str().to_string(),
-            no_think: last_no_think,
-            attempts: history.len() as u32,
-            attempt_1_pass,
-            final_pass: final_ok,
-            elapsed_s: elapsed_ms as f64 / 1000.0,
-            prompt_tokens: total_prompt_tokens,
-            completion_tokens: total_completion_tokens,
-            effective_tok_s,
-            verify_cmd: verify_cmd.unwrap_or_default(),
-        };
+    for record in evals.into_values() {
         state.record_coding_eval(&record);
     }
 
@@ -1222,7 +1175,7 @@ pub async fn run_orchestrate_file_tracked(
         model: final_model,
         attempts: history.len() as u32,
         attempt_1_pass,
-        final_pass: final_ok,
+        final_pass: history.last().is_some_and(|h| h.verify_passed),
         lines_written,
         elapsed_ms,
         effective_tok_s,
@@ -1230,6 +1183,41 @@ pub async fn run_orchestrate_file_tracked(
         error: final_error,
         rolled_back,
         history,
+    }
+}
+
+/// One score per model on each node in this job. Count only attempts that reached
+/// a real check. Routing, transport and write failures remain in the job history.
+fn score_checked_attempt(
+    records: &mut HashMap<(String, String), CodingEvalRecord>,
+    attempt: &OrchestrateAttemptSummary,
+    command: Option<&str>,
+    task: TaskKind,
+    no_think: bool,
+) {
+    let Some(command) = command.filter(|cmd| !cmd.trim().is_empty()) else { return };
+    if !attempt.ok || attempt.model.trim().is_empty() || attempt.model.eq_ignore_ascii_case("default") {
+        return;
+    }
+    let key = (attempt.node.clone(), attempt.model.clone());
+    let row = records.entry(key).or_insert_with_key(|(node, model)| CodingEvalRecord {
+        node: node.clone(),
+        model_id: model.clone(),
+        backend: if is_cli_bridge_node(node) { "cli_bridge" } else { "loopback" }.into(),
+        task_type: task.as_str().into(),
+        attempt_1_pass: attempt.verify_passed,
+        verify_cmd: command.into(),
+        ..Default::default()
+    });
+    row.ts = chrono::Utc::now().to_rfc3339();
+    row.no_think = no_think;
+    row.attempts += 1;
+    row.final_pass = attempt.verify_passed;
+    row.elapsed_s += attempt.elapsed_ms as f64 / 1000.0;
+    row.prompt_tokens += attempt.prompt_tokens;
+    row.completion_tokens += attempt.completion_tokens;
+    if row.elapsed_s > 0.0 {
+        row.effective_tok_s = row.completion_tokens as f64 / row.elapsed_s;
     }
 }
 
@@ -1776,6 +1764,10 @@ impl SseStreamTracker {
 
     fn push_content_piece(&mut self, piece: &str) {
         self.content.push_str(piece);
+        self.visit_visible_content(piece, |_| {});
+    }
+
+    fn visit_visible_content(&mut self, piece: &str, mut visible: impl FnMut(&str)) {
         // Track inline `<think>...</think>` across chunk boundaries using a small rolling window.
         let mut combined = String::with_capacity(self.tag_tail.len() + piece.len());
         combined.push_str(&self.tag_tail);
@@ -1789,6 +1781,7 @@ impl SseStreamTracker {
             if !self.in_inline_think {
                 if let Some(rel) = lower[pos..].find("<think>") {
                     let seg = &combined[pos..pos + rel];
+                    visible(seg);
                     self.visible_content_chars += seg.chars().filter(|c| !c.is_whitespace()).count();
                     self.in_inline_think = true;
                     pos += rel + "<think>".len();
@@ -1798,6 +1791,7 @@ impl SseStreamTracker {
                 let hold = trailing_tag_prefix_len(&lower[pos..], "<think>");
                 let emit_end = bytes.len() - hold;
                 let seg = &combined[pos..emit_end];
+                visible(seg);
                 self.visible_content_chars += seg.chars().filter(|c| !c.is_whitespace()).count();
                 if hold > 0 {
                     self.tag_tail.push_str(&combined[emit_end..]);
@@ -2292,6 +2286,86 @@ async fn call_loopback(
     parse_loopback_text_response(&text).map_err(CallError::Transient)
 }
 
+/// One attempt per file, including parallel batch entries and retries. Publish the
+/// dispatch before spawning so even the first vendor hook can resolve its owner.
+struct CliWorkerRun {
+    guard: SwarmRunGuard,
+    filter: SseStreamTracker,
+}
+
+impl CliWorkerRun {
+    fn start(
+        state: &Arc<DaemonState>,
+        req: &OrchestrateFileRequest,
+        kind: SubscriptionBridgeKind,
+        model: &str,
+        attempt: u32,
+    ) -> (String, Self) {
+        let node = kind.node_name();
+        let id = format!("cli-{}", state.next_request_id());
+        let guard = SwarmRunGuard::new(
+            Arc::clone(state),
+            id.clone(),
+            id.clone(),
+            node.into(),
+            model.into(),
+            None,
+            Instant::now(),
+        );
+        state.record_swarm_event(SwarmEvent::Dispatch {
+            ts_ms: now_epoch_ms(),
+            request_id: id.clone(),
+            correlation_id: Some(id.clone()),
+            parent_request_id: req.parent_request_id.clone(),
+            orchestrator: state
+                .resolve_workspace_orchestrator(&req.workspace, req.orchestrator.as_deref()),
+            agent_name: req.agent_name.clone(),
+            node: node.into(),
+            backend: BackendKind::Remote,
+            model: model.into(),
+            asked_model: format!("{node}/{model}"),
+            task_type: Some("subagent".into()),
+            peer_access: None,
+            route_reason: Some(format!("orchestrate:{node}")),
+            attempt: Some(attempt),
+            prompt_preview: String::new(),
+            system_preview: None,
+            stream: true,
+            trace_id: None,
+            span_id: None,
+        });
+        (id, Self { guard, filter: SseStreamTracker::default() })
+    }
+
+    fn observe(&mut self, token: SwarmTokenKind, text: &str) -> Option<usize> {
+        if token != SwarmTokenKind::Output || text.is_empty() {
+            return None;
+        }
+        // Some CLIs put inline reasoning in the output channel, even across chunks.
+        let before = self.filter.visible_content_chars;
+        self.filter.visit_visible_content(text, |piece| {
+            self.guard.record_token(token, piece, 0.0);
+        });
+        let after = self.filter.visible_content_chars;
+        (after > before).then_some(after)
+    }
+
+    // Consume the guard once. Dropping the future earlier reports cancellation.
+    fn complete(mut self, result: &Result<CliBridgeResult, String>) {
+        if !self.filter.in_inline_think && !self.filter.tag_tail.is_empty() {
+            self.guard.record_token(SwarmTokenKind::Output, &self.filter.tag_tail, 0.0);
+        }
+        match result {
+            Ok(out) => {
+                self.guard.set_status(200);
+                self.guard.set_usage(Some(out.prompt_tokens), Some(out.completion_tokens), None);
+            }
+            // CLI diagnostics may include the original prompt or private tool input.
+            Err(_) => self.guard.set_error(Some(500), "CLI worker failed"),
+        }
+    }
+}
+
 /// Call a logged-in subscription CLI bridge.
 pub(crate) async fn call_cli_bridge(
     kind: SubscriptionBridgeKind,
@@ -2437,6 +2511,166 @@ fn emit_pulse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn checked_attempt(attempt: u32, node: &str, model: &str, passed: bool) -> OrchestrateAttemptSummary {
+        OrchestrateAttemptSummary {
+            attempt,
+            node: node.into(),
+            model: model.into(),
+            ok: true,
+            verify_passed: passed,
+            elapsed_ms: 1000,
+            prompt_tokens: 50,
+            completion_tokens: 10,
+            effective_tok_s: 10.0,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn unchecked_writes_and_failed_calls_are_not_coding_scores() {
+        let mut scores = HashMap::new();
+        let mut attempt = checked_attempt(1, "local", "small", true);
+        for cmd in [None, Some("   ")] {
+            score_checked_attempt(&mut scores, &attempt, cmd, TaskKind::Fix, false);
+        }
+        attempt.ok = false;
+        score_checked_attempt(&mut scores, &attempt, Some("check"), TaskKind::Fix, false);
+        let unknown = checked_attempt(2, "codex-cli", "default", true);
+        score_checked_attempt(&mut scores, &unknown, Some("check"), TaskKind::Fix, false);
+        assert!(scores.is_empty());
+    }
+
+    #[test]
+    fn verified_retries_and_fallbacks_have_independent_scores() {
+        let mut scores = HashMap::new();
+        let history = [
+            checked_attempt(1, "one", "small", false),
+            checked_attempt(2, "two", "small", false),
+            checked_attempt(3, "one", "small", false),
+            checked_attempt(4, "one", "large", true),
+        ];
+        for attempt in &history {
+            score_checked_attempt(&mut scores, attempt, Some("check"), TaskKind::Fix, attempt.attempt == 3);
+        }
+        assert_eq!(scores.len(), 3);
+        let retried = &scores[&("one".into(), "small".into())];
+        assert_eq!(retried.attempts, 2);
+        assert!(!retried.attempt_1_pass && !retried.final_pass && retried.no_think);
+        assert_eq!((retried.prompt_tokens, retried.completion_tokens), (100, 20));
+        assert_eq!((retried.elapsed_s, retried.effective_tok_s), (2.0, 10.0));
+        let other = &scores[&("two".into(), "small".into())];
+        assert_eq!(other.attempts, 1);
+        assert!(!other.final_pass && !other.no_think);
+        let winner = &scores[&("one".into(), "large".into())];
+        assert_eq!(winner.attempts, 1);
+        assert!(winner.attempt_1_pass && winner.final_pass);
+        assert_eq!((winner.prompt_tokens, winner.completion_tokens), (50, 10));
+        assert_eq!(winner.verify_cmd, "check");
+
+        let mut scores = HashMap::new();
+        let retry = checked_attempt(2, "one", "small", true);
+        for attempt in [&history[0], &retry] {
+            score_checked_attempt(&mut scores, attempt, Some("check"), TaskKind::Fix, false);
+        }
+        let recovered = &scores[&("one".into(), "small".into())];
+        assert_eq!(recovered.attempts, 2);
+        assert!(!recovered.attempt_1_pass && recovered.final_pass);
+    }
+
+    fn cli_worker_fixture() -> (Arc<DaemonState>, OrchestrateFileRequest) {
+        use murmur_core::{AppConfig, TelemetryCollector, TelemetryStore};
+
+        let state = Arc::new(DaemonState::new(
+            AppConfig::default(),
+            TelemetryStore::open_in_memory().unwrap(),
+            TelemetryCollector::new(),
+        ));
+        let req = OrchestrateFileRequest {
+            workspace: "/work/Murmur".into(),
+            orchestrator: Some("Codex".into()),
+            agent_name: Some("reviewer".into()),
+            parent_request_id: Some("parent".into()),
+            spec: "private spec".into(),
+            ..Default::default()
+        };
+        (state, req)
+    }
+
+    #[test]
+    fn cli_worker_attaches_parallel_attempts_and_streams_public_output_once() {
+        let (state, req) = cli_worker_fixture();
+        let kind = SubscriptionBridgeKind::AntigravityCli;
+        let (id, mut first) = CliWorkerRun::start(&state, &req, kind, "gemini", 1);
+        let (other_id, _other) = CliWorkerRun::start(&state, &req, kind, "gemini", 2);
+        assert_ne!(id, other_id);
+        let open = state.open_cli_run(&id, kind.node_name()).unwrap();
+        assert_eq!(
+            open.orchestrator,
+            state.resolve_workspace_orchestrator(&req.workspace, Some("Codex"))
+        );
+        assert_eq!(open.parent_request_id, req.parent_request_id);
+        assert_eq!(open.agent_name, req.agent_name);
+        assert_eq!(open.task_type.as_deref(), Some("subagent"));
+        assert_eq!(open.attempt, Some(1));
+        assert!(open.prompt_preview.is_empty() && open.system_preview.is_none());
+
+        assert_eq!(first.observe(SwarmTokenKind::Thinking, "private"), None);
+        assert_eq!(first.observe(SwarmTokenKind::ToolCall, "private"), None);
+        assert_eq!(first.observe(SwarmTokenKind::Output, "<thi"), None);
+        assert_eq!(first.observe(SwarmTokenKind::Output, "nk>private</th"), None);
+        assert_eq!(first.observe(SwarmTokenKind::Output, "ink>café"), Some(4));
+        let live = state.open_cli_run(&id, kind.node_name()).unwrap();
+        assert_eq!(live.output_preview, "café");
+        assert!(live.thinking_preview.is_empty() && live.tool_preview.is_empty());
+        first.complete(&Ok(CliBridgeResult {
+            ok: true,
+            content: "café".into(),
+            reasoning: "private".into(),
+            prompt_tokens: 12,
+            completion_tokens: 5,
+            error: None,
+        }));
+        assert!(state.open_cli_run(&id, kind.node_name()).is_none());
+        let done = state
+            .swarm_snapshot()
+            .runs
+            .into_iter()
+            .find(|r| r.request_id == id)
+            .unwrap();
+        assert_eq!(done.status_code, 200);
+        assert_eq!(done.output_preview, "café");
+        assert_eq!((done.prompt_tokens, done.completion_tokens), (12, 5));
+        let other = state.open_cli_run(&other_id, kind.node_name()).unwrap();
+        assert_eq!(other.attempt, Some(2));
+        assert!(other.output_preview.is_empty());
+    }
+
+    #[test]
+    fn cli_worker_failure_and_cancellation_close_once_without_diagnostics() {
+        let (state, req) = cli_worker_fixture();
+        let mut rx = state.events_tx.subscribe();
+        let kind = SubscriptionBridgeKind::CodexCli;
+        let (id, failed) = CliWorkerRun::start(&state, &req, kind, "model", 1);
+        failed.complete(&Err("private diagnostics".into()));
+        let (other_id, cancelled) = CliWorkerRun::start(&state, &req, kind, "model", 2);
+        drop(cancelled);
+
+        let mut closed = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let murmur_core::StreamEvent::Swarm {
+                event: SwarmEvent::Complete { request_id, ok, error, .. },
+            } = event
+            {
+                assert!(!ok);
+                closed.push((request_id, error.unwrap()));
+            }
+        }
+        assert_eq!(closed, vec![
+            (id, "CLI worker failed".to_owned()),
+            (other_id, "request cancelled".to_owned()),
+        ]);
+    }
 
     #[tokio::test]
     async fn test_run_verify_cmd_pass_and_fail() {

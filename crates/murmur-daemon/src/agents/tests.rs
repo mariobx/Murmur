@@ -3,7 +3,7 @@
 use agent_client_protocol::v1::schema::{
     ContentChunk, CurrentModeUpdate, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
     AgentCapabilities, InitializeResponse, ListSessionsResponse, LoadSessionResponse, NewSessionResponse,
-    SessionCapabilities, SessionInfo, SessionListCapabilities, PermissionOption, PromptResponse, SetSessionModeResponse,
+    SessionCapabilities, SessionInfo, SessionListCapabilities, PermissionOption, PromptCapabilities, PromptResponse, SetSessionModeResponse,
     StopReason, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
 };
 use tokio::sync::Notify;
@@ -21,7 +21,8 @@ async fn fake_agent(transport: impl ConnectTo<agent_client_protocol::Agent> + 's
         .on_receive_request(
             async move |hello: InitializeRequest, responder, _| {
                 let list = SessionCapabilities::new().list(SessionListCapabilities::new());
-                let able = AgentCapabilities::new().load_session(true).session_capabilities(list);
+                let able = AgentCapabilities::new().load_session(true).session_capabilities(list)
+                    .prompt_capabilities(PromptCapabilities::new().image(true));
                 responder.respond(InitializeResponse::new(hello.protocol_version).agent_capabilities(able))
             },
             agent_client_protocol::on_receive_request!(),
@@ -119,6 +120,16 @@ async fn fake_agent(transport: impl ConnectTo<agent_client_protocol::Agent> + 's
                 let to = client.clone();
                 client.spawn(async move {
                     let session = request.session_id;
+                    if request.prompt.iter().any(|b| matches!(b, ContentBlock::Image(_))) {
+                        let image = json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="});
+                        let expected = if request.prompt.len() == 1 {
+                            json!([image])
+                        } else {
+                            json!([{"type":"text","text":"caption"}, image, image])
+                        };
+                        assert_eq!(to_json(request.prompt), expected);
+                        return responder.respond(PromptResponse::new(StopReason::EndTurn));
+                    }
                     let ContentBlock::Text(prompt) = &request.prompt[0] else { unreachable!() };
                     let say = |text: String| {
                         let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
@@ -244,6 +255,19 @@ async fn finish(events: &mut Events) -> (String, String) {
             _ => {}
         }
     }
+}
+
+#[tokio::test]
+async fn image_prompts_use_structured_blocks_and_only_record_the_count() {
+    let (agent, mut events) = start_with("default").await.unwrap();
+    assert!(agent.supports_images);
+    for (text, count, marker) in [("", 1, "[1 image]"), ("caption", 2, "caption\n[2 images]")] {
+        let photos = serde_json::from_value(json!(vec![images::SAMPLE; count])).unwrap();
+        agent.prompt_with_images(text.into(), photos).unwrap();
+        assert_eq!(events.recv().await, Some(AgentEvent::User(marker.into())));
+        assert_eq!(next(&mut events).await, AgentEvent::TurnEnded { reason: "end_turn".into() });
+    }
+    agent.stop().await;
 }
 
 #[tokio::test]

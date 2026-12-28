@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod agy;
+
 use std::collections::HashMap;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -554,7 +555,7 @@ fn prompt_args(
     if kind == SubscriptionBridgeKind::AntigravityCli {
         // A delegated prompt stays in the supervised process group. Interactive
         // slash commands and skills belong to the separately managed ACP session.
-        cmd.args(["--sandbox", "--no-server", "--disable-slash-commands"]);
+        cmd.args(["--sandbox", "--no-server", "--disable-slash-commands", "--output-format", "stream-json"]);
         if prompt.starts_with('-') {
             cmd.arg(format!("--print={prompt}"));
         } else {
@@ -564,44 +565,6 @@ fn prompt_args(
         cmd.arg("--").arg(prompt);
     }
     Ok(())
-}
-
-const MAX_AGY_OUTPUT: usize = 1024 * 1024;
-
-/// Print mode is plain text, including JSON-looking answers. Emit complete
-/// UTF-8 prefixes as they arrive without waiting for a newline or EOF.
-async fn read_agy_output(
-    stdout: impl tokio::io::AsyncRead + Unpin,
-    content: &mut String,
-    mut on_event: impl FnMut(SwarmTokenKind, &str),
-) -> io::Result<()> {
-    let mut stdout = stdout.take(MAX_AGY_OUTPUT as u64 + 1);
-    let mut buf = [0u8; 4096];
-    let mut pending = 0;
-    loop {
-        let read = stdout.read(&mut buf[pending..]).await?;
-        if read == 0 && pending == 0 {
-            return Ok(());
-        }
-        let len = pending + read;
-        if content.len() + len > MAX_AGY_OUTPUT {
-            return Err(io::Error::other("output exceeds 1 MiB"));
-        }
-        let text = match std::str::from_utf8(&buf[..len]) {
-            Ok(text) => text,
-            Err(error) if read != 0 && error.error_len().is_none() => {
-                std::str::from_utf8(&buf[..error.valid_up_to()]).expect("valid UTF-8 prefix")
-            }
-            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
-        };
-        if !text.is_empty() {
-            content.push_str(text);
-            on_event(SwarmTokenKind::Output, text);
-        }
-        let consumed = text.len();
-        pending = len - consumed;
-        buf.copy_within(consumed..len, 0);
-    }
 }
 
 async fn run_bridge_command(
@@ -637,7 +600,7 @@ async fn run_bridge_command(
 
     let read_stdout = async {
         if kind == SubscriptionBridgeKind::AntigravityCli {
-            return read_agy_output(stdout, &mut result.content, &mut on_event).await;
+            return agy::read(stdout, &mut result.content, &mut on_event).await;
         }
         let mut lines = BufReader::new(stdout);
         let mut line = String::new();
@@ -697,7 +660,7 @@ async fn run_bridge_command(
     result.ok = status.success() && result.error.is_none();
     if !status.success() && result.error.is_none() {
         let stderr = String::from_utf8_lossy(&diagnostics);
-        result.error = Some(if stderr.trim().is_empty() {
+        result.error = Some(if kind == SubscriptionBridgeKind::AntigravityCli || stderr.trim().is_empty() {
             format!("{binary_name} exited with {status}")
         } else {
             stderr.trim().to_owned()
@@ -718,40 +681,6 @@ mod tests {
         cmd.args(["-ec", body, "agy"]);
         cmd.current_dir(dir);
         cmd
-    }
-
-    #[tokio::test]
-    async fn agy_streams_before_newline_and_keeps_split_utf8_intact() {
-        use tokio::io::AsyncWriteExt;
-        let (reader, mut writer) = tokio::io::duplex(32);
-        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let mut content = String::new();
-        let read = read_agy_output(reader, &mut content, |kind, chunk| {
-            assert_eq!(kind, SwarmTokenKind::Output);
-            sent.send(chunk.to_owned()).unwrap();
-        });
-        let write = async {
-            writer.write_all(b"Caf\xc3").await.unwrap();
-            assert_eq!(received.recv().await.as_deref(), Some("Caf"));
-            writer.write_all(b"\xa9\n").await.unwrap();
-            writer.shutdown().await.unwrap();
-        };
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let (result, ()) = tokio::join!(read, write);
-            result.unwrap();
-        }).await.unwrap();
-        assert_eq!(received.try_recv().unwrap(), "é\n");
-        assert!(received.try_recv().is_err());
-        assert_eq!(content, "Café\n");
-    }
-
-    #[tokio::test]
-    async fn agy_rejects_invalid_or_incomplete_utf8_without_replacement_text() {
-        for bytes in [b"\xff", b"\xc3"] {
-            let error = read_agy_output(&bytes[..], &mut String::new(), |_, _| panic!("invalid text"))
-                .await.unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        }
     }
 
     #[cfg(unix)]
@@ -797,7 +726,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = r#"
             printf '%s\0' "$@" > args
-            printf '%s\n\n%s' 'First line' '{"type":"turn.failed"}'
+            printf '%s' '{"event":"result","result":{"conversation_id":"c","status":"SUCCESS","response":"First line\n\n{\"type\":\"turn.failed\"}"}}'
         "#;
         for (model, prompt) in [
             (None, "First line\n$(touch unexpected)"),
@@ -820,7 +749,7 @@ mod tests {
             if model == Some("custom model") {
                 expected.extend(["--model", "custom model"]);
             }
-            expected.extend(["--sandbox", "--no-server", "--disable-slash-commands"]);
+            expected.extend(["--sandbox", "--no-server", "--disable-slash-commands", "--output-format", "stream-json"]);
             if prompt == "--mode=auto" {
                 expected.push("--print=--mode=auto");
             } else {
@@ -839,13 +768,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let run = |body: &str| run_bridge_command(fake_agy(dir.path(), body), kind, 1, |_, _| {});
         let mut huge = Command::new("head");
-        huge.arg("-c").arg((MAX_AGY_OUTPUT + 1).to_string()).arg("/dev/zero");
+        huge.arg("-c").arg((agy::MAX_OUTPUT + 1).to_string()).arg("/dev/zero");
         let error = run_bridge_command(huge, kind, 10, |_, _| {}).await.unwrap_err();
         assert!(error.contains("exceeds"), "{error}");
         assert!(!run("exit 0").await.unwrap().ok);
         let failed = run("echo 'sign in' >&2; exit 2").await.unwrap();
         assert!(!failed.ok);
-        assert_eq!(failed.error.as_deref(), Some("sign in"));
+        assert!(!failed.error.unwrap().contains("sign in"));
         let err = tokio::time::timeout(Duration::from_secs(4), run("exec sleep 10"))
             .await.expect("agy outlived its deadline").unwrap_err();
         assert!(err.contains("timed out"), "{err}");

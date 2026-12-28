@@ -251,6 +251,40 @@ async fn named_accounts_require_an_explicit_supported_harness() {
 }
 
 #[tokio::test]
+async fn invalid_images_are_rejected_before_routing_without_echoing_the_payload() {
+    let daemon = daemon(true, true).await;
+    for path in ["/x/messages", "/live"] {
+        for bad in [json!(images::SAMPLE), json!(["data:image/png;base64,SECRET"])] {
+            let body = json!({"harness":"codex","folder":"/","images":bad});
+            let (status, reply) = daemon.call(Method::POST, path, body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(!reply.to_string().contains("base64"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn unsupported_images_never_submit_a_partial_prompt() {
+    let daemon = daemon(true, true).await;
+    let id = daemon.start().await;
+    let (_, list) = daemon.call(Method::GET, "", Value::Null).await;
+    assert_eq!(list["agents"][0]["supports_images"], false);
+    let path = format!("/{id}/messages");
+    for (path, body) in [
+        (path.as_str(), json!({"text":"caption","images":[images::SAMPLE]})),
+        ("/live", json!({"folder":daemon.folder.path(),"harness":"hermes","images":[images::SAMPLE]})),
+    ] {
+        let (status, reply) = daemon.call(Method::POST, path, body).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(reply["error"].as_str().unwrap().contains("image"));
+    }
+    assert_eq!(daemon.say(&id, "one").await, StatusCode::OK);
+    let (events, _) = daemon.read(&id, 0, "turn_ended").await;
+    assert_eq!(events[0], json!({"type":"user","data":"one"}));
+    daemon.state.agents.stop_all().await;
+}
+
+#[tokio::test]
 async fn an_agent_can_be_started_messaged_cancelled_and_removed() {
     let daemon = daemon(true, true).await;
     let id = daemon.start().await;
@@ -818,6 +852,14 @@ async fn other_machines_need_the_token() {
         assert_eq!(answer.status(), with_key, "{peer:?}");
         let answer = daemon.client.get(&url).bearer_auth(&daemon.token).send().await.unwrap();
         assert_eq!(answer.status(), StatusCode::OK, "{peer:?}");
+        if peer != Some("127.0.0.1:5000") {
+            for path in ["/live", "/x/messages"] {
+                let response = daemon.client.post(format!("{url}{path}")).bearer_auth(&daemon.token)
+                    .json(&json!({"harness":"codex","folder":"/","images":[images::SAMPLE]}))
+                    .send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{peer:?} {path}");
+            }
+        }
     }
 }
 

@@ -1235,6 +1235,16 @@ pub fn load_coding_evals_and_profiles(
     (summaries, total_records)
 }
 
+/// Native workers record epoch milliseconds. Imported evaluations and
+/// benchmarks may instead contain RFC3339 timestamps with an explicit offset.
+pub fn observation_time(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let raw = raw.trim();
+    if let Ok(ms) = raw.parse::<i64>() {
+        return chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms);
+    }
+    chrono::DateTime::parse_from_rfc3339(raw).ok().map(|ts| ts.to_utc())
+}
+
 /// Aggregates in-memory `CodingEvalRecord` rows (from SQLite or JSONL) alongside learned
 /// model profiles into per-model `CodingEvalSummary` scorecards.
 pub fn aggregate_coding_evals_with_profiles(
@@ -1272,7 +1282,7 @@ pub fn aggregate_coding_evals_with_profiles(
         tok_s_sum: f64,
         tok_s_count: usize,
         total_output_tokens: u64,
-        last_run: Option<String>,
+        last_run: Option<chrono::DateTime<chrono::Utc>>,
         tasks: BTreeMap<String, TaskAccum>,
     }
 
@@ -1305,14 +1315,8 @@ pub fn aggregate_coding_evals_with_profiles(
         entry.total_output_tokens = entry
             .total_output_tokens
             .saturating_add(rec.completion_tokens);
-        if !rec.ts.trim().is_empty() {
-            let replace = entry
-                .last_run
-                .as_ref()
-                .is_none_or(|prev| rec.ts.as_str() > prev.as_str());
-            if replace {
-                entry.last_run = Some(rec.ts.clone());
-            }
+        if let Some(ts) = observation_time(&rec.ts) {
+            entry.last_run = entry.last_run.max(Some(ts));
         }
 
         let task_key = {
@@ -1430,7 +1434,9 @@ pub fn aggregate_coding_evals_with_profiles(
                 total_output_tokens: acc.total_output_tokens,
                 by_task,
                 best_tasks,
-                last_run: acc.last_run,
+                last_run: acc.last_run.map(|ts| {
+                    ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+                }),
                 profile_notes: profile
                     .map(|p| p.notes.trim().to_string())
                     .filter(|n| !n.is_empty()),
@@ -1594,6 +1600,21 @@ mod tests {
         let re_parsed: BTreeMap<String, BenchmarkRecord> =
             serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
         assert_eq!(re_parsed.get("unsloth:Inkling-2-Mini"), Some(&rec));
+    }
+
+    #[test]
+    fn coding_eval_last_run_compares_instants_across_epochs_offsets_and_invalid_input() {
+        let summaries = |times: &[&str]| {
+            let records: Vec<_> = times.iter().map(|ts| CodingEvalRecord {
+                ts: (*ts).into(), model_id: "demo".into(), ..Default::default()
+            }).collect();
+            aggregate_coding_evals_with_profiles(&records, &BTreeMap::new())
+        };
+        let times = ["1704067200123", "2024-01-01T02:00:00+02:00", "invalid"];
+        assert_eq!(summaries(&times)[0].last_run.as_deref(), Some("2024-01-01T00:00:00.123Z"));
+        let times = ["2023-12-31T23:01:00-01:00", "1704067200123"];
+        assert_eq!(summaries(&times)[0].last_run.as_deref(), Some("2024-01-01T00:01:00Z"));
+        assert!(summaries(&["invalid", ""])[0].last_run.is_none());
     }
 
     #[test]

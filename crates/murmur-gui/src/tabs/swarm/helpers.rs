@@ -795,6 +795,27 @@ pub(super) fn run_speed_label(run: &SwarmRun) -> String {
     }
 }
 
+pub(super) fn private_elapsed(run: &SwarmRun) -> String {
+    let ms = if run.phase.is_terminal() {
+        run.effective_latency_ms()
+    } else {
+        // Include time before the GUI connected to this local request.
+        (chrono::Utc::now().timestamp_millis().saturating_sub(run.started_at_ms).max(0) as f64)
+            .max(run.started_instant.elapsed().as_secs_f64() * 1000.0)
+    };
+    format!("{:.1}s", ms / 1000.0)
+}
+
+pub(super) fn private_status(run: &SwarmRun) -> String {
+    match run.phase {
+        SwarmPhase::Error => "Request interrupted".into(),
+        SwarmPhase::Done => "Reply sent".into(),
+        _ if run.private_chunks > 0 => format!("{} response chunk{}", run.private_chunks,
+            if run.private_chunks == 1 { "" } else { "s" }),
+        _ => "Awaiting reply".into(),
+    }
+}
+
 pub(super) fn output_placeholder(run: &SwarmRun) -> &str {
     match run.phase {
         SwarmPhase::Done => "No output text was shared.",
@@ -969,6 +990,11 @@ pub(super) fn run_rolling_preview(
     let Some(r) = run else {
         return (vec!["Idle".to_string()], TEXT_MUTED);
     };
+    if presence::is_private_worker(r) {
+        let label = format!("{}\n{}", r.orchestrator, private_status(r));
+        return (extract_rolling_lines(&label, max_lines, max_chars_per_line, false),
+            if r.phase == SwarmPhase::Error { DOT_BAD } else { SEMANTIC_TEAL });
+    }
     if let Some(ref err) = r.error
         && !err.trim().is_empty()
     {

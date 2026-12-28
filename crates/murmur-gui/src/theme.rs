@@ -15,19 +15,19 @@ pub const BG_ELEVATED: Color = Color::hex(0x18181B);
 pub const BG_ACTIVE: Color = Color::hex(0x242428);
 pub const BG_CODE: Color = Color::hex(0x070709);
 
-pub const BORDER: Color = Color::white(0.14);
-pub const BORDER_SUBTLE: Color = Color::white(0.08);
-pub const BORDER_STRONG: Color = Color::white(0.36);
+pub const BORDER: Color = Color::white(0.21);
+pub const BORDER_SUBTLE: Color = Color::white(0.13);
+pub const BORDER_STRONG: Color = Color::white(0.46);
 
-pub const TEXT_PRIMARY: Color = Color::hex(0xF5F5F7);
-pub const TEXT_SECONDARY: Color = Color::hex(0xA1A1AA);
-pub const TEXT_MUTED: Color = Color::hex(0x71717A);
+pub const TEXT_PRIMARY: Color = Color::hex(0xFCFCFF);
+pub const TEXT_SECONDARY: Color = Color::hex(0xCDD1DB);
+pub const TEXT_MUTED: Color = Color::hex(0xA9B0BF);
 
 pub const DOT_OK: Color = Color::hex(0x30D158);
 pub const DOT_BAD: Color = Color::hex(0xFF453A);
 pub const DOT_WARN: Color = Color::hex(0xFFD60A);
-pub const DOT_LIVE: Color = Color::hex(0xF5F5F7);
-pub const DOT_IDLE: Color = Color::hex(0x52525B);
+pub const DOT_LIVE: Color = TEXT_PRIMARY;
+pub const DOT_IDLE: Color = Color::hex(0x818897);
 
 /// Primary semantic colors aligned with Apple Dark Mode HIG.
 /// Kept exported for backward compatibility across tabs and charts.
@@ -37,7 +37,16 @@ pub const SEMANTIC_RED: Color = DOT_BAD;
 pub const SEMANTIC_BLUE: Color = Color::hex(0x0A84FF);
 pub const SEMANTIC_TEAL: Color = Color::hex(0x64D2FF);
 pub const SEMANTIC_PURPLE: Color = Color::hex(0xBF5AF2);
-pub const SEMANTIC_MUTED: Color = Color::hex(0x8E8E93);
+pub const SEMANTIC_MUTED: Color = TEXT_MUTED;
+
+/// Lift dark accent text on tinted glass. Leave the corresponding dots,
+/// rims and material colors saturated. The painter handles focus and fading.
+pub(crate) fn glass_label(color: Color) -> Color {
+    let brightness = color.luma();
+    let lift = ((0.76 - brightness) / (TEXT_PRIMARY.luma() - brightness).max(0.01))
+        .clamp(0.0, 1.0);
+    color.lerp(TEXT_PRIMARY, lift).alpha(1.0)
+}
 
 /// Selectable accent presets for the desktop shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -154,9 +163,10 @@ pub fn apply_theme(
     ctx.theme.reduce_transparency = reduce_transparency;
     ctx.theme.reduce_motion = reduce_motion;
     ctx.theme.adaptive = true;
-    ctx.theme.increase_contrast = reduce_transparency;
-    ctx.theme.body_size = 13.0;
-    ctx.theme.caption_size = 11.0;
+    // Rust Glass strengthens the edge separately from the user's transparency setting.
+    ctx.theme.increase_contrast = true;
+    ctx.theme.body_size = 14.0;
+    ctx.theme.caption_size = 12.0;
     ctx.theme.title_size = 20.0;
     ctx.theme.control_height = 32.0;
 
@@ -517,7 +527,7 @@ pub fn draw_pill_at(
         let corner = Corner::Radius(6.0);
         p.fill(rect, corner, BG_ELEVATED);
         p.stroke(rect, corner, 1.0, BORDER);
-        let fg = color.lerp(TEXT_PRIMARY, 0.45);
+        let fg = glass_label(color);
         p.text_centered(rect, layout, fg, 1.0);
     }
 }
@@ -538,7 +548,7 @@ pub fn draw_status_dot(p: &mut Painter<'_>, center: Vec2, radius: f32, color: Co
 
 /// Draws a compact monochrome KPI chip suitable for summary strips and header bars.
 pub fn draw_kpi_chip(ui: &mut Ui, label: &str, value: &str, value_color: Color) {
-    let label_st = TextStyle::new(9.5).weight(Weight::Medium);
+    let label_st = TextStyle::new(10.0).weight(Weight::Semibold);
     let val_st = TextStyle::new(11.5).weight(Weight::Semibold).mono();
     let l_lay = ui.layout_text(label, &label_st);
     let v_lay = ui.layout_text(value, &val_st);
@@ -550,7 +560,7 @@ pub fn draw_kpi_chip(ui: &mut Ui, label: &str, value: &str, value_color: Color) 
     p.stroke(r, corner, 1.0, BORDER);
     let lx = r.min.x + 9.0;
     p.text(vec2(lx, r.min.y + 4.0), &l_lay, TEXT_MUTED);
-    p.text(vec2(lx, r.min.y + 16.5), &v_lay, value_color);
+    p.text(vec2(lx, r.min.y + 16.5), &v_lay, glass_label(value_color));
 }
 
 /// Draws a single-line monochrome `.hdr-stat-pill` matching RFC-LLM's header readouts.
@@ -590,7 +600,7 @@ pub fn draw_header_stat_pill(
         p.text(vec2(x, cy - ll.size.y * 0.5), ll, TEXT_MUTED);
         x += ll.size.x + 5.0;
     }
-    p.text(vec2(x, cy - v_lay.size.y * 0.5), &v_lay, value_color);
+    p.text(vec2(x, cy - v_lay.size.y * 0.5), &v_lay, glass_label(value_color));
 }
 
 /// Returns a refined dark OLED frosted Liquid Glass material tuned for dashboard cards,
@@ -637,7 +647,7 @@ pub fn draw_surface_card_frame(p: &mut Painter<'_>, rect: Rect, radius: f32, act
     draw_glass_card_frame(p, rect, radius, active);
 }
 
-/// Returns true if `color` is close to monochrome silver-white (`#F5F5F7`).
+/// Returns true if `color` is close to monochrome silver-white.
 fn is_mono_accent(color: Color) -> bool {
     let r = color.r;
     let g = color.g;
@@ -825,5 +835,38 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
         format!("{}…", taken.trim_end())
     } else {
         taken
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    fn luminance(c: Color) -> f32 {
+        let linear = |x: f32| {
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    }
+
+    #[test]
+    fn dark_surface_text_and_tinted_labels_remain_readable() {
+        // Check actual palette values, including representative blue and
+        // green glass fills. Moving highlights can vary with the backdrop.
+        for bg in [BG_BLACK, BG_CODE, BG_SURFACE, BG_ELEVATED, BG_ACTIVE,
+                   Color::hex(0x193758), Color::hex(0x163F35)] {
+            for fg in [TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, glass_label(SEMANTIC_BLUE),
+                       glass_label(DOT_OK), glass_label(DOT_BAD), glass_label(DOT_IDLE)] {
+                let ratio = (luminance(fg) + 0.05) / (luminance(bg) + 0.05);
+                assert!(ratio >= 4.5, "{fg:?} on {bg:?} has contrast {ratio}");
+            }
+        }
+        assert_eq!(glass_label(TEXT_PRIMARY), TEXT_PRIMARY);
+        assert!(glass_label(DOT_OK).g > glass_label(DOT_OK).r);
+        assert!(glass_label(SEMANTIC_BLUE).b > glass_label(SEMANTIC_BLUE).g);
     }
 }

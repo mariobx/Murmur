@@ -6,6 +6,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use super::images::{self, Images};
+
+// Only a bounded public tool name may cross into an attached transcript.
+// Arguments, raw commands, results and reasoning stay in the vendor client.
+pub(super) fn tool_name(name: &str) -> Option<&str> {
+    (!name.is_empty() && name.len() <= 96 && name.bytes().all(|c|
+        c.is_ascii_alphanumeric() || b"._:/-".contains(&c))).then_some(name)
+}
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -24,6 +32,8 @@ pub(super) struct Request {
     instance: Option<String>,
     text: Option<String>,
     #[serde(default)]
+    images: Images,
+    #[serde(default)]
     delivery: Delivery,
     #[serde(skip)]
     focused: bool,
@@ -39,10 +49,24 @@ pub(super) async fn handle(
     axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::state::DaemonState>>,
     peer: crate::api::OptionalPeerAddr,
     axum::extract::Query(view): axum::extract::Query<View>,
-    Json(mut req): Json<Request>,
+    body: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
+    let Json(mut req) = match body {
+        Ok(body) => body,
+        Err(error) => return images::invalid(error),
+    };
     if req.harness == "antigravity" && !peer.is_loopback() {
         return (StatusCode::FORBIDDEN, Json(json!({"error":"Open Antigravity on this machine."}))).into_response();
+    }
+    if !req.images.urls().is_empty() {
+        if !peer.is_loopback() {
+            return (StatusCode::FORBIDDEN, Json(json!({"error":images::LOCAL_ONLY}))).into_response();
+        }
+        if req.harness != "codex" || !cfg!(unix) {
+            return (StatusCode::CONFLICT, Json(json!({"error":"This live chat does not support images."}))).into_response();
+        }
+        // An image without a caption is still a send and must pass the same routing checks.
+        req.text.get_or_insert_with(String::new);
     }
     req.focused = view.focused && req.id.is_some() && req.text.is_none();
     // Claude first lists open chats, then reads the selected chat via the SDK.
@@ -67,8 +91,10 @@ async fn query(req: &mut Request, secrets_env: &Path) -> Result<Value, String> {
     }
     req.folder = req.folder.canonicalize().map_err(|_| "Cannot open that folder.")?;
     if let Some(text) = &req.text {
-        if req.id.is_none() || req.instance.is_none() || text.trim().is_empty() || text.len() > 65536 {
-            return Err("Select an open chat and send 1 to 65536 bytes of text.".into());
+        if req.id.is_none() || req.instance.is_none() || text.len() > 65536
+            || (text.trim().is_empty() && req.images.urls().is_empty())
+        {
+            return Err("Select an open chat and send an image or up to 65536 bytes of text.".into());
         }
         if text.split_whitespace().next().and_then(|s| s.strip_prefix('/')).is_some_and(super::is_command_name) {
             return Err("Run that command in the vendor terminal or IDE.".into());
@@ -120,7 +146,7 @@ pub(super) async fn already_open(
                 }
                 let req = Request {
                     harness: "codex".into(), folder: folder.into(), id: None, instance: None,
-                    text: None, delivery: Delivery::Queue, focused: false,
+                    text: None, images: Images::default(), delivery: Delivery::Queue, focused: false,
                 };
                 let data = tokio::time::timeout(Duration::from_secs(5), codex::query(&req, &socket))
                     .await.map_err(|_| "Cannot check which Codex chats are open.")??;
@@ -146,7 +172,7 @@ pub(super) async fn already_open(
     };
     let mut req = Request {
         harness: harness.into(), folder: folder.into(), id: None, instance: None, text: None,
-        delivery: Delivery::Queue, focused: false,
+        images: Images::default(), delivery: Delivery::Queue, focused: false,
     };
     let Ok(Ok(data)) = tokio::time::timeout(Duration::from_secs(5), query(&mut req, Path::new(""))).await else {
         return Ok(false);
@@ -184,8 +210,12 @@ mod codex {
     }
 
     async fn rpc(ws: &mut Socket, method: &str, params: Value) -> Result<Value, String> {
-        let msg = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
-        ws.send(Message::Text(msg.to_string().into())).await.map_err(|_| DOWN)?;
+        // Move the input into the envelope to keep one copy of each encoded image.
+        let mut msg = json!({"jsonrpc":"2.0","id":1,"method":method});
+        msg["params"] = params;
+        let frame = Message::Text(msg.to_string().into());
+        drop(msg);
+        ws.send(frame).await.map_err(|_| DOWN)?;
         while let Some(Ok(message)) = ws.next().await {
             let Message::Text(text) = message else { continue };
             let mut reply: Value = serde_json::from_str(&text).map_err(|_| DOWN)?;
@@ -213,9 +243,11 @@ mod codex {
     }
 
     fn user_text(parts: &Value) -> String {
-        parts.as_array().into_iter().flatten()
-            .filter(|part| part["type"] == "text").filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>().join("\n")
+        let parts = parts.as_array().into_iter().flatten();
+        let count = parts.clone().filter(|part| matches!(part["type"].as_str(), Some("image" | "localImage"))).count();
+        let text = parts.filter(|part| part["type"] == "text").filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>().join("\n");
+        images::history(text, count)
     }
 
     fn visible(item: &Value) -> bool {
@@ -234,6 +266,30 @@ mod codex {
             .map(|entry| user_text(&entry["input"]))
             .filter(|text| !text.trim().is_empty() && !questions::tagged(text))
             .take(64).map(|text| text.chars().take(8192).collect()).collect()
+    }
+
+    fn tool_line(item: &Value, running: bool) -> Option<Value> {
+        let kind = item["type"].as_str()?;
+        let title = match kind {
+            "commandExecution" => "Run command".to_owned(),
+            "fileChange" => "Edit files".to_owned(),
+            "webSearch" => "Web search".to_owned(),
+            "imageView" => "View image".to_owned(),
+            "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" => {
+                let name = super::tool_name(item["tool"].as_str()?)?;
+                if kind == "mcpToolCall" { format!("MCP · {name}") } else { name.to_owned() }
+            }
+            _ => return None,
+        };
+        let status = match item["status"].as_str() {
+            Some("inProgress" | "running") if running => "in_progress",
+            Some("completed") if item["exitCode"].as_i64().is_some_and(|n| n != 0) => "failed",
+            Some("completed" | "success") => "completed",
+            Some("failed" | "error" | "declined") => "failed",
+            Some("cancelled" | "canceled" | "interrupted") => "cancelled",
+            _ => "called",
+        };
+        Some(json!({"role":"tool","text":title,"status":status}))
     }
 
     fn lines(turns: &Value) -> Vec<Value> {
@@ -262,7 +318,11 @@ mod codex {
                         }
                     }
                     Some("agentMessage") => push(&mut lines, "agent", item["text"].as_str().unwrap_or_default()),
-                    _ => continue,
+                    _ => {
+                        if let Some(line) = tool_line(item, turn["status"] == "inProgress") {
+                            lines.push(line);
+                        }
+                    }
                 }
                 if lines.len() >= 64 { break; }
             }
@@ -270,6 +330,21 @@ mod codex {
         }
         lines.reverse();
         lines
+    }
+
+    #[test]
+    fn visible_calls_have_names_and_status_but_no_arguments_or_results() {
+        let out = lines(&json!({"data":[{"status":"inProgress","items":[
+            {"type":"commandExecution","command":"SECRET","status":"completed","exitCode":1},
+            {"type":"mcpToolCall","tool":"list_fleet","status":"inProgress","arguments":"SECRET","result":"SECRET"},
+            {"type":"fileChange","hidden":true,"status":"completed"},
+            {"type":"dynamicToolCall","tool":"SECRET input"},
+            {"type":"reasoning","text":"SECRET"}
+        ]}]}));
+        assert_eq!(out, vec![
+            json!({"role":"tool","text":"Run command","status":"failed"}),
+            json!({"role":"tool","text":"MCP · list_fleet","status":"in_progress"})
+        ]);
     }
 
     async fn connect(path: &Path, server: &str) -> Result<(Socket, Vec<String>), String> {
@@ -368,8 +443,13 @@ mod codex {
             let mut bytes = [0u8; 16];
             getrandom::fill(&mut bytes).map_err(|_| DOWN)?;
             let key = format!("{:032x}", u128::from_be_bytes(bytes));
-            let mut params = json!({"threadId":id,"clientUserMessageId":key,
-                "input":[{"type":"text","text":text,"text_elements":[]}]});
+            let mut input = Vec::new();
+            if !text.trim().is_empty() {
+                input.push(json!({"type":"text","text":text,"text_elements":[]}));
+            }
+            input.extend(req.images.urls().iter().map(|url| json!({"type":"image","url":url})));
+            let mut params = json!({"threadId":id,"clientUserMessageId":key});
+            params["input"] = Value::Array(input);
             if steer {
                 let turns = rpc(&mut ws, "thread/turns/list",
                     json!({"threadId":id,"limit":1,"itemsView":"full","deferImages":true})).await?;

@@ -100,7 +100,7 @@ mod imp {
         #[cfg(target_os = "linux")]
         {
             for (bin, args) in [
-                ("wl-paste", &["--no-newline"][..]),
+                ("wl-paste", &["--no-newline", "--type", "text"][..]),
                 ("xclip", &["-o", "-selection", "clipboard"][..]),
                 ("xsel", &["--clipboard", "--output"][..]),
             ] {

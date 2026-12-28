@@ -8,6 +8,7 @@ use rust_glass::widgets::scroll::{scroll_offset, set_scroll_offset};
 use super::*;
 use crate::agents::{Access, AgentCommand, AgentView, ChatLine};
 
+mod attachments;
 mod picker;
 mod live;
 use self::live::{unique_path, slash_name, draw_external};
@@ -34,6 +35,9 @@ pub(super) struct ChatState {
     approve_all: bool,
     draft: String,
     drafts: std::collections::HashMap<String, String>,
+    // A refused send can arrive while the user is already writing the next message.
+    unsent: HashMap<String, Vec<(String, Vec<attachments::Attachment>)>>,
+    images: attachments::Images,
     picker: picker::Picker,
     queueing: Option<(String, u64, String)>,
     poll: Option<web_time::Instant>,
@@ -108,24 +112,32 @@ impl ChatState {
         self.allowed_open = false;
     }
 
-    fn finish_acp_send(&mut self, live: &LiveDataState) {
-        let Some((id, sent, attempts, submitted)) = &self.sending else { return };
-        let Some(agent) = live.agents.agents.iter().find(|a| a.id == *id) else {
-            self.sending = None;
-            return;
+    fn finish_submission(&mut self, id: String, submitted: String, accepted: bool) {
+        let images = self.images.finish(&id, accepted);
+        if accepted { return; }
+        let draft = if self.agent.as_ref() == Some(&id) {
+            &mut self.draft
+        } else {
+            self.drafts.entry(id.clone()).or_default()
         };
-        if agent.sending || (agent.send_attempts == *attempts && agent.sent == *sent) {
+        if draft.is_empty() && !self.images.has(&id) {
+            *draft = submitted;
+            self.images.replace(&id, images);
+        } else {
+            self.unsent.entry(id).or_default().push((submitted, images));
+        }
+    }
+
+    fn finish_acp_send(&mut self, live: &LiveDataState) {
+        let Some((id, sent, attempts, _)) = &self.sending else { return };
+        let agent = live.agents.agents.iter().find(|a| a.id == *id);
+        if agent.is_some_and(|a| !a.ended && (a.sending || (a.send_attempts == *attempts && a.sent == *sent))) {
             return;
         }
-        if agent.sent > *sent {
-            let draft = if self.agent.as_ref() == Some(id) {
-                Some(&mut self.draft)
-            } else {
-                self.drafts.get_mut(id)
-            };
-            if let Some(text) = draft && text == submitted { text.clear(); }
+        let accepted = agent.is_some_and(|a| a.sent > *sent);
+        if let Some((id, _, _, submitted)) = self.sending.take() {
+            self.finish_submission(id, submitted, accepted);
         }
-        self.sending = None;
     }
 
     // A stale worktree node can survive in a client snapshot during a daemon
@@ -249,6 +261,7 @@ pub(super) fn draw_chat(
     }
     chat.follow(core_key, live);
 
+    chat.images.poll(ui.ctx);
     chat.finish_acp_send(live);
     let poll = if chat.editing_folder { None } else { chat.poll_live(live) };
     let picking = !chat.editing_folder && chat.harness.as_deref().is_some_and(|h|
@@ -274,7 +287,7 @@ pub(super) fn draw_chat(
                 ui.space(6.0);
             }
             draw_allowed(ui, agent, &mut chat.allowed_open, &mut chat.allowed_h, &mut command);
-            draw_conversation(ui, agent, chat, &mut command);
+            draw_conversation(ui, agent, chat, &mut command, !live.agents.lost);
             let top = ui.used().max.y;
             if command.is_none() { draw_composer(ui, agent, chat, &mut command); }
             let height = ui.used().max.y - top;
@@ -702,12 +715,54 @@ fn agent_status(agent: &AgentView) -> (&'static str, Color) {
     }
 }
 
+fn activity(agent: &AgentView, connected: bool) -> Option<&'static str> {
+    if !connected || agent.ended || agent.waiting || agent.permission_pending
+        || !agent.pending_questions.is_empty() { return None; }
+    if agent.sending { return Some("Sending"); }
+    if !agent.working { return None; }
+    Some(match agent.chat.last().map(|v| &**v) {
+        Some(ChatLine::Tool { status, .. }) if status == "in_progress" => "Using a tool",
+        Some(ChatLine::Thought(_)) => "Thinking",
+        _ => "Working",
+    })
+}
+
+fn draw_activity(ui: &mut Ui, vendor: &str, label: &str) {
+    let (brand, _) = infer_orchestrator_brand(vendor);
+    let colors = brand_ink::active_palette(brand, SwarmPhase::Streaming, false)
+        .unwrap_or([SEMANTIC_TEAL; 4]);
+    let row = ui.allocate(vec2(ui.available_width(), 22.0));
+    if !row.intersects(&ui.clip) { return; }
+    let time = ui.ctx.time as f32;
+    let text = ui.layout_text(label, &small(11.5));
+    let motion = !ui.ctx.theme.reduce_motion;
+    if motion { ui.ctx.request_repaint_after(std::time::Duration::from_millis(40)); }
+    let mut p = ui.painter();
+    for i in 0..3 {
+        let pulse = if motion { ((time * 5.5 - i as f32 * 0.9).sin() * 0.5 + 0.5).powi(2) } else { 0.6 };
+        let at = vec2(row.min.x + 5.0 + i as f32 * 10.0, row.center().y + 1.5 - 4.0 * pulse);
+        let hue = colors[i].lerp(colors[i + 1], pulse).lerp(SEMANTIC_TEAL, 0.28);
+        p.fill(Rect::from_center_size(at, Vec2::splat(4.5 + pulse)), Corner::Capsule,
+            hue.alpha(0.48 + pulse * 0.52));
+    }
+    p.text(vec2(row.min.x + 36.0, row.center().y - text.size.y * 0.5), &text, TEXT_SECONDARY);
+}
+
+/// Only fold completed, adjacent activity. An approval, answer or failure
+/// always has its own visible row. The last live calls stay expanded.
+fn foldable(lines: &[std::sync::Arc<ChatLine>]) -> bool {
+    lines.len() >= 3 && lines.iter().all(|line| matches!(&**line,
+        ChatLine::Tool { status, .. } if matches!(status.as_str(), "completed" | "called")))
+}
+
 fn draw_conversation(
     ui: &mut Ui,
     agent: &AgentView,
     chat: &mut ChatState,
     command: &mut Option<AgentCommand>,
+    connected: bool,
 ) {
+    let activity = activity(agent, connected);
     chat.answers.note_open(agent, ui.ctx.time);
     let mut request_top = None;
     let height = (ui.available_height() - chat.composer_h).max(80.0);
@@ -724,17 +779,39 @@ fn draw_conversation(
                 ui.styled_text("Older messages are not shown.", small(10.5), TEXT_MUTED);
                 ui.space(8.0);
             }
-            if agent.chat.is_empty() && agent.pending_questions.is_empty() {
+            if activity.is_none() && agent.chat.is_empty() && agent.pending_questions.is_empty() {
                 ui.styled_text("Send a message to begin.", small(11.5), TEXT_MUTED);
             }
-            for line in &agent.chat {
-                if let ChatLine::Asks { id, request, outcome: None, .. } = &**line {
-                    request_top = request_top.or(Some((*id, ui.next_pos().y - start.y)));
-                    draw_request(ui, agent, *id, request, &mut chat.answers, command);
-                } else {
-                    draw_line(ui, line);
+            let mut groups = agent.chat.chunk_by(|left, right| {
+                matches!(&**left, ChatLine::Tool { .. }) && matches!(&**right, ChatLine::Tool { .. })
+            }).peekable();
+            while let Some(group) = groups.next() {
+                let live_tail = agent.working && groups.peek().is_none();
+                if !live_tail && foldable(group) && let ChatLine::Tool { id, .. } = &*group[0] {
+                    let key = ui.make_id(("tools", &agent.id, id));
+                    ui.scope_id(key, |ui| {
+                        ui.collapsing(&format!("{} tool calls", group.len()), |ui| {
+                            for line in group {
+                                draw_line(ui, line);
+                                ui.space(5.0);
+                            }
+                        });
+                    });
+                    ui.space(8.0);
+                    continue;
                 }
-                ui.space(12.0);
+                for line in group {
+                    if let ChatLine::Asks { id, request, outcome: None, .. } = &**line {
+                        request_top = request_top.or(Some((*id, ui.next_pos().y - start.y)));
+                        draw_request(ui, agent, *id, request, &mut chat.answers, command);
+                    } else {
+                        draw_line(ui, line);
+                    }
+                    ui.space(if matches!(&**line, ChatLine::Tool { .. }) { 6.0 } else { 12.0 });
+                }
+            }
+            if request_top.is_none() && let Some(label) = activity {
+                draw_activity(ui, &agent.node, label);
             }
             // Background agents can be waiting before this chat's event page arrives.
             for (id, request) in &agent.pending_questions {
@@ -811,6 +888,8 @@ fn draw_line(ui: &mut Ui, line: &ChatLine) {
                 "completed" => ("DONE", DOT_OK),
                 "failed" => ("FAILED", DOT_BAD),
                 "in_progress" => ("RUNNING", SEMANTIC_TEAL),
+                "called" => ("CALLED", TEXT_MUTED),
+                "cancelled" => ("CANCELLED", TEXT_MUTED),
                 _ => ("PENDING", DOT_IDLE),
             };
             draw_recessed_card(ui, |ui| {
@@ -830,7 +909,20 @@ fn draw_line(ui: &mut Ui, line: &ChatLine) {
 
 /// Use the same editor for attached vendor threads and ACP. Clipboard text
 /// enters through TextEdit so replacing a selection and undo work normally.
-fn draw_message_input(ui: &mut Ui, chat: &mut ChatState, hint: &str) -> bool {
+fn draw_message_input(ui: &mut Ui, chat: &mut ChatState, hint: &str, _images: bool) -> bool {
+    if let Some(id) = &chat.agent && let Some(saved) = chat.unsent.get_mut(id)
+        && !saved.is_empty() {
+        let empty = chat.draft.is_empty() && !chat.images.has(id);
+        let label = if empty { "Restore unsent message" } else { "Swap with unsent message" };
+        if swarm_hud_button(ui, label, Some(SEMANTIC_AMBER), ui.available_width(), true, false)
+            && let Some((previous, images)) = saved.pop() {
+            let next = std::mem::replace(&mut chat.draft, previous);
+            let previous_images = chat.images.replace(id, images);
+            if !empty { saved.insert(0, (next, previous_images)); }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(id) = &chat.agent { chat.images.controls(ui, id, _images); }
     let composing = ui.ctx.input.preedit.is_some();
     let enter = chat.typing_message && !composing && !ui.ctx.input.modifiers.shift
         && ui.ctx.input.take_key(Key::Enter);
@@ -859,7 +951,12 @@ fn draw_message_input(ui: &mut Ui, chat: &mut ChatState, hint: &str) -> bool {
                 chat.typing_message = true;
                 ui.ctx.request_repaint();
             } else {
-                ui.ctx.toast(None, "Clipboard text unavailable. Try the paste shortcut.");
+                #[cfg(not(target_arch = "wasm32"))]
+                if _images && let Some(id) = &chat.agent {
+                    chat.images.pick(ui.ctx, id.clone(), true);
+                } else {
+                    ui.ctx.toast(None, "Clipboard text unavailable. Try the paste shortcut.");
+                }
             }
         }
         chat.typing |= chat.typing_message;
@@ -875,7 +972,7 @@ fn draw_composer(
 ) {
     ui.space(8.0);
     let hint = if agent.ended { "This agent has stopped" } else { "Message" };
-    let enter = draw_message_input(ui, chat, hint);
+    let enter = draw_message_input(ui, chat, hint, agent.supports_images && !agent.ended);
     let pending = agent.sending || chat.sending.is_some();
     let name = slash_name(&chat.draft);
     let supported = name.is_none_or(|name| agent.commands.iter().any(|cmd| cmd.name == name));
@@ -889,7 +986,9 @@ fn draw_composer(
             ui.styled_text(&label, small(10.5), TEXT_SECONDARY);
         }
     }
-    let ready = supported && !agent.ended && !agent.working && !pending && !chat.draft.trim().is_empty();
+    let ready = supported && !agent.ended && !agent.working && !pending
+        && chat.images.ready(&agent.id)
+        && if chat.images.has(&agent.id) { agent.supports_images } else { !chat.draft.trim().is_empty() };
     ui.space(8.0);
 
     ui.horizontal(|ui| {
@@ -910,11 +1009,12 @@ fn draw_composer(
                 *command = Some(AgentCommand::Cancel(agent.id.clone()));
             }
         } else if swarm_hud_button(ui, if pending { "Sending…" } else { "Send" }, None, 64.0, ready, ready) || (enter && ready) {
-            chat.sending = Some((agent.id.clone(), agent.sent, agent.send_attempts, chat.draft.clone()));
+            let submitted = std::mem::take(&mut chat.draft);
+            let text = submitted.trim().to_string();
+            chat.sending = Some((agent.id.clone(), agent.sent, agent.send_attempts, submitted));
             ui.ctx.request_repaint();
             chat.scrolled_up = false;
-            let text = chat.draft.trim().to_string();
-            *command = Some(AgentCommand::Send { id: agent.id.clone(), text });
+            *command = Some(AgentCommand::Send { id: agent.id.clone(), text, images: chat.images.submit(&agent.id) });
         }
     });
 }
@@ -990,6 +1090,39 @@ mod tests {
     }
 
     #[test]
+    fn tool_groups_preserve_answers_errors_and_pending_activity() {
+        let tool = |status: &str| Arc::new(ChatLine::Tool { id:"a".into(), title:"Read".into(), status:status.into() });
+        let mut rows = vec![tool("completed"), tool("called")];
+        assert!(!foldable(&rows));
+        rows.push(tool("completed"));
+        assert!(foldable(&rows));
+        for status in ["failed", "cancelled", "in_progress", "pending"] {
+            rows[1] = tool(status);
+            assert!(!foldable(&rows));
+        }
+        rows[1] = Arc::new(ChatLine::Agent("answer".into()));
+        assert!(!foldable(&rows));
+    }
+
+    #[test]
+    fn chat_activity_requires_live_work_and_yields_to_approval() {
+        let mut agent = AgentView::default();
+        assert_eq!(activity(&agent, true), None);
+        agent.working = true;
+        assert_eq!(activity(&agent, true), Some("Working"));
+        assert_eq!(activity(&agent, false), None);
+        agent.chat.push(Arc::new(ChatLine::Tool {
+            id:"t".into(), title:"Read".into(), status:"in_progress".into(),
+        }));
+        assert_eq!(activity(&agent, true), Some("Using a tool"));
+        agent.waiting = true;
+        assert_eq!(activity(&agent, true), None);
+        agent.waiting = false;
+        agent.ended = true;
+        assert_eq!(activity(&agent, true), None);
+    }
+
+    #[test]
     fn typing_a_message_is_not_a_shortcut() {
         let mut screen = Screen::new();
         screen.add_agent("a", "site");
@@ -1005,14 +1138,14 @@ mod tests {
         assert_eq!(screen.state.chat.draft, "fr0");
         assert!(screen.state.mode == SwarmMode::Live && screen.state.auto_fit);
 
-        // The message stays in the field until the agent has taken it.
-        let sent = AgentCommand::Send { id: "a".into(), text: "fr0".into() };
+        // Clear immediately and block key repeat until the agent answers.
+        let sent = AgentCommand::Send { id: "a".into(), text: "fr0".into(), images: vec![] };
         let enter = [Event::Key(Key::Enter), Event::Text("\n".into())];
         assert_eq!(screen.frame(&enter), SwarmAction::Agent(sent.clone()));
         assert_ne!(screen.frame(&enter), SwarmAction::Agent(sent.clone()), "second Enter before acknowledgment");
         screen.live.agents.agents[0].sending = true;
         screen.frame(&[]);
-        assert_eq!(screen.state.chat.draft, "fr0");
+        assert!(screen.state.chat.draft.is_empty());
         screen.live.agents.agents[0].sending = false;
         screen.live.agents.agents[0].send_attempts += 1;
         screen.frame(&[]);

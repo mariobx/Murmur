@@ -84,7 +84,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "stay_home": { "type": "boolean", "description":"Do not discover shared models." },
                     "workspace": { "type": "string", "description": "Absolute project directory. Local clients receive project_accounts for named CLI, ACP and provider API delegation. Choose an eligible account when asked to delegate, honoring an explicit name." },
                     "caller_account": { "type": "string", "description": "Your own Murmur account name (MURMUR_ACCOUNT), to exclude from project_accounts." },
-                    "task_type": { "type": "string", "description": "Optional task type filter (e.g. 'fix', 'review')." },
+                    "task_type": { "type": "string", "description": "Limit historical coding outcomes, including counts and last_run, to this task type (e.g. 'fix', 'review'). Availability and speed are independent." },
                     "online_only": { "type": "boolean", "default": true, "description": "Only include online engines." },
                     "compact": { "type": "boolean", "default": true, "description": "Compact token-saving view (default true). Set false for full raw model lists." },
                     "limit_per_node": { "type": "integer", "default": 20, "description": "Max models listed per large cloud node when compact=true (1..=500)." }
@@ -114,7 +114,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "max_tokens": { "type": "integer", "description": "Maximum tokens to generate." },
                     "temperature": { "type": "number", "description": "Sampling temperature." },
                     "no_think": { "type": "boolean", "description": "Request non-thinking mode where supported." },
-                    "timeout_secs": { "type": "integer", "default": 120, "description": "Timeout per attempt in seconds (1..=600 for CLI agents, 10..=600 otherwise)." },
+                    "timeout_secs": { "type": "integer", "description": "Timeout per attempt in seconds (1..=600 for CLI agents, 10..=600 otherwise). Defaults to 260 for Antigravity CLI and 120 otherwise." },
                     "include_reasoning": { "type": "boolean", "default": false, "description": "Include raw reasoning_content in the reply (default false to save tokens)." },
                     "verify_cmd": { "type": "string", "description": "Optional shell command that checks the answer. It runs in a temporary folder holding only the answer. If it fails, the model gets its output and tries again; the reply then has verified, attempts and verify_output." },
                     "verify_file": { "type": "string", "default": "answer.txt", "description": "File name to save the answer under for verify_cmd, such as answer.py. Only the longest code block is saved, or the whole answer if it has none or the name ends in .md." },
@@ -435,6 +435,21 @@ const REMOTE_SAFE_TOOLS: &[&str] = &[
     "report_status",
     "route_task",
 ];
+
+fn delegate_timeout(args: &Value, kind: Option<SubscriptionBridgeKind>) -> u64 {
+    let default = if kind == Some(SubscriptionBridgeKind::AntigravityCli) { 260 } else { 120 };
+    args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(default)
+        .clamp(if kind.is_some() { 1 } else { 10 }, 600)
+}
+
+#[test]
+fn antigravity_gets_more_startup_time_but_respects_explicit_deadlines() {
+    let agy = Some(SubscriptionBridgeKind::AntigravityCli);
+    assert_eq!(delegate_timeout(&json!({}), agy), 260);
+    assert_eq!(delegate_timeout(&json!({"timeout_secs":85}), agy), 85);
+    assert_eq!(delegate_timeout(&json!({}), Some(SubscriptionBridgeKind::CodexCli)), 120);
+    assert_eq!(delegate_timeout(&json!({}), None), 120);
+}
 
 /// Only an explicit CLI target can start an agent. Never interpret an auto-selected
 /// model name from a provider as a request to run a local process.
@@ -885,9 +900,69 @@ fn named_worker(state: &DaemonState, args: &Value) -> Result<Option<NamedWorker>
     AgentAccount::resolve(project, vendor, name).map(|a| Some(NamedWorker::Native(a)))
 }
 
+// Only expose measured outcomes. Profile notes, suggested scores, commands
+// and raw benchmark diagnostics have no place in the fleet response.
+fn fleet_evals(evals: &murmur_core::CodingEvalsResponse, task: Option<&str>, compact: bool) -> Value {
+    let mut results = json!({
+        "total_records": evals.total_records,
+        "task_type": task,
+        "basis": "Historical outcomes. Native workers require a verification command. Imported results are as reported.",
+    });
+    let mut rows = Vec::new();
+    let rate = |p: f64| if compact { (p * 1000.0).round() / 1000.0 } else { p };
+    for s in evals.summaries.iter().filter(|s| s.runs > 0) {
+        let mut row = json!({
+            "model_id": s.model_id,
+            "runs": s.runs,
+            "attempt_1_pass_rate": rate(s.attempt_1_pass_rate),
+            "final_pass_rate": rate(s.final_pass_rate),
+            "last_run": s.last_run,
+        });
+        if compact {
+            if s.avg_effective_tok_s > 0.0 {
+                row["avg_tok_s"] = json!((s.avg_effective_tok_s * 10.0).round() / 10.0);
+            }
+        } else {
+            row["avg_attempts"] = json!(s.avg_attempts);
+            row["total_output_tokens"] = json!(s.total_output_tokens);
+            if s.avg_effective_tok_s > 0.0 {
+                row["avg_effective_tok_s"] = json!(s.avg_effective_tok_s);
+            }
+            let by_task: BTreeMap<_, _> = s.by_task.iter().filter(|(_, t)| t.runs > 0)
+                .map(|(kind, t)| (kind, json!({
+                    "runs": t.runs,
+                    "attempt_1_pass_rate": t.attempt_1_pass_rate,
+                    "final_pass_rate": t.final_pass_rate,
+                    "avg_attempts": t.avg_attempts,
+                }))).collect();
+            row["by_task"] = json!(by_task);
+        }
+        rows.push(row);
+        if compact && rows.len() == 15 { break; }
+    }
+    results[if compact { "top_models" } else { "summaries" }] = Value::Array(rows);
+    results
+}
+
+fn fleet_benchmarks(records: Vec<murmur_core::BenchmarkRecord>, compact: bool) -> Vec<Value> {
+    let mut measured: Vec<_> = records.into_iter().filter(|b| {
+        !b.tags.iter().any(|tag| tag == "CHUNK_RATE") && b.status.eq_ignore_ascii_case("passed") && b.decode_tok_s.is_finite() && b.decode_tok_s > 0.0
+    }).filter_map(|b| Some((murmur_core::store::observation_time(&b.last_tested)?, b))).collect();
+    measured.sort_by(|a, b| b.0.cmp(&a.0));
+    if compact { measured.truncate(10); }
+    measured.into_iter().map(|(ts, b)| json!({
+        "engine": b.engine,
+        "model_id": b.model_id,
+        "decode_tok_s": (b.decode_tok_s * 10.0).round() / 10.0,
+        "last_tested": ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+    })).collect()
+}
+
 async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value, local: bool) -> Value {
     let snapshot = state.current_snapshot().await;
-    let coding_evals = state.coding_evals_response();
+    let task = args["task_type"].as_str().map(str::trim)
+        .filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+    let coding_evals = state.coding_evals_for_task(task.as_deref());
 
     let online_only = args
         .get("online_only")
@@ -925,17 +1000,12 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value, local: bool) 
     ].into_iter().filter(|(binary, _)| crate::cli_bridge::find_in_path(binary).is_some())
         .map(|(_, kind)| format!("{}/default", kind.node_name())).collect();
 
-    let (recent_node_tps, recent_model_tps) = if compact {
-        let since_ms = now_epoch_ms().saturating_sub(600_000);
-        state
-            .store
-            .lock()
-            .ok()
-            .and_then(|s| s.recent_decode_tps_by_node_and_model(since_ms).ok())
-            .unwrap_or_default()
-    } else {
-        Default::default()
-    };
+    let since_ms = now_epoch_ms().saturating_sub(600_000);
+    let ((recent_node_tps, recent_model_tps), benchmarks) = state.store.lock().ok()
+        .map(|store| (
+            store.recent_decode_tps_by_node_and_model(since_ms).unwrap_or_default(),
+            store.list_benchmarks().unwrap_or_default(),
+        )).unwrap_or_default();
 
     let remote_nodes: Vec<Value> = snapshot
         .remote_nodes
@@ -988,35 +1058,12 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value, local: bool) 
         .collect();
 
     let mut summary = if compact {
-        let top_evals: Vec<Value> = coding_evals
-            .summaries
-            .iter()
-            .take(15)
-            .map(|s| {
-                let mut row = json!({
-                    "model_id": s.model_id,
-                    "runs": s.runs,
-                    "attempt_1_pass_rate": (s.attempt_1_pass_rate * 100.0).round() / 100.0,
-                    "final_pass_rate": (s.final_pass_rate * 100.0).round() / 100.0,
-                    "avg_tok_s": (s.avg_effective_tok_s * 10.0).round() / 10.0,
-                });
-                let canon = murmur_core::canonical_model_key(&s.model_id);
-                if let Some(rtps) = recent_model_tps.get(&canon) {
-                    row["recent_tok_s"] = json!((rtps * 10.0).round() / 10.0);
-                }
-                row
-            })
-            .collect();
         json!({
             "compact": true,
             "model_id_format": "<engine_or_node>/<model>",
             "local_engines": local_engines,
             "local_cli_workers": local_cli_workers,
             "remote_nodes": remote_nodes,
-            "coding_evals": {
-                "total_records": coding_evals.total_records,
-                "top_models": top_evals,
-            },
         })
     } else {
         let available_models: Vec<String> = {
@@ -1052,12 +1099,24 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value, local: bool) 
             "local_cli_workers": local_cli_workers,
             "remote_nodes": remote_nodes,
             "available_models": available_models,
-            "coding_evals": {
-                "total_records": coding_evals.total_records,
-                "summaries": coding_evals.summaries,
-            },
         })
     };
+
+    summary["coding_evals"] = fleet_evals(&coding_evals, task.as_deref(), compact);
+    let benchmarks = fleet_benchmarks(benchmarks, compact);
+    if !benchmarks.is_empty() { summary["benchmarks"] = Value::Array(benchmarks); }
+    if !recent_model_tps.is_empty() {
+        let all: BTreeMap<_, _> = recent_model_tps.into_iter()
+            .map(|(key, speed)| (key, (speed * 10.0).round() / 10.0)).collect();
+        let count = all.len();
+        let by_model: BTreeMap<_, _> = all.into_iter().take(if compact { 20 } else { count }).collect();
+        summary["recent_decode"] = json!({
+            "window_seconds": 600,
+            "total_models": count,
+            "basis": "Mean observed decode speed across successful traces, all tasks and nodes",
+            "tok_s_by_model": by_model,
+        });
+    }
 
     if local && args.get("workspace").is_some() {
         summary["project_accounts"] = json!(project_accounts(args, &local_cli_workers, state));
@@ -1218,11 +1277,7 @@ async fn delegate_once(
     let temperature = args.get("temperature").and_then(|v| v.as_f64());
     let no_think = args.get("no_think").and_then(|v| v.as_bool());
     let cli = delegate_cli(args);
-    let timeout_secs = args
-        .get("timeout_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(120)
-        .clamp(if cli.is_some() { 1 } else { 10 }, 600);
+    let timeout_secs = delegate_timeout(args, cli.map(|(kind, _)| kind));
     let include_reasoning = args
         .get("include_reasoning")
         .and_then(|v| v.as_bool())
@@ -1277,7 +1332,7 @@ async fn delegate_once(
             backend: BackendKind::Remote,
             model: cli_model.into(),
             asked_model: model.clone(),
-            task_type: if account.is_some() { Some("subagent".into()) } else { task_type },
+            task_type: if account.is_some() { Some("subagent".into()) } else { task_type.or_else(|| Some("subagent".into())) },
             peer_access: None,
             route_reason,
             attempt: None,
@@ -2417,6 +2472,74 @@ mod tests {
         InferenceMetrics, LocalEngineStatus, MemoryHeadroom, ModelSlotInfo, RemoteNodeStatus,
         TelemetryCollector, WakeLockMode, WakeLockStatus,
     };
+
+    #[test]
+    fn fleet_evals_filter_before_aggregation_and_do_not_pollute_the_shared_cache() {
+        use murmur_core::{AppConfig, CodingEvalRecord, TelemetryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.storage.coding_evals_path = dir.path().join("evals.jsonl");
+        config.storage.model_profiles_path = dir.path().join("profiles.json");
+        config.wake_lock = Some(WakeLockMode::Off);
+        let store = TelemetryStore::open_in_memory().unwrap();
+        for model in ["demo", "no-runs"] {
+            store.upsert_orch_profile(model, &[], &BTreeMap::from([("test".into(), 0.8)]),
+                false, "private notes", "private source", 0).unwrap();
+        }
+        for (task, backend, verify, ts, pass) in [
+            ("fix", "loopback", "private command", "1704067200000", false),
+            ("FIX", "cli_bridge", "private command", "1704067200123", true),
+            ("fix", "cli_bridge", "", "1704067201000", true),
+            ("fix", "loopback", "  ", "1704067202000", true),
+            ("", "external", "", "2025-01-01T00:00:00Z", true),
+        ] {
+            store.insert_coding_eval(&CodingEvalRecord {
+                ts: ts.into(), model_id: "demo".into(), backend: backend.into(),
+                task_type: task.into(), verify_cmd: verify.into(),
+                attempts: 1, attempt_1_pass: pass, final_pass: pass, ..Default::default()
+            }).unwrap();
+        }
+        let state = DaemonState::new(config, store, TelemetryCollector::new());
+        let all = state.coding_evals_response();
+        assert_eq!(all.total_records, 3);
+        let fixes = state.coding_evals_for_task(Some("fix"));
+        assert_eq!(fixes.total_records, 2);
+        for (compact, key) in [(true, "top_models"), (false, "summaries")] {
+            let view = fleet_evals(&fixes, Some("fix"), compact);
+            assert!(!view.to_string().contains("private"));
+            assert_eq!(view[key].as_array().unwrap().len(), 1);
+            let row = &view[key][0];
+            assert_eq!(row["runs"], 2);
+            assert_eq!(row["attempt_1_pass_rate"], 0.5);
+            assert_eq!(row["final_pass_rate"], 0.5);
+            assert_eq!(row["last_run"], "2024-01-01T00:00:00.123Z");
+            assert!(row.get("recent_tok_s").is_none());
+            if !compact {
+                assert_eq!(row["by_task"]["fix"]["runs"], 2);
+                assert!(row["by_task"].get("test").is_none());
+            }
+        }
+        assert_eq!(state.coding_evals_for_task(Some("code")).total_records, 1);
+        let empty = state.coding_evals_for_task(Some("test"));
+        assert_eq!(fleet_evals(&empty, Some("test"), true)["top_models"], json!([]));
+        assert_eq!(state.coding_evals_response().total_records, 3);
+    }
+
+    #[test]
+    fn fleet_benchmarks_require_dated_successes_and_exclude_diagnostics() {
+        let records = [
+            ("FAILED", "2026-01-01T00:00:00Z"), ("PASSED", "unknown"),
+            ("PASSED", "2024-01-01T01:00:00+01:00"), ("PASSED", "1704067200123"),
+        ].into_iter().map(|(status, ts)| serde_json::from_value(json!({
+            "model_id": "model", "engine": "local", "status": status,
+            "decode_tok_s": 21.5, "last_tested": ts, "error": "private error",
+        })).unwrap()).collect();
+        let rows = fleet_benchmarks(records, true);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["last_tested"], "2024-01-01T00:00:00.123Z");
+        assert_eq!(rows[0]["decode_tok_s"], 21.5);
+        assert!(rows[0].get("error").is_none());
+    }
 
     fn make_snapshot() -> DashboardSnapshot {
         let mut collector = TelemetryCollector::new();

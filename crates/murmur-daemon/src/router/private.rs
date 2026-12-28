@@ -169,6 +169,28 @@ fn dispatch(
     }
 }
 
+#[derive(Default)]
+struct PrivateProgress {
+    chunks: u64,
+    reported: u64,
+    last: Option<Instant>,
+}
+
+impl PrivateProgress {
+    fn publish(&mut self, run: &SwarmRunGuard, flush: bool) {
+        if self.chunks == self.reported || run.state.local_swarm_tx.receiver_count() == 0
+            || (!flush && self.last.is_some_and(|at| at.elapsed() < Duration::from_millis(100)))
+        {
+            return;
+        }
+        let _ = run.state.local_swarm_tx.send(SwarmEvent::PrivateProgress {
+            ts_ms: now_epoch_ms(), request_id: run.request_id.clone(), chunks: self.chunks,
+        });
+        self.last = Some(Instant::now());
+        self.reported = self.chunks;
+    }
+}
+
 pub(super) async fn serve(
     state: Arc<DaemonState>, client_ip: Option<SocketAddr>, headers: HeaderMap, raw_body: Bytes,
 ) -> Response {
@@ -235,13 +257,17 @@ pub(super) async fn serve(
         }
     };
 
+    // Count non-empty transport chunks without decoding, buffering, or
+    // retaining private bytes. This is not a token count. Throttle only
+    // telemetry, never the actual stream. A final flush precedes Complete.
+    let progress = PrivateProgress::default();
     // Drop the upstream body, completion guard and owner slot together. A
     // downstream disconnect cancels inference without an independent reader.
     let status = response.status();
     let bytes = futures_util::stream::unfold(
-        Some((response.bytes_stream(), run, slot)),
+        Some((response.bytes_stream(), run, slot, progress)),
         move |next| async move {
-            let (mut input, mut run, mut slot) = next?;
+            let (mut input, mut run, mut slot, mut progress) = next?;
             let chunk = tokio::select! {
                 biased;
                 _ = slot.cancelled() => {
@@ -251,12 +277,19 @@ pub(super) async fn serve(
                 chunk = input.next() => chunk,
             };
             match chunk {
-                Some(Ok(chunk)) => Some((Ok(chunk), Some((input, run, slot)))),
+                Some(Ok(chunk)) => {
+                    if stream && !chunk.is_empty() {
+                        progress.chunks = progress.chunks.saturating_add(1);
+                        progress.publish(&run, false);
+                    }
+                    Some((Ok(chunk), Some((input, run, slot, progress))))
+                }
                 Some(Err(_)) => {
                     run.set_error(Some(503), "unavailable");
                     Some((Err(std::io::Error::other("Private stream interrupted.")), None))
                 }
                 None => {
+                    progress.publish(&run, true);
                     run.set_status(status.as_u16());
                     None
                 }

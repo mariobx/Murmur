@@ -318,6 +318,13 @@ pub enum SwarmEvent {
         #[serde(default)]
         decode_tps: f64,
     },
+    /// Owner-local observation of response transport. No text or token estimates.
+    /// Only the private router produces these, never event ingestion or replay.
+    PrivateProgress {
+        ts_ms: i64,
+        request_id: String,
+        chunks: u64,
+    },
     /// Terminal event emitted when an endpoint/subagent call finishes or errors.
     Complete {
         ts_ms: i64,
@@ -366,6 +373,7 @@ impl SwarmEvent {
             Self::OrchestratorPulse { .. } => "orchestrator_pulse",
             Self::Dispatch { .. } => "dispatch",
             Self::Token { .. } => "token",
+            Self::PrivateProgress { .. } => "private_progress",
             Self::Complete { .. } => "complete",
             Self::TaskOrb { .. } => "task_orb",
         }
@@ -373,7 +381,7 @@ impl SwarmEvent {
 
     pub fn correlation_id(&self) -> Option<&str> {
         match self {
-            Self::OrchestratorPulse { .. } | Self::TaskOrb { .. } => None,
+            Self::OrchestratorPulse { .. } | Self::TaskOrb { .. } | Self::PrivateProgress { .. } => None,
             Self::Dispatch { correlation_id, .. }
             | Self::Token { correlation_id, .. }
             | Self::Complete { correlation_id, .. } => correlation_id.as_deref(),
@@ -383,7 +391,8 @@ impl SwarmEvent {
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::OrchestratorPulse { .. } | Self::TaskOrb { .. } => None,
-            Self::Dispatch { request_id, .. }
+            Self::PrivateProgress { request_id, .. }
+            | Self::Dispatch { request_id, .. }
             | Self::Token { request_id, .. }
             | Self::Complete { request_id, .. } => Some(request_id.as_str()),
         }
@@ -393,7 +402,7 @@ impl SwarmEvent {
     /// Murmur peer WebSocket (e.g. direct traffic on NYX).
     pub fn with_peer_node(mut self, peer_name: &str) -> Self {
         match &mut self {
-            Self::OrchestratorPulse { .. } | Self::TaskOrb { .. } => {}
+            Self::OrchestratorPulse { .. } | Self::TaskOrb { .. } | Self::PrivateProgress { .. } => {}
             Self::Dispatch { node, .. }
             | Self::Token { node, .. }
             | Self::Complete { node, .. } => {

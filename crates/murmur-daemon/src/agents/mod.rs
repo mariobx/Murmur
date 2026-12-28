@@ -37,6 +37,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use allow::Allowance;
 
 mod allow;
+mod images;
 pub mod control;
 pub mod harnesses;
 mod report;
@@ -235,7 +236,7 @@ enum Pending {
 type Events = mpsc::UnboundedReceiver<AgentEvent>;
 
 enum Order {
-    Prompt(String),
+    Prompt(Vec<ContentBlock>),
     Cancel,
     Abort(String),
 }
@@ -343,8 +344,13 @@ impl Shared {
             SessionUpdate::AgentMessageChunk(chunk) => (false, chunk),
             _ => return true,
         };
-        if let ContentBlock::Text(text) = &chunk.content {
-            messages.push_back((from_user, text.text.clone()));
+        let text = match &chunk.content {
+            ContentBlock::Text(text) => Some(text.text.clone()),
+            ContentBlock::Image(_) if from_user => Some(images::history(String::new(), 1)),
+            _ => None,
+        };
+        if let Some(text) = text {
+            messages.push_back((from_user, text));
             if messages.len() > MAX_EARLIER {
                 messages.pop_front();
             }
@@ -413,6 +419,7 @@ impl Shared {
 /// A running agent with one session. Dropping it stops the agent.
 pub struct Agent {
     pub session_id: String,
+    supports_images: bool,
     orders: mpsc::UnboundedSender<Order>,
     shared: Arc<Shared>,
     task: JoinHandle<()>,
@@ -471,7 +478,9 @@ impl Agent {
         let task = tokio::spawn(run(Arc::clone(&shared), talk, process));
 
         match timeout(START_LIMIT, is_ready).await {
-            Ok(Ok(session_id)) => Ok((Self { session_id, orders, shared, task }, receiver)),
+            Ok(Ok((session_id, supports_images))) => {
+                Ok((Self { session_id, supports_images, orders, shared, task }, receiver))
+            }
             Ok(Err(_)) => {
                 while let Some(event) = receiver.recv().await {
                     if let AgentEvent::Ended { error: Some(error) } = event {
@@ -493,7 +502,17 @@ impl Agent {
 
     /// Sends a message. The answer arrives as events, up to [`AgentEvent::TurnEnded`].
     pub fn prompt(&self, text: impl Into<String>) -> Result<(), String> {
-        let text = text.into();
+        self.prompt_with_images(text.into(), images::Images::default())
+    }
+
+    fn prompt_with_images(&self, text: String, images: images::Images) -> Result<(), String> {
+        let count = images.urls().len();
+        if count > 0 && !self.supports_images {
+            return Err("This agent does not support image prompts.".into());
+        }
+        if count == 0 && text.trim().is_empty() {
+            return Err("Enter a message or add an image.".into());
+        }
         // Leave a lone slash, a slash in prose and slash-separated paths alone.
         if let Some(name) = text.split_whitespace().next().and_then(|token| token.strip_prefix('/'))
             && is_command_name(name)
@@ -506,8 +525,13 @@ impl Agent {
         }
         self.shared.stopped.store(false, Ordering::SeqCst);
         // Before the order, so that the answer comes after it.
-        self.shared.emit(AgentEvent::User(text.clone()));
-        self.orders.send(Order::Prompt(text)).map_err(|_| "the agent has stopped".into())
+        let mut blocks = Vec::with_capacity(count + 1);
+        if !text.trim().is_empty() {
+            blocks.push(ContentBlock::Text(TextContent::new(text.clone())));
+        }
+        blocks.extend(images.into_blocks());
+        self.shared.emit(AgentEvent::User(images::history(text, count)));
+        self.orders.send(Order::Prompt(blocks)).map_err(|_| "the agent has stopped".into())
     }
 
     pub fn is_working(&self) -> bool {
@@ -607,7 +631,7 @@ async fn converse(
     session: Opening,
     transport: impl ConnectTo<Client> + 'static,
     mut orders: mpsc::UnboundedReceiver<Order>,
-    ready: oneshot::Sender<String>,
+    ready: oneshot::Sender<(String, bool)>,
 ) -> Result<(), String> {
     let (on_update, on_permission, on_question) =
         (Arc::clone(&shared), Arc::clone(&shared), Arc::clone(&shared));
@@ -688,22 +712,24 @@ async fn converse(
             // If the caller times out during startup, stop the adapter even if
             // it never answers initialize or session/new.
             let mut ready = ready;
-            let session = tokio::select! {
+            let (session, supports_images) = tokio::select! {
                 _ = ready.closed() => return Ok(()),
                 result = open_session(&shared, &agent, session) => result?,
             };
-            if ready.send(session.to_string()).is_err() {
+            if ready.send((session.to_string(), supports_images)).is_err() {
                 return Ok(());
             }
             while let Some(order) = orders.recv().await {
                 match order {
-                    Order::Prompt(text) => {
-                        let text = ContentBlock::Text(TextContent::new(text));
-                        let answer = agent.send_request(PromptRequest::new(session.clone(), vec![text]));
+                    Order::Prompt(blocks) => {
+                        let has_images = blocks.iter().any(|b| matches!(b, ContentBlock::Image(_)));
+                        let answer = agent.send_request(PromptRequest::new(session.clone(), blocks));
                         let shared = Arc::clone(&shared);
                         agent.spawn(async move {
                             let reason = match answer.block_task().await {
                                 Ok(end) => to_json(end.stop_reason).as_str().unwrap_or_default().into(),
+                                // Adapter errors can echo the original request, including image data.
+                                Err(_) if has_images => "error: the agent could not process the image prompt".into(),
                                 Err(e) => format!("error: {e}"),
                             };
                             shared.refuse_all();
@@ -842,7 +868,7 @@ async fn open_session(
     shared: &Shared,
     agent: &ConnectionTo<agent_client_protocol::Agent>,
     session: Opening,
-) -> Result<SessionId, Error> {
+) -> Result<(SessionId, bool), Error> {
     let capabilities = ClientCapabilities::new()
         .session(ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()))
         .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
@@ -891,7 +917,7 @@ async fn open_session(
     if continued {
         shared.emit(AgentEvent::Continued);
     }
-    Ok(session)
+    Ok((session, able.prompt_capabilities.image))
 }
 
 /// Lets a running turn end cleanly before the agent is stopped.

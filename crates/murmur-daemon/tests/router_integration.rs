@@ -2885,6 +2885,7 @@ async fn swarm_proxy_headers_sse_tokens_remote_correlation_and_error_completion(
                     saw_complete = true;
                 }
                 SwarmEvent::TaskOrb { .. } => {}
+                SwarmEvent::PrivateProgress { .. } => panic!("ordinary request emitted private progress"),
             }
         }
     }
@@ -6159,7 +6160,11 @@ case "$name" in
         printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$word"
         echo '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}' ;;
     agy)
-        echo 'from antigravity' ;;
+        printf '%s\n' \
+            '{"event":"init","conversation_id":"c"}' \
+            '{"event":"step_update","step_update":{"conversation_id":"c","step_type":"agent_response","state":"ACTIVE","step_index":2,"text_delta":"from "}}' \
+            '{"event":"step_update","step_update":{"conversation_id":"c","step_type":"agent_response","state":"DONE","step_index":2,"text_delta":"antigravity\n"}}' \
+            '{"event":"result","result":{"conversation_id":"c","status":"SUCCESS","response":"from antigravity\n"}}' ;;
     claude)
         echo '{"type":"result","result":"from claude","usage":{"input_tokens":3,"output_tokens":1}}' ;;
 esac
@@ -6264,7 +6269,7 @@ esac
     // An exact argument list rules out a model override or any permission bypass.
     assert_eq!(
         args.lines().collect::<Vec<_>>(),
-        ["--sandbox", "--no-server", "--disable-slash-commands", "--print", "Read chosen workspace"]
+        ["--sandbox", "--no-server", "--disable-slash-commands", "--output-format", "stream-json", "--print", "Read chosen workspace"]
     );
 
     let id = delegated["request_id"].as_str().unwrap();
@@ -6303,7 +6308,7 @@ esac
     assert!(!err, "{literal}");
     assert_eq!(
         log("agy.args").lines().collect::<Vec<_>>(),
-        ["--sandbox", "--no-server", "--disable-slash-commands", "--print=--looks-like-a-flag"]
+        ["--sandbox", "--no-server", "--disable-slash-commands", "--output-format", "stream-json", "--print=--looks-like-a-flag"]
     );
 
     task["prompt"] = json!("fail-now");

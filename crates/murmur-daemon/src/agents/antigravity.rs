@@ -67,9 +67,7 @@ fn held(id: &str, home: &Path) -> Result<bool, String> {
     }
 }
 
-fn message(raw: &[u8]) -> Option<Value> {
-    let row: Value = serde_json::from_slice(raw).ok()?;
-    if row["status"] != "DONE" { return None; }
+fn message(row: &Value) -> Option<Value> {
     let content = row["content"].as_str()?;
     let (role, text) = match (row["type"].as_str()?, row["source"].as_str()?) {
         ("USER_INPUT", "USER_EXPLICIT") => {
@@ -95,7 +93,23 @@ fn recent(mut file: File) -> std::io::Result<Vec<Value>> {
     let mut rows = tail.split(|&b| b == b'\n');
     if start != 0 { rows.next(); }
     rows.next_back(); // The final write may still be in progress.
-    let mut lines: Vec<_> = rows.rev().filter_map(message).take(64).collect();
+    let mut lines = Vec::new();
+    for raw in rows.rev() {
+        let Ok(row) = serde_json::from_slice::<Value>(raw) else { continue };
+        if row["status"] != "DONE" || row["hidden"] == true || row["private"] == true { continue; }
+        if row["type"] == "PLANNER_RESPONSE" && row["source"] == "MODEL" {
+            // DONE refers to planning the call, not the tool's outcome.
+            for call in row["tool_calls"].as_array().into_iter().flatten().rev() {
+                if call["hidden"] == true || call["private"] == true { continue; }
+                if let Some(name) = call["name"].as_str().and_then(super::live::tool_name) {
+                    lines.push(json!({"role":"tool","text":name,"status":"called"}));
+                    if lines.len() == 64 { break; }
+                }
+            }
+        }
+        if lines.len() < 64 && let Some(line) = message(&row) { lines.push(line); }
+        if lines.len() == 64 { break; }
+    }
     lines.reverse();
     Ok(lines)
 }
@@ -195,6 +209,20 @@ mod tests {
         assert_eq!(snapshot(home, home, &[], Some(ID)).unwrap()["lines"], json!([]));
         drop(lock);
         assert_eq!(read(ID)["lines"], json!([]));
+    }
+
+    #[test]
+    fn named_tools_without_text_do_not_expose_inputs_or_assume_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let row = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "thinking":"secret", "tool_calls":[{"name":"view_file","args":"secret"},
+            {"name":"run_command","args":"secret"},{"hidden":true,"name":"hidden"}]});
+        fs::write(&path, format!("{row}\n")).unwrap();
+        assert_eq!(recent(File::open(path).unwrap()).unwrap(), vec![
+            json!({"role":"tool","text":"view_file","status":"called"}),
+            json!({"role":"tool","text":"run_command","status":"called"})
+        ]);
     }
 
     #[test]

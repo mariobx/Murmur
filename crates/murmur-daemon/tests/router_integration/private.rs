@@ -309,3 +309,40 @@ async fn arriving_owner_preempts_a_private_stream_already_in_progress() {
     assert!(stream.chunk().await.is_err(), "an interrupted answer must not report a clean finish");
     assert_eq!(f.mock.seen.lock().unwrap().len(), 2, "no silent retry after the first token");
 }
+
+#[tokio::test]
+async fn private_progress_is_local_metadata_before_the_reply_finishes() {
+    let f = Fixture::new().await;
+    let mut shared = f.state.events_tx.subscribe();
+    let url = format!("{}/api/v1/stream", f.url.replacen("http://", "ws://", 1));
+    let (mut socket, _) = connect_async(url).await.unwrap();
+    assert!(matches!(socket.next().await.unwrap().unwrap(), WsMessage::Text(_)));
+    let mut response = f.private(&f.url, MODEL, "PRIVATE_FIXTURE_HOLD", true)
+        .send().await.unwrap().error_for_status().unwrap();
+    assert!(response.chunk().await.unwrap().is_some());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut dispatched = None;
+        loop {
+            let WsMessage::Text(frame) = socket.next().await.unwrap().unwrap() else { continue };
+            metadata_only(&frame);
+            let StreamEvent::Swarm { event } = serde_json::from_str(&frame).unwrap() else { continue };
+            match event {
+                SwarmEvent::Dispatch { request_id, .. } => dispatched = Some(request_id),
+                SwarmEvent::PrivateProgress { request_id, chunks, .. } => {
+                    assert_eq!(dispatched, Some(request_id));
+                    assert_eq!(chunks, 1);
+                    break;
+                }
+                SwarmEvent::Token { .. } | SwarmEvent::Complete { .. } => panic!("unexpected frame"),
+                _ => {}
+            }
+        }
+    }).await.expect("progress must be visible during inference");
+    f.cancel(response).await;
+    while let Ok(event) = shared.try_recv() {
+        metadata_only(&serde_json::to_string(&event).unwrap());
+        assert!(!matches!(event, StreamEvent::Swarm {
+            event: SwarmEvent::PrivateProgress { .. } | SwarmEvent::Token { .. }
+        }));
+    }
+}

@@ -27,6 +27,7 @@ impl Fixture {
             id: Some("open".into()),
             instance: Some(instance(&self.socket).unwrap()),
             text: text.map(str::to_owned),
+            images: Images::default(),
             delivery: Delivery::Queue,
             focused: false,
         }
@@ -53,6 +54,8 @@ enum Action {
     WrongProject,
     Confirm,
     QueueActive,
+    QueueImage,
+    SteerImages,
     WrongReceipt,
     Disconnect,
     Steer,
@@ -137,7 +140,7 @@ async fn serve(listener: &UnixListener, cwd: &Path, action: Action) {
     let read = receive(&mut ws, "thread/read").await;
     assert_eq!(read["params"], json!({"threadId":"open","includeTurns":false}));
     let status = match action {
-        Action::QueueActive | Action::Steer | Action::TurnEnded | Action::MissingTurnId |
+        Action::QueueActive | Action::Steer | Action::SteerImages | Action::TurnEnded | Action::MissingTurnId |
         Action::WrongTurnReceipt | Action::SteerRejected | Action::SteerDisconnect |
         Action::QuestionRead | Action::QuestionQueue | Action::QuestionAnswer |
         Action::QuestionStale | Action::QuestionRace => "active",
@@ -190,14 +193,14 @@ async fn serve(listener: &UnixListener, cwd: &Path, action: Action) {
                         {"type":"text","text":"question"}
                     ]},
                     {"type":"reasoning","text":"ignore this"},
-                    {"type":"commandExecution","text":"ignore this"},
+                    {"type":"commandExecution","hidden":true,"text":"ignore this"},
                     {"type":"mcpToolCall","text":"ignore this"},
                     {"type":"agentMessage","text":"answer"}
                 ]},
                 {"items":[{"type":"agentMessage","text":"first"}]}
             ]})).await;
         }
-        Action::Steer | Action::TurnEnded | Action::MissingTurnId | Action::WrongTurnReceipt |
+        Action::Steer | Action::SteerImages | Action::TurnEnded | Action::MissingTurnId | Action::WrongTurnReceipt |
         Action::SteerRejected | Action::SteerDisconnect | Action::QuestionAnswer |
         Action::QuestionStale | Action::QuestionRace => {
             let turns = receive(&mut ws, "thread/turns/list").await;
@@ -218,9 +221,13 @@ async fn serve(listener: &UnixListener, cwd: &Path, action: Action) {
                 let steer = receive(&mut ws, "turn/steer").await;
                 let key = steer["params"]["clientUserMessageId"].as_str().unwrap();
                 assert!(!key.is_empty());
+                let mut input = vec![json!({"type":"text","text":text,"text_elements":[]})];
+                if matches!(action, Action::SteerImages) {
+                    input.extend(vec![json!({"type":"image","url":images::SAMPLE}); 2]);
+                }
                 assert_eq!(steer["params"], json!({
                     "threadId":"open","expectedTurnId":"current","clientUserMessageId":key,
-                    "input":[{"type":"text","text":text,"text_elements":[]}]
+                    "input":input
                 }));
                 match action {
                     Action::SteerDisconnect => return,
@@ -231,13 +238,17 @@ async fn serve(listener: &UnixListener, cwd: &Path, action: Action) {
                 }
             }
         }
-        Action::Confirm | Action::QueueActive | Action::WrongReceipt | Action::Disconnect => {
+        Action::Confirm | Action::QueueActive | Action::QueueImage | Action::WrongReceipt | Action::Disconnect => {
             let queue = receive(&mut ws, "thread/queue/add").await;
             let params = &queue["params"];
             assert_eq!(params["threadId"], "open");
-            assert_eq!(params["input"], json!([{
-                "type":"text","text":"send this once","text_elements":[]
-            }]));
+            if matches!(action, Action::QueueImage) {
+                assert_eq!(params["input"], json!([{"type":"image","url":images::SAMPLE}]));
+            } else {
+                assert_eq!(params["input"], json!([{
+                    "type":"text","text":"send this once","text_elements":[]
+                }]));
+            }
             let key = params["clientUserMessageId"].as_str().unwrap();
             assert!(!key.is_empty());
             if matches!(action, Action::Disconnect) {
@@ -271,10 +282,10 @@ async fn discovery_and_read_show_only_the_selected_top_level_conversation() {
     req.id = Some("open".into());
     req.instance = Some(list["instance"].as_str().unwrap().into());
     let view = fixture.run(&req, &fixture.project, Action::Read).await.unwrap();
-    assert_eq!(view["pending"], json!(["pending\nfirst","**second**"]));
+    assert_eq!(view["pending"], json!(["pending\nfirst\n[1 image]","[1 image]","**second**"]));
     assert_eq!(view["lines"], json!([
         {"role":"agent","text":"first"},
-        {"role":"user","text":"second\nquestion"},
+        {"role":"user","text":"second\nquestion\n[1 image]"},
         {"role":"agent","text":"answer"}
     ]));
     let legacy = fixture.run(&req, &fixture.project, Action::ReadLegacy).await.unwrap();
@@ -301,6 +312,20 @@ fn delivery_defaults_to_queue_and_rejects_unknown_modes() {
     assert!(matches!(parse(&data).unwrap().delivery, Delivery::Auto));
     data["delivery"] = json!("unknown");
     assert!(parse(&data).is_err());
+}
+
+#[tokio::test]
+async fn images_keep_the_exact_thread_and_turn_and_never_fall_back() {
+    let f = Fixture::new();
+    let mut req = f.request(Some(""));
+    req.images = serde_json::from_value(json!([images::SAMPLE])).unwrap();
+    assert_eq!(f.run(&req, &f.project, Action::QueueImage).await.unwrap(), json!({"queued":true}));
+    req.text = Some("send this once".into());
+    req.images = serde_json::from_value(json!([images::SAMPLE, images::SAMPLE])).unwrap();
+    req.delivery = Delivery::Auto;
+    assert_eq!(f.run(&req, &f.project, Action::SteerImages).await.unwrap(), json!({"steered":true}));
+    assert_eq!(f.run(&req, &f.project, Action::TurnEnded).await.unwrap_err(), NO_TURN);
+    assert_eq!(f.run(&req, f.root.path(), Action::WrongProject).await.unwrap_err(), STALE);
 }
 
 #[tokio::test]

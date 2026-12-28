@@ -2169,6 +2169,95 @@ fn zero_overlaps_including_task_cards_multicore_and_high_count() {
 }
 
 #[test]
+fn task_cards_reserve_dragged_positions_before_automatic_siblings() {
+    let mut graph = SwarmGraph::default();
+    for id in ["auto", "dragged", "untouched", "below", "middle", "last"] {
+        graph.upsert_task_orb(ScheduledTaskRecord {
+            id: id.into(), orchestrator: "Codex".into(), state: TaskOrbState::Armed,
+            ..Default::default()
+        }, false);
+    }
+    graph.layout_task_orbs(true);
+    let destination = graph.task_orbs["auto"].pos;
+    let untouched = graph.task_orbs["untouched"].pos;
+    let below = graph.task_orbs["below"].pos;
+    let dragged = graph.task_orbs.get_mut("dragged").unwrap();
+    dragged.user_offset = destination - dragged.target_pos;
+    dragged.target_pos = destination;
+    dragged.pos = destination;
+    for _ in 0..3 {
+        graph.layout_task_orbs(true);
+        assert_eq!(graph.task_orbs["dragged"].pos, destination);
+        assert_eq!(graph.task_orbs["untouched"].pos, untouched);
+        assert_eq!(graph.task_orbs["below"].pos, below);
+        let d = graph.task_orbs["auto"].pos - destination;
+        assert!(d.x.abs() >= TASK_ORB_SIZE.x || d.y.abs() >= TASK_ORB_SIZE.y);
+    }
+}
+
+#[test]
+fn task_cards_clear_dense_mixed_anchors_and_moving_parents() {
+    let mut graph = SwarmGraph::default();
+    graph.ingest_event(&sample_dispatch("worker", "local", "model", None, None), None);
+    graph.ingest_event(&sample_dispatch("child", "local", "model", Some("worker"), None), None);
+    let pod_id = graph.runs["worker"].endpoint_id.clone();
+    let core = graph.core_pos_for_key("antigravity");
+    let pod = graph.pods.get_mut(&pod_id).unwrap();
+    pod.target_pos = core + vec2(230.0, 60.0);
+    pod.pos = core + vec2(0.0, 220.0);
+    let child = graph.petals.get_mut("child").unwrap();
+    child.target_pos = core + vec2(-215.0, 97.0);
+    child.pos = core + vec2(225.0, 220.0);
+
+    // All three grids start near the same row. Several manually positioned
+    // cards request exactly the same location within the parent's bounds.
+    for i in 0..54 {
+        let id = format!("dense-{i}");
+        graph.upsert_task_orb(ScheduledTaskRecord {
+            id: id.clone(), orchestrator: "Antigravity".into(),
+            parent_request_id: [None, Some("worker"), Some("child")][i % 3].map(str::to_owned),
+            state: TaskOrbState::Armed, ..Default::default()
+        }, false);
+        if i == 0 || i == 3 {
+            let orb = graph.task_orbs.get_mut(&id).unwrap();
+            orb.user_offset = vec2(216.0 - (i / 3) as f32 * 216.0, -234.0 + (i / 3) as f32 * 14.0);
+        }
+    }
+    let check = |g: &SwarmGraph, target: bool| {
+        let mut boxes = vec![Rect::from_center_size(core, CORE_SIZE)];
+        for pod in g.pods.values() {
+            boxes.push(Rect::from_center_size(if target { pod.target_pos } else { pod.pos }, POD_SIZE));
+        }
+        for child in g.petals.values() {
+            boxes.push(Rect::from_center_size(if target { child.target_pos } else { child.pos }, PETAL_SIZE));
+        }
+        for orb in g.ordered_task_orbs() {
+            let pos = if target { orb.target_pos } else { orb.pos };
+            let card = Rect::from_center_size(pos, TASK_ORB_SIZE);
+            assert!(boxes.iter().all(|other| !card.intersects(other)), "overlap at {}", orb.task.id);
+            boxes.push(card);
+        }
+    };
+    graph.layout_task_orbs(true);
+    check(&graph, true);
+    check(&graph, false);
+    let targets: Vec<_> = graph.task_orbs.values().map(|orb| orb.target_pos).collect();
+    for orb in graph.task_orbs.values_mut() { orb.spawn_t = 1.0; }
+    for _ in 0..8 {
+        let pod = graph.pods.get_mut(&pod_id).unwrap();
+        pod.pos = pod.pos.lerp(pod.target_pos, 0.25);
+        graph.layout_task_orbs(false);
+        check(&graph, false);
+        assert!(graph.task_orbs.values().map(|orb| orb.target_pos).eq(targets.iter().copied()));
+    }
+    for _ in 0..12 {
+        graph.tick(0.016, 0.0, 1.0, None, &HitTarget::Background, &mut None, &mut None);
+        check(&graph, true);
+        check(&graph, false);
+    }
+}
+
+#[test]
 fn wire_and_task_conduit_endpoints_seat_on_rims_and_never_cut_through_nodes() {
     let mut state = SwarmCanvasState::default();
     state.seed_multicore_demo();
@@ -2654,4 +2743,63 @@ fn worker_pod_and_nested_inspectors_show_only_the_selected_stream() {
         assert!(text[0].rect.max.y < 450.0, "worker output should appear above telemetry");
         ctx.end_frame();
     }
+}
+
+#[test]
+fn private_progress_belongs_to_one_active_owner_and_never_estimates_tokens() {
+    let mut graph = SwarmGraph::default();
+    let id = "private-37";
+    let start = 1_700_000_000_000;
+    let progress = |key: &str, ts_ms, chunks| SwarmEvent::PrivateProgress {
+        request_id: key.to_owned(), ts_ms, chunks,
+    };
+    graph.ingest_event(&progress(id, start, 1), None);
+    assert!(graph.runs.is_empty());
+    graph.ingest_event(&peer_dispatch(id, "Alex", None), None);
+    graph.ingest_event(&peer_dispatch("borrow", "Alex", None), None);
+    graph.ingest_event(&progress("borrow", start, 1), None);
+    assert_eq!(graph.runs["borrow"].private_chunks, 0);
+    graph.ingest_event(&progress(id, start - 1, 1), None);
+    assert_eq!(private_status(&graph.runs[id]), "Awaiting reply");
+    graph.ingest_event(&progress(id, start + 1, 3), None);
+    graph.ingest_event(&progress(id, start + 2, 2), None);
+    graph.ingest_event(&SwarmEvent::Token {
+        ts_ms: start + 3, request_id: id.into(), correlation_id: None, node: "local".into(),
+        model: "shared-model".into(), token_kind: SwarmTokenKind::Output,
+        text: "private content".into(), decode_tps: 8.0,
+    }, None);
+    let run = &graph.runs[id];
+    assert_eq!(private_status(run), "3 response chunks");
+    assert_eq!(run.phase, SwarmPhase::Streaming);
+    assert!(run.output_buf.is_empty());
+    assert_eq!(run.decode_tps, 0.0);
+    assert_eq!(run.completion_tokens, 0);
+    graph.runs.get_mut(id).unwrap().phase = SwarmPhase::Done;
+    graph.ingest_event(&progress(id, start + 4, 9), None);
+    assert_eq!(graph.runs[id].private_chunks, 3);
+    assert_eq!(private_status(&graph.runs[id]), "Reply sent");
+}
+
+#[test]
+fn benchmark_never_crosses_model_tags_machines_or_failed_retests() {
+    let mut graph = SwarmGraph::default();
+    let mut dispatch = sample_dispatch("bench", "NYX", "coder:7b", None, None);
+    if let SwarmEvent::Dispatch { backend, .. } = &mut dispatch { *backend = BackendKind::Remote; }
+    graph.ingest_event(&dispatch, None);
+    let run = &graph.runs["bench"];
+    let record = |model: &str, engine: &str, date: &str, status: &str| -> BenchmarkRecord {
+        serde_json::from_value(serde_json::json!({
+            "model_id": model, "engine": engine, "status":status,
+            "decode_tok_s": 22.5, "last_tested":date
+        })).unwrap()
+    };
+    let mut records = vec![
+        record("coder:7b","remote:other","2026-12-01T08:00:00Z","PASSED"),
+        record("coder:70b","remote:NYX","2026-12-01T08:00:00Z","PASSED"),
+    ];
+    assert!(match_model_eval_and_bench(run, &[], &records).is_none());
+    records.push(record("coder:7b","remote:NYX","2026-12-01T08:00:00Z","PASSED"));
+    assert!(match_model_eval_and_bench(run, &[], &records).is_some());
+    records.push(record("coder:7b","remote:NYX","2026-12-02T08:00:00Z","ERROR"));
+    assert!(match_model_eval_and_bench(run, &[], &records).is_none());
 }

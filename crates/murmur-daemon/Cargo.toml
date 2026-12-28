@@ -24,6 +24,7 @@ toml_edit.workspace = true
 agent-client-protocol = "5.10"
 murmur-core.workspace = true
 axum.workspace = true
+base64 = "0.22.1"
 getrandom = "0.4"
 percent-encoding = "2.3"
 sha2 = "0.10"

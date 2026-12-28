@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use super::images::{self, Images};
 use super::{AccountLaunch, Agent, AgentEvent, Answers, Launch, harnesses, lock, report, saved_chats, to_json};
 use crate::state::DaemonState;
 use crate::token::AgentToken;
@@ -188,8 +189,8 @@ impl Entry {
 
     fn describe(&self, id: &str) -> Value {
         let working = self.is_working();
-        let (allowed, commands) = lock(&self.agent).as_ref()
-            .map(|agent| (agent.allowed(), agent.commands())).unwrap_or_default();
+        let (allowed, commands, supports_images) = lock(&self.agent).as_ref()
+            .map(|agent| (agent.allowed(), agent.commands(), agent.supports_images)).unwrap_or_default();
         let log = lock(&self.log);
         json!({
             "id": id,
@@ -202,6 +203,7 @@ impl Entry {
             "waiting": log.waiting.values().collect::<Vec<_>>(),
             "allowed": allowed,
             "commands": commands,
+            "supports_images": supports_images,
             "ended": log.ended,
         })
     }
@@ -385,7 +387,7 @@ pub fn router(state: &Arc<DaemonState>) -> Router<Arc<DaemonState>> {
     Router::new()
         .route("/api/v1/agents/{id}", delete(remove))
         .route("/api/v1/agents/{id}/events", get(events))
-        .route("/api/v1/agents/{id}/messages", post(message))
+        .route("/api/v1/agents/{id}/messages", post(message).layer(DefaultBodyLimit::max(images::BODY_LIMIT)))
         .route("/api/v1/agents/{id}/cancel", post(cancel))
         .route("/api/v1/agents/{id}/permissions/{request}", post(answer_permission))
         .route("/api/v1/agents/{id}/allowed/{allowed}", delete(take_back))
@@ -393,7 +395,7 @@ pub fn router(state: &Arc<DaemonState>) -> Router<Arc<DaemonState>> {
         .route_layer(axum::middleware::from_fn_with_state(Arc::clone(state), check_account))
         .route("/api/v1/agents", post(start))
         .route("/api/v1/agents/chats", get(chats))
-        .route("/api/v1/agents/live", post(super::live::handle))
+        .route("/api/v1/agents/live", post(super::live::handle).layer(DefaultBodyLimit::max(images::BODY_LIMIT)))
         .route_layer(axum::middleware::from_fn_with_state(Arc::clone(state), check_on))
         // These also answer while agent control is off.
         .route("/api/v1/agents", get(list))
@@ -596,15 +598,29 @@ async fn remove(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -
 
 #[derive(Deserialize)]
 struct MessageRequest {
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    images: Images,
 }
 
 async fn message(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
-    Json(MessageRequest { text }): Json<MessageRequest>,
+    peer: crate::api::OptionalPeerAddr,
+    body: Result<Json<MessageRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    tell(&state, &id, |agent| agent.prompt(text))
+    let Json(MessageRequest { text, images }) = match body {
+        Ok(body) => body,
+        Err(error) => return images::invalid(error),
+    };
+    if !images.urls().is_empty() && !peer.is_loopback() {
+        return refuse((StatusCode::FORBIDDEN, images::LOCAL_ONLY.into()));
+    }
+    if text.len() > 2 * 1024 * 1024 {
+        return refuse((StatusCode::PAYLOAD_TOO_LARGE, "Message text exceeds 2 MiB.".into()));
+    }
+    tell(&state, &id, |agent| agent.prompt_with_images(text, images))
 }
 
 async fn cancel(State(state): State<Arc<DaemonState>>, Path(id): Path<String>) -> Response {

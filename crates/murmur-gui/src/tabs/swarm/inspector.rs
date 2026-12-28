@@ -1207,6 +1207,11 @@ pub(super) fn draw_wire_inspector_body(
         });
     }
 
+    if presence::is_private_worker(run) {
+        draw_private_activity(ui, run);
+        return;
+    }
+
     // Live Metrics 2x2 Grid
     ui.space(10.0);
     let ttft_str = run
@@ -1522,6 +1527,21 @@ fn draw_stream_text(
     ui.ctx.set(key, reader);
 }
 
+fn draw_private_activity(ui: &mut Ui, run: &SwarmRun) {
+    ui.space(8.0);
+    draw_tinted_card(ui, SEMANTIC_TEAL, |ui| {
+        let width = ui.available_width();
+        ui.styled_text("PRIVATE INFERENCE", TextStyle::new(10.0).mono(), SEMANTIC_TEAL);
+        ui.styled_text(&run.orchestrator, TextStyle::new(13.0).weight(Weight::Semibold).wrap(width), TEXT_PRIMARY);
+        ui.space(4.0);
+        ui.styled_text(&format!("{} · {}", private_status(run), private_elapsed(run)),
+            TextStyle::new(12.0).wrap(width), if run.phase == SwarmPhase::Error { DOT_BAD } else { TEXT_PRIMARY });
+        ui.space(6.0);
+        ui.styled_text("The prompt and response stay private. Chunks count network deliveries, not tokens.",
+            TextStyle::new(11.5).wrap(width), TEXT_SECONDARY);
+    });
+}
+
 fn draw_worker_stream(
     ui: &mut Ui, run: &SwarmRun, stream_filter: InspectorStreamFilter,
     next_stream_filter: &mut Option<InspectorStreamFilter>, copy_payload: &mut Option<String>,
@@ -1740,7 +1760,11 @@ pub(super) fn draw_endpoint_inspector_body(
         );
     }
 
-    draw_worker_stream(ui, run, stream_filter, next_stream_filter, copy_payload);
+    if presence::is_private_worker(run) {
+        draw_private_activity(ui, run);
+    } else {
+        draw_worker_stream(ui, run, stream_filter, next_stream_filter, copy_payload);
+    }
 
     // Live Local GPU Thermal / Power / VRAM Card when inspecting a local GPU pod
     if let Some(snap) = live.snapshot.as_ref()
@@ -1792,6 +1816,8 @@ pub(super) fn draw_endpoint_inspector_body(
             );
         });
     }
+
+    if presence::is_private_worker(run) { return; }
 
     // Combined Endpoint Speed Banner, Live Waveform & 2-Column Concurrent Thread Selector
     if let Some(p) = pod.filter(|_| forced_run_id.is_none()) {
@@ -1995,7 +2021,7 @@ pub(super) fn draw_endpoint_inspector_body(
 
     // Real-World Coding Reliability & Speed Benchmark Scorecard for this Endpoint's Model
     if let Some((eval_opt, bench_opt)) =
-        match_model_eval_and_bench(&run.model, &live.coding_evals, &live.benchmarks)
+        match_model_eval_and_bench(run, &live.coding_evals, &live.benchmarks)
     {
         ui.space(8.0);
         draw_endpoint_reliability_scorecard(ui, eval_opt, bench_opt, node_col);
@@ -2762,37 +2788,26 @@ pub(super) fn normalize_model_tail(raw: &str) -> String {
 }
 
 pub(super) fn match_model_eval_and_bench<'a>(
-    model: &str,
+    run: &SwarmRun,
     evals: &'a [CodingEvalSummary],
     benchmarks: &'a [BenchmarkRecord],
 ) -> Option<(Option<&'a CodingEvalSummary>, Option<&'a BenchmarkRecord>)> {
-    let target_full = model.trim().to_ascii_lowercase();
-    let target_tail = normalize_model_tail(model);
-    if target_tail.is_empty() {
-        return None;
-    }
-
-    let matches_str = |cand: &str| -> bool {
-        let cf = cand.trim().to_ascii_lowercase();
-        if cf.is_empty() {
-            return false;
-        }
-        let ct = normalize_model_tail(&cf);
-        cf == target_full
-            || ct == target_tail
-            || (target_tail.len() >= 5 && ct.contains(&target_tail))
-            || (ct.len() >= 5 && target_tail.contains(&ct))
-    };
-
+    let model = run.model.trim();
+    if model.is_empty() { return None; }
+    // Reliability pools model aliases. Hardware speed belongs to one exact endpoint.
+    let target = murmur_core::normalize_eval_model_key(model);
     let matched_eval = evals.iter().find(|e| {
-        (e.runs > 0 || !e.best_tasks.is_empty())
-            && (matches_str(&e.model_id)
-                || matches_str(&e.display_name)
-                || e.aliases.iter().any(|a| matches_str(a)))
+        e.runs > 0 && (e.model_id.eq_ignore_ascii_case(&target)
+            || e.model_id.eq_ignore_ascii_case(model)
+            || e.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(model)))
     });
-    let matched_bench = benchmarks.iter().find(|b| {
-        b.decode_tok_s > 0.0 && (matches_str(&b.model_id) || matches_str(&b.display_name))
-    });
+    let engine = if run.backend == BackendKind::Remote {
+        format!("remote:{}", run.node)
+    } else { run.backend.to_string() };
+    let matched_bench = benchmarks.iter().filter(|b| {
+        b.engine.eq_ignore_ascii_case(&engine) && b.model_id.eq_ignore_ascii_case(model)
+    }).max_by_key(|b| murmur_core::store::observation_time(&b.last_tested))
+      .filter(|b| b.status.eq_ignore_ascii_case("PASSED") && b.decode_tok_s.is_finite() && b.decode_tok_s > 0.0);
 
     if matched_eval.is_some() || matched_bench.is_some() {
         Some((matched_eval, matched_bench))
@@ -2954,6 +2969,12 @@ pub(super) fn draw_endpoint_reliability_scorecard(
                     rel_col,
                 );
             }
+            if let Some(last) = ev.last_run.as_deref() {
+                let at = murmur_core::store::observation_time(last);
+                if let Some(at) = at {
+                    ui.styled_text(&format!("Model history through {}", at.format("%Y-%m-%d")), TextStyle::new(10.0), TEXT_MUTED);
+                }
+            }
             if !ev.best_tasks.is_empty() {
                 ui.space(4.0);
                 ui.styled_text(
@@ -2966,14 +2987,20 @@ pub(super) fn draw_endpoint_reliability_scorecard(
 
         if let Some(b) = bench_opt {
             ui.space(4.0);
-            let mut parts = vec![format!("Bench {}", format_compact_tps(b.decode_tok_s))];
+            let rate = if b.tags.iter().any(|tag| tag == "CHUNK_RATE") {
+                format!("{:.1} chunks/s", b.decode_tok_s)
+            } else { format_compact_tps(b.decode_tok_s) };
+            let mut parts = vec![format!("Bench {rate}")];
             if b.ttft_ms > 0.0 {
                 parts.push(format!("TTFT {:.0}ms", b.ttft_ms));
             }
-            if b.tok_per_w > 0.0 {
+            if b.tok_per_w > 0.0 && !b.tags.iter().any(|tag| tag == "CHUNK_COUNT") {
                 parts.push(format!("{:.2} t/W", b.tok_per_w));
             }
             ui.styled_text(&parts.join(" · "), TextStyle::new(10.0).mono(), TEXT_SECONDARY);
+            if let Some(at) = murmur_core::store::observation_time(&b.last_tested) {
+                ui.styled_text(&format!("{} · {}", b.engine, at.format("%Y-%m-%d")), TextStyle::new(10.0), TEXT_MUTED);
+            }
         }
     });
 }

@@ -324,6 +324,7 @@ pub(super) struct SwarmRun {
     pub(super) prompt_tokens: u64,
     pub(super) completion_tokens: u64,
     pub(super) reasoning_tokens: u64,
+    pub(super) private_chunks: u64,
     pub(super) streamed_chunks: u64,
     pub(super) streamed_bytes_acc: f64,
     pub(super) reasoning_bytes_acc: f64,

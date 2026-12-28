@@ -29,7 +29,7 @@ const MAX_LINES: usize = 300;
 /// A reply longer than this continues in a new line of the chat at the next line break.
 const LONG_LINE: usize = 4000;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum AgentCommand {
     /// With this key or token, or if it is empty with the key that is already known here.
     SignIn(SecretString),
@@ -49,9 +49,9 @@ pub enum AgentCommand {
     Show(String),
     Live {
         folder: String, harness: String, id: Option<String>, instance: Option<String>,
-        text: Option<String>, delivery: LiveDelivery,
+        text: Option<String>, images: Vec<String>, delivery: LiveDelivery,
     },
-    Send { id: String, text: String },
+    Send { id: String, text: String, images: Vec<String> },
     /// Answer a permission request with one of its options, or refuse it. `for_agent` also allows
     /// what the request offered for the rest of the conversation.
     Choose { id: String, request: u64, option: Option<String>, for_agent: bool },
@@ -63,6 +63,37 @@ pub enum AgentCommand {
     Cancel(String),
     /// Stop the agent and forget the conversation.
     End(String),
+}
+
+// Commands can carry private prompts, answers and entire screenshots.
+impl std::fmt::Debug for AgentCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::SignIn(_) => "SignIn",
+            Self::SignOut => "SignOut",
+            Self::Switch(_) => "Switch",
+            Self::ListChats { .. } => "ListChats",
+            Self::Start { .. } => "Start",
+            Self::Show(_) => "Show",
+            Self::Live { .. } => "Live",
+            Self::Send { .. } => "Send",
+            Self::Choose { .. } => "Choose",
+            Self::TakeBack { .. } => "TakeBack",
+            Self::Answer { .. } => "Answer",
+            Self::Cancel(_) => "Cancel",
+            Self::End(_) => "End",
+        };
+        f.write_str(name)
+    }
+}
+
+/// Keep the original wire format for text-only messages and polling. Move the
+/// PNG data URLs into the body without copying the encoded strings.
+fn with_images(mut body: Value, images: Vec<String>) -> Value {
+    if !images.is_empty() {
+        body["images"] = Value::Array(images.into_iter().map(Value::String).collect());
+    }
+    body
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -149,6 +180,7 @@ pub struct AgentView {
     /// Only a verified, selected live thread can carry a native question.
     pub(crate) live_instance: Option<String>,
     pub commands: Vec<SlashCommand>,
+    pub supports_images: bool,
     pub id: String,
     /// The agent's node in the swarm view.
     pub node: String,
@@ -221,6 +253,8 @@ struct Listed {
     session_id: String,
     #[serde(default)]
     commands: Vec<SlashCommand>,
+    #[serde(default)]
+    supports_images: bool,
     id: String,
     node: String,
     folder: String,
@@ -266,6 +300,7 @@ impl AgentsState {
                     node: new.node,
                     session_id: new.session_id,
                     commands: new.commands,
+                    supports_images: new.supports_images,
                     folder: new.folder,
                     approve_all: new.approve_all,
                     allowed: allowed.collect(),
@@ -730,8 +765,8 @@ impl Session {
 
     async fn run(self, command: AgentCommand) {
         let done = match command {
-            AgentCommand::Live { folder, harness, id, instance, text, delivery } => {
-                self.live(folder, harness, id, instance, text, delivery).await;
+            AgentCommand::Live { folder, harness, id, instance, text, images, delivery } => {
+                self.live(folder, harness, id, instance, (text, images), delivery).await;
                 return;
             }
             AgentCommand::Switch(on) => {
@@ -794,10 +829,11 @@ impl Session {
                 });
                 started
             }
-            AgentCommand::Send { id, text } => {
+            AgentCommand::Send { id, text, images } => {
                 self.update(|agents| agents.agent(&id).map(|agent| agent.sending = true));
                 let path = format!("/{id}/messages");
-                let sent = self.call(Method::POST, &path, Some(json!({ "text": text }))).await;
+                let body = with_images(json!({ "text": text }), images);
+                let sent = self.call(Method::POST, &path, Some(body)).await;
                 self.update(|agents| {
                     if let Some(agent) = agents.agent(&id) {
                         agent.sending = false;
@@ -1001,6 +1037,22 @@ mod tests {
     fn refresh(agents: &mut AgentsState, waiting: Value) {
         let serial = agents.start_list();
         agents.update_list(serial, listed(waiting));
+    }
+
+    #[test]
+    fn image_capability_refreshes_for_the_same_session_and_defaults_off() {
+        let mut agents = AgentsState::default();
+        refresh(&mut agents, json!([]));
+        assert!(!agents.agents[0].supports_images);
+        let next = serde_json::from_value(json!([{
+            "id":"a", "node":"n", "folder":"/x", "working":true, "waiting":[],
+            "ended":false, "supports_images":true
+        }])).unwrap();
+        let serial = agents.start_list();
+        agents.update_list(serial, next);
+        assert!(agents.agents[0].supports_images);
+        refresh(&mut agents, json!([]));
+        assert!(!agents.agents[0].supports_images);
     }
 
     #[test]
@@ -1252,6 +1304,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_messages_preserve_text_only_and_live_poll_wire_formats() {
+        use std::io::{BufRead, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(6) {
+                let mut stream = BufReader::new(stream.unwrap());
+                let mut lines = stream.by_ref().lines();
+                let path = lines.next().unwrap().unwrap().split_whitespace().nth(1).unwrap().to_owned();
+                let mut len = 0;
+                for line in lines {
+                    let line = line.unwrap();
+                    if line.is_empty() { break; }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        len = value.trim().parse().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; len];
+                stream.read_exact(&mut bytes).unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                tx.send((path, body)).unwrap();
+                let reply = r#"{"queued":true,"threads":[]}"#;
+                write!(stream.get_mut(), "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        let (link, state) = link();
+        let session = Session {
+            number: 0, url, token: SecretString::new("mock"), entered: false,
+            http: link.http.clone(), state: Arc::clone(&state), waker: Arc::clone(&link.waker),
+        };
+        {
+            let mut data = state.lock().unwrap();
+            data.agents.on = true;
+            data.agents.live.folder = "/x".into();
+            data.agents.live.harness = "codex".into();
+            refresh(&mut data.agents, json!([]));
+        }
+
+        let images = vec!["data:image/png;base64,YQ==".to_owned(), "data:image/png;base64,Yg==".to_owned()];
+        for attached in [vec![], images.clone()] {
+            let command = AgentCommand::Send {
+                id: "a".into(), text: "private".into(), images: attached.clone(),
+            };
+            assert_eq!(format!("{command:?}"), "Send");
+            session.clone().run(command).await;
+            let (path, body) = rx.try_recv().unwrap();
+            assert_eq!(path, "/api/v1/agents/a/messages");
+            let mut expected = json!({"text":"private"});
+            if !attached.is_empty() { expected["images"] = json!(images); }
+            assert!(body == expected);
+        }
+        for (text, attached) in [
+            (None, vec![]), (Some("private"), vec![]),
+            (Some("private"), images.clone()), (None, images.clone()),
+        ] {
+            let command = AgentCommand::Live {
+                folder: "/x".into(), harness: "codex".into(), id: Some("t".into()),
+                instance: Some("i".into()), text: text.map(String::from),
+                images: attached.clone(), delivery: LiveDelivery::Queue,
+            };
+            assert_eq!(format!("{command:?}"), "Live");
+            session.clone().run(command).await;
+            let (path, body) = rx.try_recv().unwrap();
+            assert_eq!(path, "/api/v1/agents/live");
+            let mut expected = json!({"folder":"/x","harness":"codex","id":"t","instance":"i","text":text});
+            if !attached.is_empty() {
+                expected["images"] = json!(images);
+                expected["text"] = json!(text.unwrap_or_default());
+            }
+            if text.is_some() || !attached.is_empty() { expected["delivery"] = json!("queue"); }
+            assert!(body == expected);
+        }
+        assert_eq!(state.lock().unwrap().agents.live.attempts, 3);
+    }
+
+    #[tokio::test]
     async fn unfollowed_question_can_retry_then_stays_closed_on_replay() {
         let (url, _) = fake_daemon();
         let (link, state) = link();
@@ -1309,7 +1441,7 @@ mod tests {
         assert_eq!(lines(&agents.agents[0]), [ChatLine::Agent("hello".into())]);
 
         // A refused message is not counted as sent, so it stays in the message field.
-        link.handle(&url, AgentCommand::Send { id: "a".into(), text: "more".into() });
+        link.handle(&url, AgentCommand::Send { id: "a".into(), text: "more".into(), images: vec![] });
         let agents = until(&state, |agents| agents.error.is_some()).await;
         assert_eq!(agents.error.as_deref(), Some("the agent is still working"));
         assert_eq!((agents.agents[0].sent, agents.agents[0].sending), (0, false));

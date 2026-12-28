@@ -48,7 +48,7 @@ impl LiveChats {
             && self.sent_at.is_some_and(|at| at.elapsed() < Duration::from_secs(3))
     }
 
-    fn active(&self, id: &str) -> bool {
+    pub(crate) fn active(&self, id: &str) -> bool {
         self.threads.iter().any(|t| {
             t.id == id && matches!(t.status.as_str(), "active" | "busy" | "running")
         })
@@ -216,7 +216,10 @@ impl LiveChats {
 
 impl Session {
     pub(super) async fn live(&self, folder: String, harness: String, id: Option<String>,
-                            instance: Option<String>, text: Option<String>, delivery: LiveDelivery) {
+                            instance: Option<String>, message: (Option<String>, Vec<String>), delivery: LiveDelivery) {
+        let (mut text, images) = message;
+        // A null text is a poll. An image-only message must still use the send path.
+        if !images.is_empty() { text.get_or_insert_with(String::new); }
         let sending = text.is_some();
         let Some(Some((attempts, focused))) = self.update(|state| {
             if !state.on { return None; }
@@ -228,7 +231,7 @@ impl Session {
         if sending { body["delivery"] = json!(delivery); }
         let start = Instant::now();
         let path = if focused { "/live?focused=true" } else { "/live" };
-        let reply = self.call(Method::POST, path, Some(body)).await;
+        let reply = self.call(Method::POST, path, Some(with_images(body, images))).await;
         let elapsed = start.elapsed();
         self.update(|state| {
             let live = &mut state.live;
@@ -276,12 +279,17 @@ fn chat_lines(reply: &serde_json::Value) -> Vec<Arc<ChatLine>> {
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|line| {
+                .enumerate().filter_map(|(index, line)| {
                     let role = line.get("role")?.as_str()?;
                     let text = line.get("text")?.as_str()?;
                     let cl = match role {
                         "user" => ChatLine::You(text.to_string()),
                         "agent" => ChatLine::Agent(text.to_string()),
+                        "tool" => ChatLine::Tool {
+                            id: format!("transcript-{index}"),
+                            title: text.to_string(),
+                            status: line["status"].as_str().unwrap_or("called").into(),
+                        },
                         _ => return None,
                     };
                     Some(Arc::new(cl))

@@ -996,7 +996,7 @@ fn record_events_and_sync_external_subagents(
             SwarmEvent::Complete { request_id, .. } => {
                 let _ = state.complete_external_subagent(&format!("{vendor_prefix}:{request_id}"));
             }
-            SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } => {}
+            SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } | SwarmEvent::PrivateProgress { .. } => {}
         }
         state.record_swarm_event(ev);
     }

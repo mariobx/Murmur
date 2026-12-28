@@ -161,7 +161,7 @@ impl Questions {
                         .replace('<', "\\u003c").replace('>', "\\u003e");
                     AgentCommand::Live {
                         folder: agent.folder.clone(), harness: "codex".into(), id: Some(agent.id.clone()),
-                        instance: Some(server.clone()), delivery: LiveDelivery::Auto,
+                        instance: Some(server.clone()), delivery: LiveDelivery::Auto, images: vec![],
                         text: Some(format!("<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>")),
                     }
                 } else {

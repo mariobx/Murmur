@@ -108,6 +108,18 @@ Step 3 keeps it running in the background. Without the setup wizard, add your GP
 
 Use the in-app **Connect** wizard (Step 3) for 1-click copy snippets or explicit **Preview & Apply (with `.murmur.bak` backup)** auto-configuration.
 
+### Follow work in Swarm Chat
+
+Open an agent’s **Chat** to follow its public activity. Working dots follow the selected agent’s state and pause when an answer or approval is due. Click a group of finished tool calls to expand it. Attached Codex, Claude Code and Antigravity transcripts show tool names or action types when available. A **Called** label means the vendor reported a call without its outcome.
+
+In the desktop app, **+ Images** opens the system file picker for a live Codex thread or an ACP agent advertising image input. Select multiple PNG, JPEG or WebP files, or use **Paste** for a screenshot. Click the X on a thumbnail to remove it. Images are converted to PNG locally. A message can include up to 16 images totaling 12 MiB after conversion. The selected vendor receives the images when you send. Chat history shows their count. Drafts stay in memory and belong to the original thread. If delivery is uncertain, check the original chat before retrying.
+
+To keep Antigravity under the current orchestrator, use Murmur’s `delegate` with `antigravity-cli/<model>`, the current orchestrator, session ID and absolute workspace. This needs an installed `agy` with `--output-format stream-json`. The default deadline is 260 seconds per Antigravity attempt. An independent CLI session has its own card.
+
+**Reading the measurements**. A tilde beside tokens per second indicates an estimate from recent output. A private Thisbe request shows elapsed time and response chunks on the owner’s local dashboard. A non-streaming request can stay at **Awaiting reply** until it finishes. Neither the private prompt nor the response appears in Swarm.
+
+Use `list_fleet(task_type="fix")` for historical outcomes specific to a task type. Check the run count and date alongside the pass rate. New native coding scores count checked attempts separately for each model and node. Older fallback jobs only recorded the final model. Imported results retain their reported outcomes. Saved benchmarks and recent observed throughput are separate measurements. Refreshing them does not run new benchmarks.
+
 ### Use multiple vendor logins in one project
 
 Open **Providers → Add account → Agent login** to register profiles for Google Antigravity, Gemini CLI, Kimi Code, DeepSeek CLI or any other built-in or custom ACP adapter. Check the active login in each client, especially if it uses an OS keyring. In **Swarm → Chat → New / Saved**, choose the account that will lead the conversation. See [project accounts and shared models](docs/project-accounts.md) for profile folders, MCP delegation and the optional Thisbe interface.

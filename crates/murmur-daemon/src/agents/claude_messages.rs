@@ -27,7 +27,7 @@ const OLD_SDK: &str = "To read this chat here, update the Claude Code adapter: n
 const NOT_OPEN: &str = "This chat is no longer open in this folder. Choose an open chat again.";
 const UNREADABLE: &str = "This chat can't be read here. Read it in Claude Code.";
 
-/// Prints where the chat belongs, and its newest messages, oldest first. Thinking, tools and their
+/// Prints where the chat belongs, and its newest messages, oldest first. Thinking, tool arguments and
 /// results are dropped here already. The sizes only keep the output small: [`messages`] decides.
 const SCRIPT: &str = r#"
 const [sdk, id, dir] = process.argv.slice(1);
@@ -40,9 +40,12 @@ for (let i = all.length - 1; i >= 0 && rows.length < 1024 && room > 0; i--) {
   const { type, session_id, message, origin, is_meta, isCompactSummary, parent_tool_use_id } = all[i];
   const content = typeof message?.content === "string" ? [{ type: "text", text: message.content }] : message?.content ?? [];
   const texts = content.filter((block) => block.type === "text").map((block) => String(block.text).slice(0, 20000));
-  if (texts.length === 0) continue;
-  room -= texts.join("").length;
-  rows.push({ type, id: session_id, origin: origin?.kind, hidden: !!(is_meta || isCompactSummary || parent_tool_use_id), texts });
+  const tools = type !== "assistant" ? [] : content
+    .filter(b => b.type === "tool_use" && !b.hidden && !b.private && typeof b.name === "string")
+    .slice(-64).map(b => b.name);
+  if (texts.length === 0 && tools.length === 0) continue;
+  room -= texts.join("").length + tools.join("").length;
+  rows.push({ type, id: session_id, origin: origin?.kind, hidden: !!(is_meta || isCompactSummary || parent_tool_use_id), texts, tools });
 }
 process.stdout.write(JSON.stringify({ id: info?.sessionId, cwd: info?.cwd, rows: rows.reverse() }));
 "#;
@@ -174,6 +177,13 @@ fn messages(output: &[u8], folder: &Path, id: &str) -> Result<Vec<Value>, String
         if !text.is_empty() {
             kept.push(json!({ "role": role, "text": text }));
         }
+        if role == "agent" {
+            for name in row["tools"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).filter_map(super::live::tool_name)
+            {
+                kept.push(json!({"role":"tool","text":name,"status":"called"}));
+            }
+        }
     }
     Ok(kept.split_off(kept.len().saturating_sub(MAX_MESSAGES)))
 }
@@ -214,6 +224,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().canonicalize().unwrap();
         (dir, folder)
+    }
+
+    #[test]
+    fn only_assistant_tool_names_are_kept() {
+        let (_dir, folder) = here();
+        let mut assistant = row("assistant", None, "");
+        assistant["tools"] = json!(["Read", "Bash private"]);
+        let mut user = row("user", Some("human"), "");
+        user["tools"] = json!(["ignore"]);
+        assert_eq!(messages(&answer(&folder, vec![assistant, user]), &folder, ID).unwrap(),
+            vec![json!({"role":"tool","text":"Read","status":"called"})]);
     }
 
     #[test]

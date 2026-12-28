@@ -91,6 +91,8 @@ struct SseStats {
     timings_prompt_n: Option<u32>,
     timings_draft_accept_pct: Option<f64>,
     done: bool,
+    finished: bool,
+    failed: bool,
 }
 
 fn process_sse_line(line_bytes: &[u8], start: Instant, stats: &mut SseStats) {
@@ -113,6 +115,15 @@ fn process_sse_line(line_bytes: &[u8], start: Instant, stats: &mut SseStats) {
         return;
     };
 
+    if !value["error"].is_null() || value["type"] == "error" {
+        stats.failed = true;
+        return;
+    }
+    match value["choices"][0]["finish_reason"].as_str() {
+        Some("error" | "content_filter" | "cancelled" | "canceled") => stats.failed = true,
+        Some("stop" | "length" | "tool_calls" | "function_call") => stats.finished = true,
+        _ => {}
+    }
     if let Some(usage) = value.get("usage") {
         if let Some(ct) = usage.get("completion_tokens").and_then(Value::as_u64) {
             stats.usage_completion_tokens = Some(ct.min(u32::MAX as u64) as u32);
@@ -184,6 +195,27 @@ fn process_sse_line(line_bytes: &[u8], start: Instant, stats: &mut SseStats) {
         }
         stats.delta_chunks = stats.delta_chunks.saturating_add(1);
     }
+}
+
+fn validate_stream(stats: &SseStats) -> Result<(), String> {
+    if stats.failed { return Err("The engine reported a benchmark error.".into()); }
+    if !stats.done && !stats.finished {
+        return Err("Benchmark stream ended without a completion marker.".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_and_failed_benchmarks_cannot_count_as_passes() {
+    let mut stats = SseStats::default();
+    let mut feed = |row: &[u8]| {
+        process_sse_line(row, Instant::now(), &mut stats);
+        validate_stream(&stats)
+    };
+    assert!(feed(br#"data: {"choices":[{"delta":{"content":"start"}}]}"#).is_err());
+    assert!(feed(br#"data: {"choices":[{"finish_reason":"length"}]}"#).is_ok());
+    assert!(feed(br#"data: {"error":{"message":"private"}}"#).is_err());
+    assert!(!feed(b"data: [DONE]").unwrap_err().contains("private"));
 }
 
 fn extract_delta_text(value: &Value) -> Option<&str> {
@@ -433,7 +465,7 @@ where
                 .strip_suffix(b"\r")
                 .unwrap_or(trimmed);
             process_sse_line(trimmed, start, &mut stats);
-            if stats.done {
+            if stats.failed || stats.done {
                 break;
             }
         }
@@ -443,7 +475,7 @@ where
             last_sample = Instant::now();
         }
 
-        if stats.done {
+        if stats.failed || stats.done {
             break;
         }
     }
@@ -456,6 +488,12 @@ where
     let elapsed_s = start.elapsed().as_secs_f64();
     hw.record(&hw_sampler());
 
+    validate_stream(&stats)?;
+    let mut tags = cfg.tags.clone();
+    if stats.timings_predicted_n.is_none() && stats.usage_completion_tokens.is_none() {
+        tags.push("CHUNK_COUNT".into());
+        if stats.timings_decode_tps.is_none() { tags.push("CHUNK_RATE".into()); }
+    }
     let total_tokens = stats
         .timings_predicted_n
         .or(stats.usage_completion_tokens)
@@ -530,7 +568,7 @@ where
         joules_per_tok,
         status: "PASSED".to_string(),
         error: String::new(),
-        tags: cfg.tags.clone(),
+        tags,
         last_tested: chrono::Local::now().to_rfc3339(),
     })
 }
