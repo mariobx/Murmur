@@ -3365,22 +3365,32 @@ struct TranslatedStreamState<S> {
     encoder: SseEncoder,
     pending_out: VecDeque<Bytes>,
     obs: BridgeObs,
+    /// The upstream said that its answer is over.
+    ended: bool,
+    /// Why the answer broke off. Passed on after everything that did arrive.
+    broken: Option<String>,
     finished: bool,
 }
 
 impl<S> TranslatedStreamState<S> {
+    fn process_line(&mut self) {
+        // Some OpenAI-compatible servers only send [DONE], without a finish reason.
+        self.ended |= self.upstream == UpstreamProtocol::OpenAi
+            && self.line_buf.strip_prefix(b"data:").is_some_and(|data| data.trim_ascii() == b"[DONE]");
+        if let Some(evs) = parse_upstream_sse_line(self.upstream, &self.line_buf) {
+            self.ended |= evs.iter().any(|ev| matches!(ev, NormalizedEvent::FinishReason(_)));
+            self.obs.tap_stream_events(&evs);
+            for ev in &evs {
+                self.pending_out.extend(self.encoder.encode_event(ev));
+            }
+        }
+        self.line_buf.clear();
+    }
+
     fn process_upstream_bytes(&mut self, chunk: &[u8]) {
         for &b in chunk {
             if b == b'\n' {
-                if let Some(evs) = parse_upstream_sse_line(self.upstream, &self.line_buf) {
-                    self.obs.tap_stream_events(&evs);
-                    for ev in &evs {
-                        for frame in self.encoder.encode_event(ev) {
-                            self.pending_out.push_back(frame);
-                        }
-                    }
-                }
-                self.line_buf.clear();
+                self.process_line();
             } else if b != b'\r' && self.line_buf.len() < MAX_SSE_LINE_BYTES {
                 self.line_buf.push(b);
             }
@@ -3388,16 +3398,9 @@ impl<S> TranslatedStreamState<S> {
     }
 
     fn handle_eof(&mut self) {
-        if !self.line_buf.is_empty() {
-            if let Some(evs) = parse_upstream_sse_line(self.upstream, &self.line_buf) {
-                self.obs.tap_stream_events(&evs);
-                for ev in &evs {
-                    for frame in self.encoder.encode_event(ev) {
-                        self.pending_out.push_back(frame);
-                    }
-                }
-            }
-            self.line_buf.clear();
+        self.process_line();
+        if !self.ended {
+            return self.handle_error("upstream answer broke off before it was finished".into());
         }
         for frame in self.encoder.finish_frames() {
             self.pending_out.push_back(frame);
@@ -3406,11 +3409,11 @@ impl<S> TranslatedStreamState<S> {
         self.finished = true;
     }
 
+    /// Ends the stream with an error, as the untranslated path does. An ending made up here would
+    /// make half an answer look finished.
     fn handle_error(&mut self, err_msg: String) {
-        self.obs.record_error(None, err_msg);
-        for frame in self.encoder.finish_frames() {
-            self.pending_out.push_back(frame);
-        }
+        self.obs.record_error(None, &err_msg);
+        self.broken = Some(err_msg);
         self.obs.finish_stream();
         self.finished = true;
     }
@@ -3559,7 +3562,10 @@ async fn execute_translated_bridge(
         if !is_upstream_sse {
             // Upstream responded with a full non-stream JSON payload even though client requested SSE;
             // translate cleanly into a complete valid SSE event sequence.
-            let body_bytes = upstream_resp.bytes().await.unwrap_or_default();
+            let body_bytes = match upstream_resp.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => return map_upstream_connect_error(err, target, inbound, &mut obs),
+            };
             let evs = parse_upstream_non_stream(upstream, &body_bytes);
             obs.tap_stream_events(&evs);
             for ev in &evs {
@@ -3600,6 +3606,8 @@ async fn execute_translated_bridge(
             encoder,
             pending_out,
             obs,
+            ended: false,
+            broken: None,
             finished: false,
         };
 
@@ -3609,12 +3617,15 @@ async fn execute_translated_bridge(
                     return Some((Ok::<Bytes, std::io::Error>(chunk), st));
                 }
                 if st.finished {
-                    return None;
+                    let reason = st.broken.take()?;
+                    return Some((Err(std::io::Error::other(reason)), st));
                 }
                 match st.inner.next().await {
                     Some(Ok(bytes)) => {
                         st.process_upstream_bytes(&bytes);
                     }
+                    // Nothing is missing if the connection fails after the end.
+                    Some(Err(_)) if st.ended => st.handle_eof(),
                     Some(Err(err)) => {
                         st.handle_error(err.without_url().to_string());
                     }
