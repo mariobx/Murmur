@@ -534,3 +534,41 @@ fn suppressed_or_invalid_questions_never_expose_titles_or_replies() {
     assert!(questions::pending(&turn).is_empty());
     assert!(lines(&json!({"data":[turn]})).is_empty());
 }
+
+#[tokio::test]
+async fn a_chat_that_cannot_be_checked_does_not_count_as_closed() {
+    // The first connection only shows that a server is running.
+    async fn check(fixture: &Fixture, cwd: &Path, id: &str, action: Action) -> Result<bool, String> {
+        let server = async {
+            drop(fixture.listener.accept().await.unwrap());
+            serve(&fixture.listener, cwd, action).await;
+        };
+        tokio::join!(is_open(&fixture.socket, &fixture.project, id), server).0
+    }
+    let fixture = Fixture::new();
+    let project = fixture.project.clone();
+    assert_eq!(check(&fixture, &project, "open", Action::Discover).await, Ok(true));
+    assert_eq!(check(&fixture, &project, "closed", Action::Discover).await, Ok(false));
+    let elsewhere = fixture.root.path().join("two/project");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    assert_eq!(check(&fixture, &elsewhere, "open", Action::Discover).await, Ok(false));
+
+    // It answers the connection, but not the question.
+    let hang_up = async {
+        for _ in 0..2 {
+            drop(fixture.listener.accept().await.unwrap());
+        }
+    };
+    let (open, ()) = tokio::join!(is_open(&fixture.socket, &project, "open"), hang_up);
+    assert!(open.unwrap_err().contains("was not continued"));
+    // It accepts nothing at all, so this ends with the time limit.
+    assert!(is_open(&fixture.socket, &project, "open").await.unwrap_err().contains("was not continued"));
+
+    // A server that has stopped leaves its file behind.
+    let Fixture { root: _root, socket, listener, .. } = fixture;
+    drop(listener);
+    assert!(socket.exists());
+    assert_eq!(is_open(&socket, &project, "open").await, Ok(false));
+    std::fs::remove_file(&socket).unwrap();
+    assert_eq!(is_open(&socket, &project, "open").await, Ok(false));
+}

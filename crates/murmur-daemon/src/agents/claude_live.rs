@@ -28,14 +28,21 @@ const STATUSES: [&str; 4] = ["unknown", "idle", "busy", "waiting"];
 /// `idle`, `busy`, `waiting` (for the user) or `unknown`. A chat that several processes have open
 /// is listed once, with its most urgent status.
 pub(crate) async fn discover(folder: &Path) -> Result<Vec<Value>, String> {
-    discover_for(folder, None).await
+    let claude = find_in_path("claude").ok_or("Claude Code is not installed")?;
+    discover_with(&claude, folder, LIMIT, None).await
 }
 
-pub(super) async fn discover_for(
-    folder: &Path, account: Option<&murmur_core::AgentAccount>,
-) -> Result<Vec<Value>, String> {
-    let claude = find_in_path("claude").ok_or("Claude Code is not installed")?;
-    discover_with(&claude, folder, LIMIT, account).await
+/// Whether this chat is open in Claude Code. An error means that it can't be known.
+pub(super) async fn is_open(
+    claude: Option<&Path>, folder: &Path, id: &str, account: Option<&murmur_core::AgentAccount>,
+) -> Result<bool, String> {
+    // Without Claude Code on this machine, nothing here can have the chat open.
+    let Some(claude) = claude else { return Ok(false) };
+    let chats = discover_with(claude, folder, LIMIT, account).await.map_err(|reason| {
+        format!("Murmur can't check whether this chat is open elsewhere, so it was not continued: {reason}. \
+            Try again, or continue it in Claude Code.")
+    })?;
+    Ok(chats.iter().any(|chat| chat["id"] == id))
 }
 
 async fn discover_with(
@@ -238,5 +245,32 @@ mod tests {
         let start = std::time::Instant::now();
         let slow = run("exec sleep 30".into(), Duration::from_millis(300)).await;
         assert!(slow.unwrap_err().contains("too long to list") && start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_chat_that_cannot_be_checked_does_not_count_as_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let open = async |script: String, id: &str| {
+            std::fs::write(&claude, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            loop {
+                let open = is_open(Some(&claude), dir.path(), id, None).await;
+                if !open.as_ref().is_err_and(|error| error.contains("busy")) {
+                    return open;
+                }
+            }
+        };
+        let list = json!([entry(dir.path(), ONE, "idle")]);
+        assert_eq!(open(format!("echo '{list}'"), ONE).await, Ok(true));
+        assert_eq!(open(format!("echo '{list}'"), TWO).await, Ok(false));
+        assert_eq!(open("echo '[]'".into(), ONE).await, Ok(false));
+        for script in ["exit 1", "echo private", "exec sleep 30"] {
+            let error = open(script.into(), ONE).await.unwrap_err();
+            assert!(error.contains("was not continued") && !error.contains("private"), "{error}");
+        }
+        assert_eq!(is_open(None, dir.path(), ONE, None).await, Ok(false), "not installed");
     }
 }
