@@ -1189,9 +1189,11 @@ pub(super) fn draw_center_core(
             (None, false, None) => None,
         };
 
+        let meta_badge = graph.presence.incoming(core_key)
+            .map(PeerCapacity::incoming_label).or(meta_badge);
         let peer_count = live.swarm_connected_peers.len();
         let sub_line = if let Some(capacity) = &peer {
-            capacity.label()
+            capacity.outgoing_label()
         } else if let Some(hero) = core_orch.hero_subtitle()
             && (is_active || state.mode == SwarmMode::Replay || core_orch.status_report.is_some())
         {
@@ -4274,7 +4276,10 @@ pub(super) fn build_swarm_hover_tooltip(
                 replay_playing,
             );
             let capacity = if let Some(peer) = &peer {
-                peer.label()
+                match graph.presence.incoming(core_key) {
+                    Some(access) => format!("{} · {}", PeerCapacity::incoming_label(access), peer.outgoing_label()),
+                    None => peer.outgoing_label(),
+                }
             } else {
                 let n = count_online_nodes(snapshot, connected);
                 format!("{n} node{} online", if n == 1 { "" } else { "s" })

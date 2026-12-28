@@ -183,6 +183,17 @@ pub struct LendingPeer {
     /// Last authenticated update, in Unix seconds.
     pub last_seen: u64,
     pub grants: Vec<LendingGrant>,
+    /// Project-approved offers in the opposite direction. Only on the owner's local endpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub borrowed: Vec<BorrowedModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BorrowedModel {
+    pub machine: String,
+    pub model: String,
+    pub project: String,
+    pub available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -845,6 +845,14 @@ impl PeerCapacity {
         self.0.map_or(0, |access| usize::from(access.nodes))
     }
 
+    pub(super) fn incoming_label(access: murmur_core::PeerAccess) -> String {
+        format!("In  {}", Self(Some(access)).label())
+    }
+
+    pub(super) fn outgoing_label(&self) -> String {
+        if self.0.is_some() { format!("Out  {}", self.label()) } else { self.label() }
+    }
+
     pub(super) fn label(&self) -> String {
         let Some(murmur_core::PeerAccess { nodes, models }) = self.0 else {
             return "Thisbe peer".into();

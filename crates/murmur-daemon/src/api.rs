@@ -869,7 +869,12 @@ async fn swarm_lending_handler(
         StatusCode::UNAUTHORIZED.into_response()
     } else {
         match crate::thisbe::lending().await {
-            Ok(snapshot) => Json(snapshot).into_response(),
+            Ok(mut snapshot) => {
+                if !snapshot.peers.is_empty() {
+                    crate::thisbe::include_offers(&mut snapshot, state.swarm_workspaces()).await;
+                }
+                Json(snapshot).into_response()
+            }
             Err(status) => status.into_response(),
         }
     };

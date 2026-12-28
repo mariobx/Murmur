@@ -25,6 +25,7 @@ pub(crate) const CHAT_FIELDS: &[&str] = &[
 pub(crate) struct PeerModel {
     pub id: String,
     pub person: String,
+    pub owner: Option<String>,
     pub model: String,
     pub project: String,
     pub auto: bool,
@@ -94,6 +95,7 @@ struct Listing {
 struct Peer {
     id: String,
     person: String,
+    owner: Option<String>,
     online: bool,
     models: Vec<Model>,
 }
@@ -130,6 +132,7 @@ fn listed(project: &str, listing: Listing) -> Vec<PeerModel> {
             out.push(PeerModel {
                 id: peer.id.clone(),
                 person: peer.person.clone(),
+                owner: peer.owner.clone(),
                 model: model.id,
                 project: model.project,
                 auto: model.automatic,
@@ -255,6 +258,46 @@ pub(crate) async fn lending() -> Result<LendingSnapshot, StatusCode> {
     lending_at(discovery_path().ok_or(StatusCode::SERVICE_UNAVAILABLE)?).await
 }
 
+/// Never use a display label to route a request. Older Thisbe versions label additional
+/// computers "Person (device)" and do not provide the owner's display name separately.
+fn add_offers(snapshot: &mut LendingSnapshot, offers: Vec<PeerModel>) {
+    for offer in offers {
+        let person = offer.person.as_str();
+        let owner = offer.owner.as_deref().unwrap_or_else(|| {
+            if snapshot.peers.iter().any(|p| p.person == person) {
+                return person;
+            }
+            person.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+                .filter(|(_, device)| !device.trim().is_empty())
+                .map_or(person, |(name, _)| name)
+        });
+        if let Some(peer) = snapshot.peers.iter_mut().find(|p| p.person == owner) {
+            peer.borrowed.push(murmur_core::swarm::BorrowedModel {
+                machine: offer.person,
+                model: offer.model,
+                project: offer.project,
+                available: offer.available,
+            });
+        }
+    }
+    for peer in &mut snapshot.peers {
+        peer.borrowed.sort();
+        peer.borrowed.dedup();
+    }
+}
+
+pub(crate) async fn include_offers(snapshot: &mut LendingSnapshot, folders: std::collections::BTreeSet<PathBuf>) {
+    use futures_util::{StreamExt, stream};
+    // Only query the existing project-scoped service. A slow or unknown project must
+    // never prevent a lending heartbeat or fall back to the entire local fleet.
+    let offers = stream::iter(folders)
+        .map(|folder| async move { models(&folder).await })
+        .buffer_unordered(4)
+        .take_until(tokio::time::sleep(Duration::from_millis(1400)))
+        .collect::<Vec<_>>().await;
+    add_offers(snapshot, offers.into_iter().flatten().collect());
+}
+
 async fn lending_at(path: PathBuf) -> Result<LendingSnapshot, StatusCode> {
     const FAILED: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
     let info = tokio::task::spawn_blocking(move || {
@@ -276,6 +319,7 @@ async fn lending_at(path: PathBuf) -> Result<LendingSnapshot, StatusCode> {
     // error text, or unrecognized fields.
     let mut snapshot: LendingSnapshot = json(response, 1024 * 1024).await.ok_or(FAILED)?;
     snapshot.peers.retain_mut(|peer| {
+        peer.borrowed.clear();
         peer.grants.retain(|grant| {
             label(&grant.project) && grant.project.chars().count() <= 40
                 && label(&grant.model) && grant.model.chars().count() <= 120
@@ -394,6 +438,31 @@ mod tests {
         assert_eq!(forwarded["frequency_penalty"], 0.7);
         assert_eq!(forwarded["presence_penalty"], 0.4);
         assert!(forwarded.get("extra").is_none());
+    }
+
+    #[test]
+    fn owner_display_groups_only_approved_machines_without_changing_routes() {
+        let mut snapshot: LendingSnapshot = serde_json::from_value(json!({"peers":[
+            {"person":"Alex", "connected_at":10, "last_seen":20, "grants":[]}
+        ]})).unwrap();
+        let peer = |person: &str| json!({
+            "id":"device", "person":person, "online":true,
+            "models":[{"project":"work","id":"a","available":true},
+                      {"project":"other","id":"b","available":true}]
+        });
+        let mut named = peer("Laptop");
+        named["owner"] = json!("Alex");
+        let mut unrelated = peer("Alex (wrong)");
+        unrelated["owner"] = json!("Another");
+        let input = json!({"peers":[named, unrelated, peer("Alex (desktop)"),
+            peer("Alexander (laptop)"), peer("Alex (desktop)")]});
+        let offers = listed("work", serde_json::from_value(input).unwrap());
+        assert_eq!(offers[0].route(), "thisbe/device/a");
+        add_offers(&mut snapshot, offers);
+        let rows = &snapshot.peers[0].borrowed;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].machine, "Alex (desktop)");
+        assert_eq!(rows[1].machine, "Laptop");
     }
 
     #[tokio::test]

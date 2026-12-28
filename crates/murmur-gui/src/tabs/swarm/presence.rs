@@ -159,6 +159,21 @@ impl Presence {
         self.interrupted || self.now.saturating_sub(peer.last_seen) >= RECONNECT_AFTER
     }
 
+    pub(super) fn incoming(&self, key: &str) -> Option<PeerAccess> {
+        let peer = self.peer(key)?;
+        if peer.borrowed.is_empty() || self.interrupted {
+            return None;
+        }
+        // A model offered in two projects on the same machine is still one endpoint.
+        let ready = peer.borrowed.iter().filter(|offer| offer.available);
+        let nodes = ready.clone().map(|o| &o.machine).collect::<HashSet<_>>();
+        let models = ready.map(|o| (&o.machine, &o.model)).collect::<HashSet<_>>();
+        Some(PeerAccess {
+            nodes: nodes.len().try_into().ok()?,
+            models: models.len().try_into().ok()?,
+        })
+    }
+
     pub(super) fn capacity(&self, key: &str) -> Option<PeerAccess> {
         let peer = self.peer(key)?;
         let models = peer
@@ -304,9 +319,41 @@ pub(super) fn draw_peer_access(
         } else {
             ui.styled_text("No recent requests", TextStyle::new(11.0), TEXT_SECONDARY);
         }
+        if !peer.borrowed.is_empty() {
+            ui.space(8.0);
+            ui.styled_text(
+                "SHARED WITH YOU",
+                TextStyle::new(9.5).weight(Weight::Semibold).mono(),
+                TEXT_MUTED,
+            );
+            let mut previous = "";
+            for offer in &peer.borrowed {
+                if previous != offer.machine {
+                    ui.space(6.0);
+                    ui.styled_text(
+                        &offer.machine,
+                        TextStyle::new(11.0).weight(Weight::Semibold).wrap(ui.available_width()),
+                        TEXT_PRIMARY,
+                    );
+                    previous = &offer.machine;
+                }
+                let (label, color) = if presence.interrupted {
+                    ("Last known", TEXT_MUTED)
+                } else if offer.available {
+                    ("Ready", SEMANTIC_TEAL)
+                } else {
+                    ("Unavailable", TEXT_MUTED)
+                };
+                ui.styled_text(
+                    &format!("{} · {} · {label}", offer.model, offer.project),
+                    TextStyle::new(10.5).wrap(ui.available_width()),
+                    color,
+                );
+            }
+        }
         ui.space(8.0);
         ui.styled_text(
-            "SHARED MODELS",
+            "YOU SHARE",
             TextStyle::new(9.5).weight(Weight::Semibold).mono(),
             TEXT_MUTED,
         );
@@ -378,6 +425,7 @@ mod tests {
                     connected_at: 800,
                     last_seen: 1000,
                     grants,
+                    borrowed: Vec::new(),
                 }],
             })),
             ..Default::default()
@@ -557,6 +605,32 @@ mod tests {
         Arc::make_mut(data.lending.as_mut().unwrap()).peers[0].last_seen = 1155;
         canvas.live_graph.sync_lending(&data, 1156);
         assert_eq!(status(&canvas.live_graph), "CONNECTED");
+    }
+
+    #[test]
+    fn two_way_counts_keep_machine_and_project_boundaries() {
+        let mut data = live(LendingState::Ready);
+        let peer = &mut Arc::make_mut(data.lending.as_mut().unwrap()).peers[0];
+        for (machine, model, project, available) in [
+            ("laptop", "a", "work", true), ("laptop", "b", "work", true),
+            ("laptop", "c", "work", true), ("laptop", "d", "work", true),
+            ("desktop", "a", "work", true), ("desktop", "a", "other", true),
+            ("offline", "e", "work", false),
+        ] {
+            peer.borrowed.push(murmur_core::swarm::BorrowedModel {
+                machine: machine.into(), model: model.into(), project: project.into(), available,
+            });
+        }
+        let mut canvas = SwarmCanvasState::default();
+        let graph = &mut canvas.live_graph;
+        graph.sync_lending(&data, 1000);
+        assert_eq!(graph.presence.incoming(KEY), Some(PeerAccess { nodes: 2, models: 5 }));
+        assert_eq!(graph.presence.capacity(KEY), Some(PeerAccess { nodes: 1, models: 2 }));
+        data.lending_interrupted = true;
+        graph.sync_lending(&data, 1001);
+        assert_eq!(graph.presence.incoming(KEY), None);
+        graph.sync_lending(&live(LendingState::Ready), 1002);
+        assert_eq!(graph.presence.incoming(KEY), None);
     }
 
     #[test]

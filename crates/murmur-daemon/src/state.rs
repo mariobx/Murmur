@@ -2459,6 +2459,17 @@ impl DaemonState {
         )
     }
 
+    /// Project folders only. Avoid copying the run history on every local sharing refresh.
+    pub(crate) fn swarm_workspaces(&self) -> std::collections::BTreeSet<std::path::PathBuf> {
+        let tracker = self.hive.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.orchestrators.values()
+            .chain(std::iter::once(&tracker.orchestrator))
+            .filter_map(|orch| orch.workspace_path.as_ref())
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .collect()
+    }
+
     /// Returns a snapshot of the orchestrator state and active/recent Swarm runs
     /// sorted by `started_at_ms` descending.
     pub fn swarm_snapshot(&self) -> SwarmSnapshotResponse {

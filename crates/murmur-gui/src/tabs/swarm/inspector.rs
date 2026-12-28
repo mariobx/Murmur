@@ -556,7 +556,7 @@ pub(super) fn draw_core_inspector_body(
         ui.spacing = 6.0;
         if let Some(capacity) = &peer {
             let color = if capacity.nodes() > 0 { DOT_OK } else { DOT_IDLE };
-            draw_rfc_pill(ui, &capacity.label(), Some(color), false);
+            draw_rfc_pill(ui, &capacity.outgoing_label(), Some(color), false);
             return;
         }
         let online_nodes = count_online_nodes(live.snapshot.as_ref(), live.connected);
