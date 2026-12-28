@@ -11,7 +11,7 @@ on:
       - 'Cargo.*'
       - '.github/workflows/desktop.yml'
   push:
-    branches: [main, 'codex/desktop-*']
+    branches: [main]
     tags: ['v[0-9]*']
 
 permissions:

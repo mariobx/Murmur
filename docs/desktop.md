@@ -53,4 +53,4 @@ CPack writes packages under `target/desktop/artifacts`. If Cargo uses a custom t
 
 The workflow installs or extracts the result into a path containing spaces. It checks the two versions, starts a temporary loopback daemon and calls it using the packaged CLI. These checks run without a graphical session. Before publishing, open the application on each platform, confirm that the wizard appears on a fresh profile and check a second launch with a pre-existing daemon.
 
-A push to main, a desktop branch build, a relevant pull request or a manual run builds test artifacts. Only a version tag matching the Cargo workspace version (for example `v0.1.0`) can create a draft GitHub release. All four builds must pass first. Review the packages and signing status before publishing.
+A push to main, a relevant pull request or a manual run builds test artifacts. Only a version tag matching the Cargo workspace version (for example `v0.1.0`) can create a draft GitHub release. All four builds must pass first. Review the packages and signing status before publishing.
