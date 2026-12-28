@@ -67,7 +67,7 @@ fn held(id: &str, home: &Path) -> Result<bool, String> {
     }
 }
 
-fn message(row: &Value) -> Option<Value> {
+fn message(row: &Value) -> Option<(&'static str, &str)> {
     let content = row["content"].as_str()?;
     let (role, text) = match (row["type"].as_str()?, row["source"].as_str()?) {
         ("USER_INPUT", "USER_EXPLICIT") => {
@@ -79,8 +79,7 @@ fn message(row: &Value) -> Option<Value> {
         ("PLANNER_RESPONSE", "MODEL") => ("agent", content),
         _ => return None,
     };
-    let text = text.trim();
-    (!text.is_empty()).then(|| json!({"role":role, "text":text.chars().take(8192).collect::<String>()}))
+    Some((role, text.trim()))
 }
 
 fn recent(mut file: File) -> std::io::Result<Vec<Value>> {
@@ -93,25 +92,26 @@ fn recent(mut file: File) -> std::io::Result<Vec<Value>> {
     let mut rows = tail.split(|&b| b == b'\n');
     if start != 0 { rows.next(); }
     rows.next_back(); // The final write may still be in progress.
-    let mut lines = Vec::new();
+    let mut lines = super::live::RecentLines::default();
     for raw in rows.rev() {
         let Ok(row) = serde_json::from_slice::<Value>(raw) else { continue };
         if row["status"] != "DONE" || row["hidden"] == true || row["private"] == true { continue; }
-        if row["type"] == "PLANNER_RESPONSE" && row["source"] == "MODEL" {
+        if lines.wants_tools() && row["type"] == "PLANNER_RESPONSE" && row["source"] == "MODEL" {
             // DONE refers to planning the call, not the tool's outcome.
             for call in row["tool_calls"].as_array().into_iter().flatten().rev() {
                 if call["hidden"] == true || call["private"] == true { continue; }
                 if let Some(name) = call["name"].as_str().and_then(super::live::tool_name) {
-                    lines.push(json!({"role":"tool","text":name,"status":"called"}));
-                    if lines.len() == 64 { break; }
+                    lines.tool(json!({"role":"tool","text":name,"status":"called"}));
+                    if !lines.wants_tools() { break; }
                 }
             }
         }
-        if lines.len() < 64 && let Some(line) = message(&row) { lines.push(line); }
-        if lines.len() == 64 { break; }
+        if lines.wants_messages() && let Some((role, text)) = message(&row) {
+            lines.message(role, text);
+        }
+        if lines.full() { break; }
     }
-    lines.reverse();
-    Ok(lines)
+    Ok(lines.finish())
 }
 
 struct Listing {
@@ -223,6 +223,24 @@ mod tests {
             json!({"role":"tool","text":"view_file","status":"called"}),
             json!({"role":"tool","text":"run_command","status":"called"})
         ]);
+    }
+
+    #[test]
+    fn latest_tool_calls_leave_room_for_their_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let tools: Vec<_> = (0..70).map(|n| json!({"name":format!("tool{n}"), "args":"secret"})).collect();
+        let row = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "content":"starting","tool_calls":tools});
+        let reply = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"finished"});
+        fs::write(&path, format!("{row}\n{reply}\n")).unwrap();
+        let lines = recent(File::open(path).unwrap()).unwrap();
+        assert_eq!(lines.len(), 66);
+        assert_eq!(lines[0]["text"], "starting");
+        assert_eq!(lines[1]["text"], "tool6");
+        assert_eq!(lines[64]["text"], "tool69");
+        assert_eq!(lines[65]["text"], "finished");
+        assert!(!json!(lines).to_string().contains("secret"));
     }
 
     #[test]

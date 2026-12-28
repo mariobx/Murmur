@@ -15,6 +15,40 @@ pub(super) fn tool_name(name: &str) -> Option<&str> {
         c.is_ascii_alphanumeric() || b"._:/-".contains(&c))).then_some(name)
 }
 
+/// Visit visible transcript entries newest first. Keep independent budgets so a
+/// burst of tool calls cannot displace the conversation (or vice versa).
+#[derive(Default)]
+pub(super) struct RecentLines {
+    rows: Vec<Value>,
+    messages: usize,
+    tools: usize,
+}
+
+impl RecentLines {
+    pub(super) fn wants_messages(&self) -> bool { self.messages < 64 }
+    pub(super) fn wants_tools(&self) -> bool { self.tools < 64 }
+    pub(super) fn full(&self) -> bool { !self.wants_messages() && !self.wants_tools() }
+
+    pub(super) fn message(&mut self, role: &str, text: &str) {
+        if self.wants_messages() && !text.is_empty() {
+            self.rows.push(json!({"role":role,"text":text.chars().take(8192).collect::<String>()}));
+            self.messages += 1;
+        }
+    }
+
+    pub(super) fn tool(&mut self, line: Value) {
+        if self.wants_tools() {
+            self.rows.push(line);
+            self.tools += 1;
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Vec<Value> {
+        self.rows.reverse();
+        self.rows
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Delivery {
@@ -293,43 +327,54 @@ mod codex {
     }
 
     fn lines(turns: &Value) -> Vec<Value> {
-        fn push(lines: &mut Vec<Value>, role: &str, text: &str) {
-            if lines.len() < 64 && !text.is_empty() {
-                lines.push(json!({"role":role,"text":text.chars().take(8192).collect::<String>()}));
-            }
-        }
-
-        let mut lines = Vec::new();
+        let mut lines = RecentLines::default();
         for turn in turns["data"].as_array().into_iter().flatten() {
             let Some(items) = turn["items"].as_array() else { continue };
-            let questions = questions::collect(turn);
+            let questions = lines.wants_messages().then(|| questions::collect(turn));
             for (i, item) in items.iter().enumerate().rev() {
                 if !visible(item) || questions::is_question(item) { continue; }
                 match item["type"].as_str() {
-                    Some("userMessage") => {
+                    Some("userMessage") if lines.wants_messages() => {
                         let text = user_text(&item["content"]);
                         if !questions::tagged(&text) {
-                            push(&mut lines, "user", &text);
-                        } else if let Some(replies) = questions.answered.get(&i) {
+                            lines.message("user", &text);
+                        } else if let Some(replies) = questions.as_ref().and_then(|q| q.answered.get(&i)) {
                             for reply in replies.iter().rev() {
-                                push(&mut lines, "user", &reply.answer);
-                                push(&mut lines, "agent", &reply.question);
+                                lines.message("user", &reply.answer);
+                                lines.message("agent", &reply.question);
                             }
                         }
                     }
-                    Some("agentMessage") => push(&mut lines, "agent", item["text"].as_str().unwrap_or_default()),
-                    _ => {
+                    Some("agentMessage") => lines.message("agent", item["text"].as_str().unwrap_or_default()),
+                    _ if lines.wants_tools() => {
                         if let Some(line) = tool_line(item, turn["status"] == "inProgress") {
-                            lines.push(line);
+                            lines.tool(line);
                         }
                     }
+                    _ => {}
                 }
-                if lines.len() >= 64 { break; }
+                if lines.full() { break; }
             }
-            if lines.len() >= 64 { break; }
+            if lines.full() { break; }
         }
-        lines.reverse();
-        lines
+        lines.finish()
+    }
+
+    #[test]
+    fn tool_bursts_preserve_recent_chat_across_turns() {
+        let old: Vec<_> = (0..70).map(|n| json!({"type":"agentMessage","text":n.to_string()})).collect();
+        let mut current: Vec<_> = (0..70).map(|n|
+            json!({"type":"dynamicToolCall","tool":format!("tool{n}"),"arguments":"secret"})
+        ).collect();
+        current.push(json!({"type":"userMessage","content":[{"type":"text","text":"continue"}]}));
+        let rows = lines(&json!({"data":[{"items":current},{"items":old}]}));
+        assert_eq!(rows.len(), 128);
+        assert_eq!(rows[0]["text"], "7");
+        assert_eq!(rows[62]["text"], "69");
+        assert_eq!(rows[63]["text"], "tool6");
+        assert_eq!(rows[126]["text"], "tool69");
+        assert_eq!(rows[127]["text"], "continue");
+        assert!(!json!(rows).to_string().contains("secret"));
     }
 
     #[test]

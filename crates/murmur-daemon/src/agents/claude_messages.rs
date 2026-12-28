@@ -17,8 +17,6 @@ use crate::cli_bridge::find_in_path;
 
 const LIMIT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT: u64 = 8 * 1024 * 1024;
-const MAX_MESSAGES: usize = 64;
-const MAX_CHARS: usize = 8192;
 /// The first version known to say who wrote each message. Older ones may leave that out.
 const MIN_SDK: [u64; 3] = [0, 3, 355];
 
@@ -36,22 +34,27 @@ const info = await getSessionInfo(id, { dir });
 const all = info ? await getSessionMessages(id, { dir }) : [];
 const rows = [];
 let room = 2000000;
+// Tool-only rows must not exhaust the SDK output budget before we reach chat text.
+let toolRoom = 64;
 for (let i = all.length - 1; i >= 0 && rows.length < 1024 && room > 0; i--) {
   const { type, session_id, message, origin, is_meta, isCompactSummary, parent_tool_use_id } = all[i];
   const content = typeof message?.content === "string" ? [{ type: "text", text: message.content }] : message?.content ?? [];
   const texts = content.filter((block) => block.type === "text").map((block) => String(block.text).slice(0, 20000));
-  const tools = type !== "assistant" ? [] : content
-    .filter(b => b.type === "tool_use" && !b.hidden && !b.private && typeof b.name === "string")
-    .slice(-64).map(b => b.name);
+  const hidden = !!(is_meta || isCompactSummary || parent_tool_use_id);
+  const tools = hidden || type !== "assistant" || !toolRoom ? [] : content
+    .filter(b => b.type === "tool_use" && !b.hidden && !b.private && typeof b.name === "string"
+      && b.name.length > 0 && b.name.length <= 96 && !/[^a-zA-Z0-9_.:\/-]/.test(b.name))
+    .slice(-toolRoom).map(b => b.name);
   if (texts.length === 0 && tools.length === 0) continue;
-  room -= texts.join("").length + tools.join("").length;
-  rows.push({ type, id: session_id, origin: origin?.kind, hidden: !!(is_meta || isCompactSummary || parent_tool_use_id), texts, tools });
+  toolRoom -= tools.length;
+  room -= texts.join("").length;
+  rows.push({ type, id: session_id, origin: origin?.kind, hidden, texts, tools });
 }
 process.stdout.write(JSON.stringify({ id: info?.sessionId, cwd: info?.cwd, rows: rows.reverse() }));
 "#;
 
 /// Reads the newest messages of a chat that is open in exactly this folder, oldest first, as
-/// `{role, text}`. `role` is `user` or `agent`.
+/// user and agent text plus public tool names.
 ///
 /// `user` is only what the person typed. Everything Claude Code or another program added is left
 /// out, and so is a message whose writer is unknown.
@@ -155,8 +158,9 @@ fn messages(output: &[u8], folder: &Path, id: &str) -> Result<Vec<Value>, String
     if answer["id"] != id || here.as_deref() != Some(folder) {
         return Err(UNREADABLE.into());
     }
-    let mut kept = Vec::new();
-    for row in answer["rows"].as_array().ok_or(UNREADABLE)? {
+    let mut kept = super::live::RecentLines::default();
+    // Validate the whole response, even after filling both display budgets.
+    for row in answer["rows"].as_array().ok_or(UNREADABLE)?.iter().rev() {
         if row["id"] != id {
             return Err(UNREADABLE.into());
         }
@@ -166,26 +170,23 @@ fn messages(output: &[u8], folder: &Path, id: &str) -> Result<Vec<Value>, String
             (Some("assistant"), _) => "agent",
             _ => continue,
         };
-        let texts = row["texts"]
-            .as_array()
-            .ok_or(UNREADABLE)?
-            .iter()
-            .filter_map(Value::as_str);
-        let texts = texts.filter(|text| role == "agent" || !is_added(text));
-        let text = texts.collect::<Vec<_>>().join("\n\n");
-        let text: String = text.trim().chars().take(MAX_CHARS).collect();
-        if !text.is_empty() {
-            kept.push(json!({ "role": role, "text": text }));
-        }
-        if role == "agent" {
-            for name in row["tools"].as_array().into_iter().flatten()
+        let texts = row["texts"].as_array().ok_or(UNREADABLE)?;
+        if role == "agent" && kept.wants_tools() {
+            for name in row["tools"].as_array().into_iter().flatten().rev()
                 .filter_map(Value::as_str).filter_map(super::live::tool_name)
             {
-                kept.push(json!({"role":"tool","text":name,"status":"called"}));
+                kept.tool(json!({"role":"tool","text":name,"status":"called"}));
+                if !kept.wants_tools() { break; }
             }
         }
+        if kept.wants_messages() {
+            let texts = texts.iter().filter_map(Value::as_str)
+                .filter(|text| role == "agent" || !is_added(text));
+            let text = texts.collect::<Vec<_>>().join("\n\n");
+            kept.message(role, text.trim());
+        }
     }
-    Ok(kept.split_off(kept.len().saturating_sub(MAX_MESSAGES)))
+    Ok(kept.finish())
 }
 
 /// Whether Claude Code added this text to what the person typed, such as a command's output.
@@ -208,6 +209,8 @@ fn is_added(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    const MAX_MESSAGES: usize = 64;
+    const MAX_CHARS: usize = 8192;
     const ID: &str = "11111111-1111-4111-8111-111111111111";
 
     fn row(kind: &str, origin: Option<&str>, text: &str) -> Value {
@@ -284,6 +287,24 @@ mod tests {
             messages(&answer(&folder, rows), &folder, ID).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn text_and_tools_have_separate_limits_and_still_validate_older_rows() {
+        let (_dir, folder) = here();
+        let mut rows: Vec<_> = (0..70).map(|n| {
+            let mut assistant = row("assistant", None, &format!("answer{n}"));
+            assistant["tools"] = json!([format!("tool{n}")]);
+            assistant
+        }).collect();
+        let lines = messages(&answer(&folder, rows.clone()), &folder, ID).unwrap();
+        assert_eq!(lines.len(), 128);
+        for (n, pair) in lines.chunks_exact(2).enumerate() {
+            assert_eq!(pair[0]["text"], format!("answer{}", n + 6));
+            assert_eq!(pair[1]["text"], format!("tool{}", n + 6));
+        }
+        rows[0]["id"] = json!("foreign");
+        assert_eq!(messages(&answer(&folder, rows), &folder, ID).unwrap_err(), UNREADABLE);
     }
 
     #[test]
@@ -389,6 +410,21 @@ mod tests {
             json!({ "role": "agent", "text": "answer" }),
         ];
         assert_eq!(messages(&output, &folder, ID).unwrap(), expected);
+
+        let burst = run(r#"
+            return [
+              { type: "user", session_id, origin: { kind: "human" }, message: { content: "start" } },
+              ...Array.from({length: 1100}, (_, n) => ({
+                type: "assistant", session_id,
+                message: { content: [{ type: "tool_use", name: "tool" + n, input: "HIDDEN" }] }
+              }))
+            ];"#, LIMIT).await.unwrap();
+        let lines = messages(&burst, &folder, ID).unwrap();
+        assert_eq!(lines.len(), 65);
+        assert_eq!(lines[0]["text"], "start");
+        assert_eq!(lines[1]["text"], "tool1036");
+        assert_eq!(lines[64]["text"], "tool1099");
+        assert!(!String::from_utf8_lossy(&burst).contains("HIDDEN"));
 
         let huge = r#"return Array(5000).fill({ type: "assistant", session_id, message: { content: "x".repeat(30000) } });"#;
         assert!(run(huge, LIMIT).await.unwrap().len() < 3_000_000);

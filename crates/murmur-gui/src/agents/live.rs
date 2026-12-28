@@ -278,10 +278,19 @@ fn chat_lines(reply: &serde_json::Value) -> Vec<Arc<ChatLine>> {
         .get("lines")
         .and_then(|v| v.as_array())
         .map(|arr| {
-            arr.iter()
-                .enumerate().filter_map(|(index, line)| {
+            let mut tools = MAX_TOOLS;
+            let mut messages = 64;
+            arr.iter().enumerate().rev()
+                .filter_map(|(index, line)| {
                     let role = line.get("role")?.as_str()?;
                     let text = line.get("text")?.as_str()?;
+                    let remaining = match role {
+                        "tool" => &mut tools,
+                        "user" | "agent" => &mut messages,
+                        _ => return None,
+                    };
+                    if *remaining == 0 { return None; }
+                    *remaining -= 1;
                     let cl = match role {
                         "user" => ChatLine::You(text.to_string()),
                         "agent" => ChatLine::Agent(text.to_string()),
@@ -294,10 +303,11 @@ fn chat_lines(reply: &serde_json::Value) -> Vec<Arc<ChatLine>> {
                     };
                     Some(Arc::new(cl))
                 })
-                .take(64)
+                .take(64 + MAX_TOOLS)
                 .collect()
         })
         .unwrap_or_default();
+    lines.reverse();
     lines.extend(reply["pending"].as_array().into_iter().flatten()
         .filter_map(Value::as_str).filter(|text| !text.trim().is_empty())
         .take(64).map(|text| Arc::new(ChatLine::Queued(text.into()))));
@@ -308,6 +318,18 @@ fn chat_lines(reply: &serde_json::Value) -> Vec<Arc<ChatLine>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn attached_chat_retains_text_and_newest_tools_independently() {
+        let mut lines = vec![json!({"role":"user","text":"first"})];
+        lines.extend((0..100).map(|i| json!({"role":"tool","text":i.to_string()})));
+        lines.push(json!({"role":"agent","text":"last"}));
+        let out = chat_lines(&json!({"lines":lines}));
+        assert_eq!(out.len(), MAX_TOOLS + 2);
+        assert_eq!(*out[0], ChatLine::You("first".into()));
+        assert!(matches!(&*out[MAX_TOOLS], ChatLine::Tool { title, .. } if title == "99"));
+        assert_eq!(*out[MAX_TOOLS+1], ChatLine::Agent("last".into()));
+    }
 
     #[test]
     fn maps_known_roles_and_skips_bad() {

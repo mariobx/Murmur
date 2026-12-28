@@ -26,6 +26,7 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// Collects what arrives in quick succession, such as the words of a reply.
 const GATHER: Duration = Duration::from_millis(50);
 const MAX_LINES: usize = 300;
+const MAX_TOOLS: usize = 64;
 /// A reply longer than this continues in a new line of the chat at the next line break.
 const LONG_LINE: usize = 4000;
 
@@ -405,12 +406,20 @@ impl AgentView {
         if page.ended || self.ended {
             self.end();
         }
-        if self.chat.len() > MAX_LINES {
-            // What still needs an answer stays.
-            let old = self.chat.drain(..self.chat.len() - MAX_LINES);
-            let open: Vec<_> = old.filter(|line| line.is_open()).collect();
-            self.chat.splice(..0, open);
-            self.cut = true;
+        // The tool drawer and transcript have independent retention limits.
+        if self.chat.len() > MAX_TOOLS {
+            let tools = self.chat.iter().filter(|line| line.is_tool()).count();
+            let open = self.chat.iter().filter(|line| line.is_open()).count();
+            let mut drop_messages = (self.chat.len() - tools - open).saturating_sub(MAX_LINES);
+            let mut drop_tools = tools.saturating_sub(MAX_TOOLS);
+            self.cut |= drop_messages > 0;
+            self.chat.retain(|line| {
+                if line.is_open() { return true; }
+                let excess = if line.is_tool() { &mut drop_tools } else { &mut drop_messages };
+                if *excess == 0 { return true; }
+                *excess -= 1;
+                false
+            });
         }
     }
 
@@ -565,6 +574,10 @@ impl AgentView {
 }
 
 impl ChatLine {
+    pub fn is_tool(&self) -> bool {
+        matches!(self, Self::Tool { .. })
+    }
+
     /// Whether it still needs an answer.
     pub fn is_open(&self) -> bool {
         matches!(self, Self::Asks { outcome: None, .. })
@@ -1205,6 +1218,22 @@ mod tests {
         let mut agents = AgentsState::default();
         agents.update_list(1, serde_json::from_value(listed).unwrap());
         assert_eq!(agents.agents[0].allowed, [(4, Allowance::Edits)]);
+    }
+
+    #[test]
+    fn tool_bursts_do_not_expire_messages_or_duplicate_status_updates() {
+        let mut events = vec![json!({"type":"user","data":"original"})];
+        events.extend((0..MAX_LINES).map(|i| json!({"type":"tool","data":{
+            "toolCallId":i.to_string(),"title":"read","status":"in_progress"
+        }})));
+        events.push(json!({"type":"tool","data":{
+            "toolCallId":(MAX_LINES - 2).to_string(),"status":"failed"
+        }}));
+        let agent = after(json!(events));
+        assert!(!agent.cut);
+        assert_eq!(*agent.chat[0], ChatLine::You("original".into()));
+        assert_eq!(agent.chat.len(), MAX_TOOLS + 1);
+        assert!(matches!(&*agent.chat[MAX_TOOLS-1], ChatLine::Tool { status, .. } if status == "failed"));
     }
 
     #[test]

@@ -63,6 +63,7 @@ pub(super) struct ChatState {
     pub(super) answers: AnswerState,
     /// The request that was last scrolled to.
     seen_request: Option<u64>,
+    tools_open: bool,
     /// The list of what is allowed is open, and its height.
     allowed_open: bool,
     allowed_h: f32,
@@ -110,6 +111,7 @@ impl ChatState {
         self.answers.reset_chat();
         self.seen_request = None;
         self.allowed_open = false;
+        self.tools_open = false;
     }
 
     fn finish_submission(&mut self, id: String, submitted: String, accepted: bool) {
@@ -727,14 +729,11 @@ fn activity(agent: &AgentView, connected: bool) -> Option<&'static str> {
     })
 }
 
-fn draw_activity(ui: &mut Ui, vendor: &str, label: &str) {
+fn draw_dots(ui: &mut Ui, vendor: &str, row: Rect) {
     let (brand, _) = infer_orchestrator_brand(vendor);
     let colors = brand_ink::active_palette(brand, SwarmPhase::Streaming, false)
         .unwrap_or([SEMANTIC_TEAL; 4]);
-    let row = ui.allocate(vec2(ui.available_width(), 22.0));
-    if !row.intersects(&ui.clip) { return; }
     let time = ui.ctx.time as f32;
-    let text = ui.layout_text(label, &small(11.5));
     let motion = !ui.ctx.theme.reduce_motion;
     if motion { ui.ctx.request_repaint_after(std::time::Duration::from_millis(40)); }
     let mut p = ui.painter();
@@ -745,14 +744,88 @@ fn draw_activity(ui: &mut Ui, vendor: &str, label: &str) {
         p.fill(Rect::from_center_size(at, Vec2::splat(4.5 + pulse)), Corner::Capsule,
             hue.alpha(0.48 + pulse * 0.52));
     }
-    p.text(vec2(row.min.x + 36.0, row.center().y - text.size.y * 0.5), &text, TEXT_SECONDARY);
 }
 
-/// Only fold completed, adjacent activity. An approval, answer or failure
-/// always has its own visible row. The last live calls stay expanded.
-fn foldable(lines: &[std::sync::Arc<ChatLine>]) -> bool {
-    lines.len() >= 3 && lines.iter().all(|line| matches!(&**line,
-        ChatLine::Tool { status, .. } if matches!(status.as_str(), "completed" | "called")))
+const ACTIVITY_H: f32 = 26.0;
+const TOOL_SCROLL: &str = "swarm_chat_tools";
+
+/// A parallel call can still be running after a newer one finishes. Never
+/// carry an unfinished status forward from a previous user turn.
+fn tool_summary(agent: &AgentView, activity: Option<&str>) -> (String, Color) {
+    let mut latest = None;
+    let mut running = None;
+    let mut pending = None;
+    for line in agent.chat.iter().rev() {
+        match &**line {
+            ChatLine::You(_) => break,
+            ChatLine::Tool { title, status, .. } => {
+                latest.get_or_insert((title, status.as_str()));
+                if status == "in_progress" {
+                    running = Some(title);
+                    break;
+                }
+                if status == "pending" { pending.get_or_insert(title); }
+            }
+            _ => {}
+        }
+    }
+    let compact = |title: &str| truncate_chars(title, 120).split_whitespace().collect::<Vec<_>>().join(" ");
+    if agent.working && !agent.sending && activity.is_some() {
+        if let Some(title) = running { return (format!("Running · {}", compact(title)), SEMANTIC_TEAL); }
+        if let Some(title) = pending { return (format!("Pending · {}", compact(title)), DOT_IDLE); }
+    }
+    if let Some((title, status)) = latest {
+        let (label, color) = match status {
+            "failed" => ("Failed", DOT_BAD),
+            "completed" => ("Done", DOT_OK),
+            "cancelled" => ("Cancelled", TEXT_MUTED),
+            _ => ("Last call", TEXT_SECONDARY),
+        };
+        if let Some(label @ ("Thinking" | "Sending")) = activity {
+            return (label.to_owned(), TEXT_SECONDARY);
+        }
+        return (format!("{label} · {}", compact(title)), color);
+    }
+    (activity.unwrap_or("Recent tools").to_owned(), TEXT_SECONDARY)
+}
+
+/// Keep a single slot outside the transcript so even the first call, a
+/// multiline command or the end of a turn cannot change its scroll extent.
+fn draw_activity(ui: &mut Ui, agent: &AgentView, activity: Option<&str>, count: usize, open: &mut bool) {
+    let row = ui.allocate(vec2(ui.available_width(), ACTIVITY_H));
+    if !row.intersects(&ui.clip) || (activity.is_none() && count == 0) { return; }
+    let mut clip = row.intersect(ui.clip);
+    if count > 0 {
+        let button = ui.interact(ui.make_id(("tool_summary", &agent.id)), row, Sense::Click);
+        if button.clicked {
+            *open = !*open;
+            set_scroll_offset(ui, TOOL_SCROLL, Vec2::ZERO);
+            ui.ctx.request_repaint();
+        }
+        if button.hovered { ui.ctx.cursor = Cursor::Pointer; }
+        let failed = agent.chat.iter().filter(|line| matches!(&***line,
+            ChatLine::Tool { status, .. } if status == "failed")).count();
+        let mut calls = if count == 1 { "1 call".into() } else { format!("{count} calls") };
+        if failed > 0 { calls.push_str(&format!(" · {failed} failed")); }
+        let badge = ui.layout_text(&calls, &small(10.5));
+        let right = row.max.x - 22.0 - badge.size.x;
+        let ink = if failed > 0 { DOT_BAD } else { TEXT_SECONDARY };
+        let mut p = ui.painter();
+        p.fill(row, Corner::Radius(7.0), if button.hovered { BG_ACTIVE } else { BG_SURFACE });
+        p.text(vec2(right, row.center().y - badge.size.y * 0.5), &badge, ink);
+        p.icon(vec2(row.max.x - 11.0, row.center().y), 13.0,
+            if *open { Icon::ChevronUp } else { Icon::ChevronDown }, ink);
+        clip.max.x = clip.max.x.min(right - 8.0);
+    }
+    let x = if activity.is_some() {
+        draw_dots(ui, &agent.node, row);
+        row.min.x + 36.0
+    } else { row.min.x + 8.0 };
+    if x >= clip.max.x { return; }
+    let (label, color) = tool_summary(agent, activity);
+    let text = ui.layout_text(&label, &small(11.5));
+    let mut p = ui.ctx.painter(ui.layer, clip);
+    p.text(vec2(x, row.center().y - text.size.y * 0.5), &text, color);
 }
 
 fn draw_conversation(
@@ -765,7 +838,14 @@ fn draw_conversation(
     let activity = activity(agent, connected);
     chat.answers.note_open(agent, ui.ctx.time);
     let mut request_top = None;
-    let height = (ui.available_height() - chat.composer_h).max(80.0);
+    let tools = agent.chat.iter().filter(|line| line.is_tool());
+    let count = tools.clone().count();
+    if count == 0 { chat.tools_open = false; }
+    let available = ui.available_height() - chat.composer_h - ACTIVITY_H - ui.spacing;
+    let history_h = if chat.tools_open {
+        (available * 0.3).min(160.0).min(available - 80.0 - ui.spacing)
+    } else { 0.0 };
+    let height = if history_h > 0.0 { available - history_h - ui.spacing } else { available.max(80.0) };
     if !chat.scrolled_up {
         set_scroll_offset(ui, SCROLL, vec2(0.0, chat.scroll_end));
     }
@@ -782,36 +862,14 @@ fn draw_conversation(
             if activity.is_none() && agent.chat.is_empty() && agent.pending_questions.is_empty() {
                 ui.styled_text("Send a message to begin.", small(11.5), TEXT_MUTED);
             }
-            let mut groups = agent.chat.chunk_by(|left, right| {
-                matches!(&**left, ChatLine::Tool { .. }) && matches!(&**right, ChatLine::Tool { .. })
-            }).peekable();
-            while let Some(group) = groups.next() {
-                let live_tail = agent.working && groups.peek().is_none();
-                if !live_tail && foldable(group) && let ChatLine::Tool { id, .. } = &*group[0] {
-                    let key = ui.make_id(("tools", &agent.id, id));
-                    ui.scope_id(key, |ui| {
-                        ui.collapsing(&format!("{} tool calls", group.len()), |ui| {
-                            for line in group {
-                                draw_line(ui, line);
-                                ui.space(5.0);
-                            }
-                        });
-                    });
-                    ui.space(8.0);
-                    continue;
+            for line in agent.chat.iter().filter(|line| !line.is_tool()) {
+                if let ChatLine::Asks { id, request, outcome: None, .. } = &**line {
+                    request_top = request_top.or(Some((*id, ui.next_pos().y - start.y)));
+                    draw_request(ui, agent, *id, request, &mut chat.answers, command);
+                } else {
+                    draw_line(ui, line);
                 }
-                for line in group {
-                    if let ChatLine::Asks { id, request, outcome: None, .. } = &**line {
-                        request_top = request_top.or(Some((*id, ui.next_pos().y - start.y)));
-                        draw_request(ui, agent, *id, request, &mut chat.answers, command);
-                    } else {
-                        draw_line(ui, line);
-                    }
-                    ui.space(if matches!(&**line, ChatLine::Tool { .. }) { 6.0 } else { 12.0 });
-                }
-            }
-            if request_top.is_none() && let Some(label) = activity {
-                draw_activity(ui, &agent.node, label);
+                ui.space(12.0);
             }
             // Background agents can be waiting before this chat's event page arrives.
             for (id, request) in &agent.pending_questions {
@@ -846,6 +904,16 @@ fn draw_conversation(
             chat.scrolled_up = true;
             ui.ctx.request_repaint();
         }
+    }
+    let activity = activity.filter(|_| request_top.is_none());
+    draw_activity(ui, agent, activity, count, &mut chat.tools_open);
+    if history_h > 0.0 {
+        ScrollArea::new().id(TOOL_SCROLL).height(history_h).show(ui, |ui| {
+            for line in tools.rev() {
+                draw_line(ui, line);
+                ui.space(5.0);
+            }
+        });
     }
 }
 
@@ -1090,18 +1158,22 @@ mod tests {
     }
 
     #[test]
-    fn tool_groups_preserve_answers_errors_and_pending_activity() {
-        let tool = |status: &str| Arc::new(ChatLine::Tool { id:"a".into(), title:"Read".into(), status:status.into() });
-        let mut rows = vec![tool("completed"), tool("called")];
-        assert!(!foldable(&rows));
-        rows.push(tool("completed"));
-        assert!(foldable(&rows));
-        for status in ["failed", "cancelled", "in_progress", "pending"] {
-            rows[1] = tool(status);
-            assert!(!foldable(&rows));
-        }
-        rows[1] = Arc::new(ChatLine::Agent("answer".into()));
-        assert!(!foldable(&rows));
+    fn tool_line_tracks_parallel_calls_and_resets_at_a_new_turn() {
+        let mut agent = AgentView { working: true, ..Default::default() };
+        let tool = |title: &str, status: &str| Arc::new(ChatLine::Tool {
+            id: title.into(), title: title.into(), status: status.into(),
+        });
+        let label = |agent: &AgentView| tool_summary(agent, activity(agent, true)).0;
+        agent.chat.push(tool("Read\n  文本", "in_progress"));
+        agent.chat.push(tool("Write", "in_progress"));
+        assert_eq!(label(&agent), "Running · Write");
+        agent.chat[1] = tool("Write", "failed");
+        assert_eq!(label(&agent), "Running · Read 文本");
+        assert_eq!(tool_summary(&agent, None).0, "Failed · Write");
+        agent.chat[0] = tool("Read", "completed");
+        assert_eq!(label(&agent), "Failed · Write");
+        agent.chat.push(Arc::new(ChatLine::You("next".into())));
+        assert_eq!(label(&agent), "Working");
     }
 
     #[test]
@@ -1304,6 +1376,52 @@ mod tests {
             }
         }
         assert_eq!(started, [true, false]);
+    }
+
+    #[test]
+    fn a_burst_of_tools_leaves_the_transcript_in_place_until_history_is_opened() {
+        let mut screen = Screen::new();
+        screen.add_agent("a", "site");
+        screen.live.agents.started = Some("a".into());
+        let agent = &mut screen.live.agents.agents[0];
+        agent.working = true;
+        for i in 0..16 {
+            agent.chat.push(Arc::new(ChatLine::You(format!("message {i}"))));
+        }
+        screen.wait();
+        let end = screen.state.chat.scroll_end;
+        assert!(end > 100.0);
+        let append = |screen: &mut Screen, i: usize| {
+            screen.live.agents.agents[0].chat.push(Arc::new(ChatLine::Tool {
+                id: i.to_string(), title: format!("Read {i}\n{}", "long title ".repeat(20)),
+                status: if i == 1 { "failed" } else { "in_progress" }.into(),
+            }));
+        };
+        append(&mut screen, 0);
+        screen.wait();
+        assert_eq!(screen.state.chat.scroll_end, end);
+        assert!(!screen.state.chat.scrolled_up);
+        screen.frame(&[Event::PointerMoved(vec2(1050.0, 400.0))]);
+        screen.frame(&[Event::Scroll(vec2(0.0, 300.0))]);
+        screen.wait();
+        assert!(screen.state.chat.scrolled_up);
+        for i in 1..64 { append(&mut screen, i); }
+        screen.live.agents.agents[0].working = false;
+        screen.wait();
+        assert_eq!(screen.state.chat.scroll_end, end);
+        assert!(screen.state.chat.scrolled_up);
+        assert!(!screen.state.chat.tools_open);
+        // The summary opens a bounded, independently scrollable list.
+        for y in (540..690).step_by(12) {
+            screen.click(1050.0, y as f32);
+            if screen.state.chat.tools_open { break; }
+        }
+        assert!(screen.state.chat.tools_open);
+        screen.wait();
+        let expanded = screen.state.chat.scroll_end - end;
+        assert!(expanded > 0.0 && expanded < 180.0);
+        screen.state.chat.show_agent(Some("other".into()));
+        assert!(!screen.state.chat.tools_open);
     }
 
     #[test]
