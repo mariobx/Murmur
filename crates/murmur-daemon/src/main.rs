@@ -146,10 +146,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
     #[cfg(unix)]
     let terminate = async {
         if let Ok(mut sig) =
@@ -161,11 +157,25 @@ async fn shutdown_signal() {
         }
     };
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let terminate = async {
+        use tokio::signal::windows;
+        // GUI launches can have no attached console. Registration failures
+        // must not turn into an immediate shutdown.
+        tokio::select! {
+            Some(()) = async { windows::ctrl_break().ok()?.recv().await } => {}
+            Some(()) = async { windows::ctrl_close().ok()?.recv().await } => {}
+            Some(()) = async { windows::ctrl_logoff().ok()?.recv().await } => {}
+            Some(()) = async { windows::ctrl_shutdown().ok()?.recv().await } => {}
+            else => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(any(unix, windows)))]
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        () = ctrl_c => {}
+        Ok(()) = tokio::signal::ctrl_c() => {}
         () = terminate => {}
     }
 }

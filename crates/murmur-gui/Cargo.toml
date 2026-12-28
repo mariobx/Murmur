@@ -20,6 +20,12 @@ path = "src/lib.rs"
 name = "murmur"
 path = "src/main.rs"
 
+# Start menu shortcut. The ordinary murmur binary keeps its console for CLI users.
+[[bin]]
+name = "murmur-desktop"
+path = "src/windows_launcher.rs"
+required-features = ["windows-launcher"]
+
 # Browser build of the same app. Build it with scripts/build-web.sh.
 [[bin]]
 name = "murmur-web"
@@ -28,6 +34,7 @@ required-features = ["web"]
 
 [features]
 web = []
+windows-launcher = []
 
 [dependencies]
 murmur-core.workspace = true

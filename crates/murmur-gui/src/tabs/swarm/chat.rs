@@ -428,26 +428,12 @@ fn pick_folder(initial: &str) -> Option<String> {
         }
         None
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     {
-        let script = format!(
-            "POSIX path of (choose folder default location POSIX file \"{}\")",
-            start.replace('"', "\\\"")
-        );
-        let output = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (!picked.is_empty()).then_some(picked)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = start;
-        None
+        rfd::FileDialog::new()
+            .set_directory(start)
+            .pick_folder()
+            .map(|path| path.to_string_lossy().into_owned())
     }
 }
 

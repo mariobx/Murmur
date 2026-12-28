@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
+#[cfg(windows)]
+mod windows_process;
+
 use std::fs::OpenOptions;
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -27,20 +30,42 @@ fn is_local_daemon_listening(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(140)).is_ok()
 }
 
-fn find_murmurd_binary() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(if cfg!(windows) {
-            "murmurd.exe"
-        } else {
-            "murmurd"
-        });
-        if sibling.is_file() {
-            return sibling;
+fn daemon_binary(exe: Option<&Path>) -> PathBuf {
+    let name = if cfg!(windows) { "murmurd.exe" } else { "murmurd" };
+    // The packaged executables live together, including under Contents/MacOS.
+    // Keep PATH fallback for users who installed the daemon separately.
+    exe.and_then(Path::parent)
+        .map(|dir| dir.join(name))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_daemon_path(
+    inherited: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Result<std::ffi::OsString, std::env::JoinPathsError> {
+    // Finder launches do not run the user's shell startup files. Extend only
+    // the child PATH so that installed adapters and their interpreters resolve.
+    let mut dirs: Vec<_> = inherited
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    let mut append = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    for path in ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/opt/homebrew/bin", "/usr/local/bin"] {
+        append(path.into());
+    }
+    if let Some(home) = home.filter(|dir| dir.is_absolute()) {
+        for path in [".local/bin", ".cargo/bin", ".npm-global/bin"] {
+            append(home.join(path));
         }
     }
-    PathBuf::from("murmurd")
+    std::env::join_paths(dirs)
 }
 
 /// Returns `true` on Linux when systemd user service `murmurd.service` is active or starting.
@@ -86,7 +111,7 @@ fn ensure_local_daemon(cfg: &AppConfig) -> AutoDaemonGuard {
         return AutoDaemonGuard(None);
     }
 
-    let bin = find_murmurd_binary();
+    let bin = daemon_binary(std::env::current_exe().ok().as_deref());
     let log_dir = cfg
         .storage
         .db_path
@@ -109,7 +134,17 @@ fn ensure_local_daemon(cfg: &AppConfig) -> AutoDaemonGuard {
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
 
-    match Command::new(&bin)
+    let mut command = Command::new(&bin);
+    #[cfg(windows)]
+    windows_process::hide_console(&mut command);
+    #[cfg(target_os = "macos")]
+    if let Ok(path) = macos_daemon_path(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref().map(Path::new),
+    ) {
+        command.env("PATH", path);
+    }
+    match command
         .stdin(Stdio::null())
         .stdout(stdout_cfg)
         .stderr(stderr_cfg)
@@ -144,6 +179,10 @@ fn ensure_local_daemon(cfg: &AppConfig) -> AutoDaemonGuard {
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
+    if matches!(args.as_slice(), [_, arg] if arg == "--version" || arg == "-V") {
+        println!("murmur {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if let Some(cli_result) = parse_cli(&args[1..]) {
         let cli_args = cli_result?;
         let default_url = AppConfig::load_or_default(None)
@@ -227,4 +266,39 @@ fn main() -> Result<(), String> {
     };
 
     run(options, app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packaged_daemon_resolves_beside_executable_with_spaces() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Test install/Murmur.app/Contents/MacOS");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(format!("murmur{}", std::env::consts::EXE_SUFFIX));
+        let name = format!("murmurd{}", std::env::consts::EXE_SUFFIX);
+        let sibling = dir.join(&name);
+        assert_eq!(daemon_binary(None), PathBuf::from(&name));
+        assert_eq!(daemon_binary(Some(&exe)), PathBuf::from(&name));
+        std::fs::write(&sibling, b"fixture").unwrap();
+        assert_eq!(daemon_binary(Some(&exe)), sibling);
+    }
+
+    #[test]
+    fn finder_path_preserves_user_precedence_and_adds_cli_locations_once() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("Demo User");
+        let first = home.join("tools");
+        let brew = Path::new("/opt/homebrew/bin");
+        let inherited = std::env::join_paths([first.as_path(), brew]).unwrap();
+        let path = macos_daemon_path(Some(&inherited), Some(&home)).unwrap();
+        let dirs: Vec<_> = std::env::split_paths(&path).collect();
+        assert_eq!(dirs[0], first);
+        assert_eq!(dirs.iter().filter(|dir| dir.as_path() == brew).count(), 1);
+        assert!(dirs.contains(&home.join(".cargo/bin")));
+        let fallback = macos_daemon_path(None, None).unwrap();
+        assert!(std::env::split_paths(&fallback).any(|dir| dir == Path::new("/usr/local/bin")));
+    }
 }

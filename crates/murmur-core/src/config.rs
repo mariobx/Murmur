@@ -563,7 +563,10 @@ impl AppConfig {
 
     pub fn effective_wake_lock_mode(&self, is_laptop: bool) -> WakeLockMode {
         self.wake_lock.unwrap_or({
-            if is_laptop {
+            // The current backend uses Linux systemd-logind.
+            if !cfg!(target_os = "linux") {
+                WakeLockMode::Off
+            } else if is_laptop {
                 WakeLockMode::OnInference
             } else {
                 WakeLockMode::Always
@@ -833,13 +836,18 @@ mod tests {
     }
 
     #[test]
-    fn wake_lock_defaults_depend_on_laptop_flag() {
+    fn wake_lock_defaults_depend_on_platform_and_laptop_flag() {
         let mut cfg = AppConfig::default();
-        assert_eq!(
-            cfg.effective_wake_lock_mode(true),
-            WakeLockMode::OnInference
-        );
-        assert_eq!(cfg.effective_wake_lock_mode(false), WakeLockMode::Always);
+        if cfg!(target_os = "linux") {
+            assert_eq!(cfg.effective_wake_lock_mode(true), WakeLockMode::OnInference);
+            assert_eq!(cfg.effective_wake_lock_mode(false), WakeLockMode::Always);
+        } else {
+            assert_eq!(cfg.effective_wake_lock_mode(true), WakeLockMode::Off);
+            assert_eq!(cfg.effective_wake_lock_mode(false), WakeLockMode::Off);
+        }
+
+        cfg.wake_lock = Some(WakeLockMode::Always);
+        assert_eq!(cfg.effective_wake_lock_mode(true), WakeLockMode::Always);
 
         cfg.wake_lock = Some(WakeLockMode::Off);
         assert_eq!(cfg.effective_wake_lock_mode(true), WakeLockMode::Off);

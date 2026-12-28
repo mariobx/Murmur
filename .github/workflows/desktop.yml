@@ -1,0 +1,131 @@
+name: Desktop packages
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'packaging/**'
+      - 'assets/**'
+      - 'contrib/murmur.desktop'
+      - 'Cargo.*'
+      - '.github/workflows/desktop.yml'
+  push:
+    branches: [main, 'codex/desktop-*']
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: Linux-x86_64
+          - os: windows-2025
+            name: Windows-x86_64
+          - os: macos-15
+            name: macOS-arm64
+          - os: macos-15-intel
+            name: macOS-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    name: Package ${{ matrix.name }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install native Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev dpkg-dev
+      - name: Install NSIS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nsis --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
+      - name: Build and test the launcher
+        run: |
+          rustup toolchain install stable --profile minimal
+          flags=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            flags+=(--features murmur-gui/windows-launcher --bin murmur-desktop)
+          fi
+          cargo +stable build --release --locked --bin murmur --bin murmurd "${flags[@]}"
+          cargo +stable test --release --locked -p murmur-gui --bin murmur
+          cargo +stable test --release --locked -p murmur-daemon --bin murmurd
+      - name: Package binaries
+        run: |
+          cmake -G Ninja -S packaging -B target/desktop
+          cpack --config target/desktop/CPackConfig.cmake -C Release
+      - name: Check Linux archive and Debian package
+        if: runner.os == 'Linux'
+        run: bash packaging/check-linux.sh
+      - name: Check mounted macOS disk image
+        if: runner.os == 'macOS'
+        run: bash packaging/check-macos.sh
+      - name: Check installed Windows application
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/check-windows.ps1
+      - name: Verify artifact names and write checksums
+        env:
+          PLATFORM: ${{ matrix.name }}
+        run: |
+          cd target/desktop/artifacts
+          python - <<'PY'
+          import hashlib, os, pathlib
+          files = [p for p in pathlib.Path('.').iterdir() if p.is_file()]
+          expected = {'Linux': ['.deb', '.tar.gz'], 'Windows': ['.exe'], 'macOS': ['.dmg']}
+          platform = os.environ['PLATFORM']
+          extensions = expected[os.environ['RUNNER_OS']]
+          if len(files) != len(extensions) or not all(any(p.name.endswith('-' + platform + ext) for p in files) for ext in extensions):
+              raise SystemExit(f'Unexpected artifacts: {files}')
+          for p in files:
+              if os.environ['GITHUB_REF_TYPE'] == 'tag' and not p.name.startswith('Murmur-' + os.environ['GITHUB_REF_NAME'][1:] + '-'):
+                  raise SystemExit('Tag must match the Cargo workspace version')
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              pathlib.Path(p.name + '.sha256').write_text(f'{digest}  {p.name}\n', encoding='utf-8')
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Murmur-${{ matrix.name }}
+          path: |
+            target/desktop/artifacts/Murmur-*
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: Murmur-*
+          path: packages
+          merge-multiple: true
+      - name: Verify downloads
+        working-directory: packages
+        run: sha256sum --check *.sha256
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
+        with:
+          draft: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: packages/Murmur-*

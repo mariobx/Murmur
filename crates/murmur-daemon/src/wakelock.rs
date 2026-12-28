@@ -9,9 +9,12 @@ use std::time::{Duration, Instant};
 use murmur_core::{WakeLockMode, WakeLockStatus};
 use tokio::sync::Mutex;
 
+#[cfg(target_os = "linux")]
 const INHIBITOR_WHAT: &str = "sleep:idle:handle-lid-switch";
 const INHIBITOR_WHO: &str = "Murmur";
+#[cfg(target_os = "linux")]
 const INHIBITOR_WHY: &str = "Active Local Neural Inference & Router";
+#[cfg(target_os = "linux")]
 const INHIBITOR_MODE: &str = "block";
 const RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -22,6 +25,7 @@ trait InhibitorBackend: Send + Sync {
     fn acquire(&self) -> BoxFuture<'_, Result<InhibitorToken, String>>;
 }
 
+#[cfg(target_os = "linux")]
 #[zbus::proxy(
     interface = "org.freedesktop.login1.Manager",
     default_service = "org.freedesktop.login1",
@@ -37,10 +41,12 @@ trait Login1Manager {
     ) -> zbus::Result<zbus::OwnedFd>;
 }
 
+#[cfg(target_os = "linux")]
 struct Login1Backend {
     connection: Mutex<Option<zbus::Connection>>,
 }
 
+#[cfg(target_os = "linux")]
 impl Login1Backend {
     fn new() -> Self {
         Self {
@@ -81,9 +87,20 @@ impl Login1Backend {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl InhibitorBackend for Login1Backend {
     fn acquire(&self) -> BoxFuture<'_, Result<InhibitorToken, String>> {
         Box::pin(self.acquire_inner())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct UnsupportedBackend;
+
+#[cfg(not(target_os = "linux"))]
+impl InhibitorBackend for UnsupportedBackend {
+    fn acquire(&self) -> BoxFuture<'_, Result<InhibitorToken, String>> {
+        Box::pin(async { Err("Wake locks currently require Linux with systemd-logind.".into()) })
     }
 }
 
@@ -139,7 +156,7 @@ impl Inner {
                         who = INHIBITOR_WHO,
                         mode = %state.mode,
                         error = %err,
-                        "failed to acquire systemd-logind wake-lock"
+                        "failed to acquire wake-lock"
                     );
                     state.last_error = Some(err);
                 }
@@ -201,7 +218,11 @@ pub struct WakeLockManager {
 
 impl WakeLockManager {
     pub fn new(mode: WakeLockMode) -> Self {
-        Self::with_backend(mode, Arc::new(Login1Backend::new()))
+        #[cfg(target_os = "linux")]
+        let backend = Login1Backend::new();
+        #[cfg(not(target_os = "linux"))]
+        let backend = UnsupportedBackend;
+        Self::with_backend(mode, Arc::new(backend))
     }
 
     fn with_backend(mode: WakeLockMode, backend: Arc<dyn InhibitorBackend>) -> Self {
@@ -275,6 +296,19 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     use super::*;
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn unsupported_wake_locks_are_never_reported_as_active() {
+        let manager = WakeLockManager::new(WakeLockMode::Off);
+        assert!(manager.status().await.error.is_none());
+        manager.set_mode(WakeLockMode::Always).await;
+        let status = manager.status().await;
+        assert!(!status.active);
+        assert!(status.error.unwrap().contains("Linux"));
+        manager.set_mode(WakeLockMode::Off).await;
+        assert!(manager.status().await.error.is_none());
+    }
 
     struct MockToken {
         held: Arc<AtomicUsize>,
