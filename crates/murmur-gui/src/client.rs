@@ -9,7 +9,8 @@ use futures_util::StreamExt;
 use murmur_core::{
     AutoConfigureRequest, AutoConfigureResponse, BackendKind, BenchmarkRecord,
     BenchmarkRunRequest, BenchmarkRunResponse, BenchmarksResponse, CodingEvalSummary,
-    CodingEvalsResponse, ColabConnectRequest, ColabConnectResponse, DashboardSnapshot,
+    CodingEvalsResponse, ColabConnectRequest, ColabConnectResponse, ColabLaunchRequest,
+    ColabLaunchResponse, ColabStopRequest, ColabStopResponse, DashboardSnapshot,
     GoogleCloudStatusResponse, GoogleLoginResponse,
     HarnessConnectRequest, HarnessConnectResponse, HarnessStatus, HistoryBucket, HistoryResponse,
     LlmSpanSummary, LocalEngineStatus, ModelActionRequest, ModelActionResponse,
@@ -343,6 +344,15 @@ pub enum ClientCommand {
     TriggerGoogleLogin,
     ConnectColab {
         input: String,
+    },
+    LaunchColabGpu {
+        gpu: String,
+        model: String,
+        engine: String,
+        tunnel: String,
+    },
+    StopColabGpu {
+        session: Option<String>,
     },
     FetchHarnesses,
     ConnectHarness(HarnessConnectRequest),
@@ -952,6 +962,82 @@ async fn connect_colab_task(
             Err(_) => "Updated Colab GPU endpoint".to_string(),
         },
         Err(_) => "Daemon offline while connecting Colab GPU".to_string(),
+    };
+
+    let _ = fetch_providers_and_onboarding_inner(&http, &base_url, &state).await;
+    if let Ok(mut g) = state.lock() {
+        g.colab_connecting = false;
+        g.google_login_msg = Some(msg.clone());
+        g.status_toast = Some(msg);
+    }
+    wake_ui(&waker);
+}
+
+async fn launch_colab_gpu_task(
+    http: reqwest::Client,
+    base_url: String,
+    req: ColabLaunchRequest,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    if let Ok(mut g) = state.lock() {
+        g.colab_connecting = true;
+        g.google_login_msg = Some(format!(
+            "Provisioning headless Colab GPU ({} · {} via {})...",
+            req.gpu, req.model, req.tunnel
+        ));
+    }
+    wake_ui(&waker);
+
+    let msg = match http
+        .post(format!("{base_url}/api/v1/google/colab/launch"))
+        .timeout(Duration::from_secs(20))
+        .json(&req)
+        .send()
+        .await
+    {
+        Ok(resp) => match resp.json::<ColabLaunchResponse>().await {
+            Ok(r) => r.message,
+            Err(_) => "Started headless Colab GPU launch".to_string(),
+        },
+        Err(_) => "Daemon offline while launching Colab GPU".to_string(),
+    };
+
+    let _ = fetch_providers_and_onboarding_inner(&http, &base_url, &state).await;
+    if let Ok(mut g) = state.lock() {
+        g.colab_connecting = false;
+        g.google_login_msg = Some(msg.clone());
+        g.status_toast = Some(msg);
+    }
+    wake_ui(&waker);
+}
+
+async fn stop_colab_gpu_task(
+    http: reqwest::Client,
+    base_url: String,
+    session: Option<String>,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    if let Ok(mut g) = state.lock() {
+        g.colab_connecting = true;
+        g.google_login_msg = Some("Stopping headless Colab GPU session...".to_string());
+    }
+    wake_ui(&waker);
+
+    let req = ColabStopRequest { session };
+    let msg = match http
+        .post(format!("{base_url}/api/v1/google/colab/stop"))
+        .timeout(Duration::from_secs(35))
+        .json(&req)
+        .send()
+        .await
+    {
+        Ok(resp) => match resp.json::<ColabStopResponse>().await {
+            Ok(r) => r.message,
+            Err(_) => "Stopped Colab GPU session".to_string(),
+        },
+        Err(_) => "Daemon offline while stopping Colab GPU".to_string(),
     };
 
     let _ = fetch_providers_and_onboarding_inner(&http, &base_url, &state).await;
@@ -3020,6 +3106,37 @@ async fn worker_loop(
                                         Arc::clone(&waker),
                                     ));
                                 }
+                                Some(ClientCommand::LaunchColabGpu {
+                                    gpu,
+                                    model,
+                                    engine,
+                                    tunnel,
+                                }) => {
+                                    platform::spawn(launch_colab_gpu_task(
+                                        http.clone(),
+                                        base_url.clone(),
+                                        ColabLaunchRequest {
+                                            gpu,
+                                            model,
+                                            engine,
+                                            tunnel,
+                                            session: None,
+                                            node_name: None,
+                                            high_mem: false,
+                                        },
+                                        Arc::clone(&state),
+                                        Arc::clone(&waker),
+                                    ));
+                                }
+                                Some(ClientCommand::StopColabGpu { session }) => {
+                                    platform::spawn(stop_colab_gpu_task(
+                                        http.clone(),
+                                        base_url.clone(),
+                                        session,
+                                        Arc::clone(&state),
+                                        Arc::clone(&waker),
+                                    ));
+                                }
                                 Some(ClientCommand::FetchHarnesses) => {
                                     let h = http.clone();
                                     let b = base_url.clone();
@@ -3237,6 +3354,8 @@ async fn worker_loop(
                     | Some(ClientCommand::FetchGoogleStatus)
                     | Some(ClientCommand::TriggerGoogleLogin)
                     | Some(ClientCommand::ConnectColab { .. })
+                    | Some(ClientCommand::LaunchColabGpu { .. })
+                    | Some(ClientCommand::StopColabGpu { .. })
                     | Some(ClientCommand::FetchHarnesses)
                     | Some(ClientCommand::ConnectHarness(_))
                     | Some(ClientCommand::FetchSubscriptions)

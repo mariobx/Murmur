@@ -551,6 +551,23 @@ fn draw_engine_card(ui: &mut Ui, brands: &BrandTextureAtlas, eng: &LocalEngineSt
     });
 }
 
+const COLAB_GPU_CHOICES: [&str; 6] = ["auto", "A100", "L4", "T4", "G4", "H100"];
+const COLAB_TUNNEL_CHOICES: [&str; 2] = ["ssh", "cloudflared"];
+const COLAB_FALLBACK_PRESETS: [(&str, &str); 12] = [
+    ("auto", "Auto (Best for GPU)"),
+    ("qwen4-agentic387", "Qwen4-35B-Agentic387"),
+    ("gemma4-26b", "gemma-4-26B-A4B-it"),
+    ("qwen3.8-27b-coder390", "Qwen3.8-27B-Coder390"),
+    ("muse-coder393", "Muse-30B-Coder393"),
+    ("agent-venus-35b", "Agent-Venus-35BA3B"),
+    ("qwen3.8-flash-coder", "Qwen3.8-Flash-Coder"),
+    ("qwen4-opencode", "Qwen4-35B-opencode Q8"),
+    ("ornith-35b", "Ornith-1.5-35B-A3B"),
+    ("gemma4-12b-agentic", "gemma-4-12B-agentic (T4)"),
+    ("qwen3.5-9b", "Qwen3.5-9B (T4)"),
+    ("ornith-9b", "Ornith-1.5-9B (T4)"),
+];
+
 fn default_google_status() -> GoogleCloudStatusResponse {
     GoogleCloudStatusResponse {
         gcloud_installed: false,
@@ -565,6 +582,9 @@ fn default_google_status() -> GoogleCloudStatusResponse {
         colab_local_online: false,
         colab_connected_url: None,
         colab_models: Vec::new(),
+        colab_cli_installed: false,
+        colab_cli_sessions: Vec::new(),
+        colab_presets: Vec::new(),
         ai_studio_key_set: false,
         ai_studio_key_url: "https://aistudio.google.com/apikey".to_string(),
         gcloud_install_url: "https://cloud.google.com/sdk/docs/install".to_string(),
@@ -854,8 +874,140 @@ pub(crate) fn draw_google_colab_companion_card(
         }
 
         ui.space(5.0);
+
+        // Row 2.5: Headless 1-Click Colab GPU Launcher (google-colab-cli + native SSH forward)
+        let gpu_idx_id = ui.make_id("colab_headless_gpu_idx");
+        let preset_idx_id = ui.make_id("colab_headless_preset_idx");
+        let tunnel_idx_id = ui.make_id("colab_headless_tunnel_idx");
+        let mut gpu_idx: usize = ui.ctx.get(gpu_idx_id);
+        let mut preset_idx: usize = ui.ctx.get(preset_idx_id);
+        let mut tunnel_idx: usize = ui.ctx.get(tunnel_idx_id);
+        gpu_idx %= COLAB_GPU_CHOICES.len();
+        tunnel_idx %= COLAB_TUNNEL_CHOICES.len();
+        let preset_count = if gs.colab_presets.is_empty() {
+            COLAB_FALLBACK_PRESETS.len()
+        } else {
+            gs.colab_presets.len()
+        };
+        preset_idx %= preset_count;
+        let (preset_id, preset_label): (String, String) = if let Some(p) = gs.colab_presets.get(preset_idx) {
+            (p.id.clone(), p.label.clone())
+        } else {
+            let (id, lbl) = COLAB_FALLBACK_PRESETS[preset_idx];
+            (id.to_string(), lbl.to_string())
+        };
+        let selected_gpu = COLAB_GPU_CHOICES[gpu_idx];
+        let selected_tunnel = COLAB_TUNNEL_CHOICES[tunnel_idx];
+
+        let cli_badge = if gs.colab_cli_installed {
+            if gs.colab_cli_sessions.is_empty() {
+                "colab CLI ✓".to_string()
+            } else {
+                format!("colab CLI · {}", gs.colab_cli_sessions.len())
+            }
+        } else {
+            "colab CLI missing".to_string()
+        };
+        let wrap_row25 = avail_w < 645.0;
+        let draw_row25_pickers = |ui: &mut Ui, gpu_idx: &mut usize, preset_idx: &mut usize| {
+            let gpu_lbl = format!("GPU: {}", selected_gpu.to_ascii_uppercase());
+            if wizard_button(ui, &gpu_lbl, Some(SEMANTIC_AMBER), 82.0, true, false) {
+                *gpu_idx = (*gpu_idx + 1) % COLAB_GPU_CHOICES.len();
+            }
+            let model_lbl = format!("Model: {}", truncate_chars(&preset_label, 19));
+            if wizard_button(ui, &model_lbl, Some(SEMANTIC_PURPLE), 178.0, true, false) {
+                *preset_idx = (*preset_idx + 1) % preset_count;
+            }
+        };
+        let draw_row25_actions = |ui: &mut Ui,
+                                  tunnel_idx: &mut usize,
+                                  pending_cmds: &mut Vec<ClientCommand>| {
+            let tun_lbl = if selected_tunnel == "ssh" {
+                "Tunnel: SSH"
+            } else {
+                "Tunnel: CF"
+            };
+            if wizard_button(ui, tun_lbl, Some(SEMANTIC_TEAL), 86.0, true, false) {
+                *tunnel_idx = (*tunnel_idx + 1) % COLAB_TUNNEL_CHOICES.len();
+            }
+            if gs.colab_cli_installed {
+                if wizard_button(
+                    ui,
+                    if live.colab_connecting { "Launching..." } else { "Launch GPU" },
+                    Some(DOT_OK),
+                    92.0,
+                    !live.colab_connecting,
+                    !gs.colab_local_online,
+                ) {
+                    pending_cmds.push(ClientCommand::LaunchColabGpu {
+                        gpu: selected_gpu.to_string(),
+                        model: preset_id.clone(),
+                        engine: "auto".to_string(),
+                        tunnel: selected_tunnel.to_string(),
+                    });
+                }
+                if wizard_button(
+                    ui,
+                    "Stop GPU",
+                    Some(DOT_WARN),
+                    72.0,
+                    !live.colab_connecting,
+                    false,
+                ) {
+                    pending_cmds.push(ClientCommand::StopColabGpu { session: None });
+                }
+            } else if wizard_button(
+                ui,
+                "Copy CLI Install",
+                Some(Color::hex(0x4E8CFF)),
+                114.0,
+                true,
+                false,
+            ) {
+                ui.ctx.copy_text("uv tool install google-colab-cli".to_string());
+                ui.ctx.toast(
+                    Some(Icon::Check),
+                    "Copied: uv tool install google-colab-cli",
+                );
+            }
+        };
+
+        if wrap_row25 {
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
+                draw_rfc_pill(
+                    ui,
+                    &cli_badge,
+                    Some(if gs.colab_cli_installed { DOT_OK } else { DOT_IDLE }),
+                    gs.colab_cli_installed,
+                );
+                draw_row25_pickers(ui, &mut gpu_idx, &mut preset_idx);
+            });
+            ui.space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
+                draw_row25_actions(ui, &mut tunnel_idx, pending_cmds);
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
+                draw_rfc_pill(
+                    ui,
+                    &cli_badge,
+                    Some(if gs.colab_cli_installed { DOT_OK } else { DOT_IDLE }),
+                    gs.colab_cli_installed,
+                );
+                draw_row25_pickers(ui, &mut gpu_idx, &mut preset_idx);
+                draw_row25_actions(ui, &mut tunnel_idx, pending_cmds);
+            });
+        }
+        ui.ctx.set(gpu_idx_id, gpu_idx);
+        ui.ctx.set(preset_idx_id, preset_idx);
+        ui.ctx.set(tunnel_idx_id, tunnel_idx);
+
+        ui.space(4.0);
         ui.styled_text(
-            "In Colab: Runtime -> Run all, copy the murmur-colab:// link from Cell 3, then click Paste & Connect.",
+            "Headless: click Launch GPU (uses google-colab-cli + direct SSH tunnel, zero browser). Or use Open in Colab -> Run all -> Paste & Connect.",
             TextStyle::new(10.0),
             TEXT_MUTED,
         );

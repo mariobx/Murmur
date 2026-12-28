@@ -5228,6 +5228,53 @@ async fn google_colab_one_paste_connect_saves_secret_probes_and_updates_status()
         status.colab_models,
         vec!["Qwen3.8-27B-Coder390".to_string()]
     );
+    assert!(
+        status.colab_presets.len() >= 10,
+        "google status should include curated 2026 Colab presets"
+    );
+
+    // Verify /api/v1/google/colab/presets exposes modern 2026 coding models (never Qwen2.5-Coder)
+    let presets_resp: murmur_core::ColabPresetsResponse = client
+        .get(format!("{daemon_url}/api/v1/google/colab/presets"))
+        .send()
+        .await
+        .expect("colab presets")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(presets_resp.install_cmd.contains("google-colab-cli"));
+    assert!(presets_resp.auth_cmd.contains("colaboratory"));
+    assert!(presets_resp.presets.iter().all(|p| !p.label.to_ascii_lowercase().contains("qwen2.5")));
+
+    // Verify /api/v1/google/colab/launch rejects invalid GPU arguments with 400
+    let bad_launch = client
+        .post(format!("{daemon_url}/api/v1/google/colab/launch"))
+        .json(&murmur_core::ColabLaunchRequest {
+            gpu: "BAD_GPU;whoami".to_string(),
+            model: "auto".to_string(),
+            engine: "auto".to_string(),
+            tunnel: "ssh".to_string(),
+            session: None,
+            node_name: None,
+            high_mem: false,
+        })
+        .send()
+        .await
+        .expect("bad launch");
+    assert_eq!(bad_launch.status(), StatusCode::BAD_REQUEST);
+
+    // Verify /api/v1/google/colab/stop rejects invalid session names with 400
+    let bad_stop = client
+        .post(format!("{daemon_url}/api/v1/google/colab/stop"))
+        .json(&murmur_core::ColabStopRequest {
+            session: Some("bad session;rm".to_string()),
+        })
+        .send()
+        .await
+        .expect("bad stop");
+    assert_eq!(bad_stop.status(), StatusCode::BAD_REQUEST);
 }
 
 fn shell_task_args(marker: &std::path::Path) -> Value {
