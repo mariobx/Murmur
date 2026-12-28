@@ -1046,6 +1046,15 @@ impl App for MurmurApp {
                     ClientCommand::ConnectColab { .. } => {
                         ctx.toast(Some(Icon::Check), "Demo: connected Colab GPU endpoint");
                     }
+                    ClientCommand::LaunchColabGpu { gpu, model, .. } => {
+                        ctx.toast(
+                            Some(Icon::Check),
+                            format!("Demo: launched headless Colab GPU ({gpu} · {model})"),
+                        );
+                    }
+                    ClientCommand::StopColabGpu { .. } => {
+                        ctx.toast(Some(Icon::Info), "Demo: stopped Colab GPU session");
+                    }
                     _ => {}
                 }
             }
@@ -2259,8 +2268,11 @@ Verification passed across **all 11 local models** with zero memory growth and l
                 "https://colab.research.google.com/github/mariobx/Murmur/blob/main/contrib/colab-serve.ipynb"
                     .to_string(),
             colab_local_online: true,
-            colab_connected_url: Some("https://demo-gpu.trycloudflare.com/v1".to_string()),
-            colab_models: vec!["Qwen3.8-27B-Coder390".to_string()],
+            colab_connected_url: Some("http://127.0.0.1:18000/v1".to_string()),
+            colab_models: vec!["Qwen4-35B-A3B-Agentic387".to_string()],
+            colab_cli_installed: true,
+            colab_cli_sessions: vec!["murmur-gpu".to_string()],
+            colab_presets: Vec::new(),
             ai_studio_key_set: true,
             ai_studio_key_url: "https://aistudio.google.com/apikey".to_string(),
             gcloud_install_url: "https://cloud.google.com/sdk/docs/install".to_string(),

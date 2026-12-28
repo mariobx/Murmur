@@ -170,6 +170,18 @@ pub struct AutoConfigureResponse {
 pub const GCLOUD_ADC_ENV_MARKER: &str = "GCLOUD_ADC";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabModelPreset {
+    pub id: String,
+    pub label: String,
+    pub min_vram_gb: u32,
+    pub preferred_engine: String,
+    pub served_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_repo: Option<String>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoogleCloudStatusResponse {
     pub gcloud_installed: bool,
     pub authenticated: bool,
@@ -186,9 +198,83 @@ pub struct GoogleCloudStatusResponse {
     pub colab_connected_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colab_models: Vec<String>,
+    #[serde(default)]
+    pub colab_cli_installed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colab_cli_sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colab_presets: Vec<ColabModelPreset>,
     pub ai_studio_key_set: bool,
     pub ai_studio_key_url: String,
     pub gcloud_install_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabLaunchRequest {
+    /// Target GPU accelerator: `"auto"`, `"T4"`, `"L4"`, `"G4"`, `"A100"`, or `"H100"`.
+    #[serde(default = "default_colab_auto")]
+    pub gpu: String,
+    /// Preset ID (e.g. `"auto"`, `"qwen4-agentic387"`, `"gemma4-26b"`) or HuggingFace `repo[::subfolder]`.
+    #[serde(default = "default_colab_auto")]
+    pub model: String,
+    /// Inference engine: `"auto"`, `"llama.cpp"`, `"vllm"`, or `"ollama"`.
+    #[serde(default = "default_colab_auto")]
+    pub engine: String,
+    /// Transport: `"ssh"` (native `colab ssh --proxy-mode`, zero Cloudflare throttling), `"cloudflared"`, or `"tailscale"`.
+    #[serde(default = "default_colab_tunnel")]
+    pub tunnel: String,
+    /// Optional Colab CLI session name (defaults to `"murmur-gpu"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Optional Murmur remote node name (defaults to `"colab"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    /// Request high-RAM Colab shape when supported (Pro/Pro+).
+    #[serde(default)]
+    pub high_mem: bool,
+}
+
+fn default_colab_auto() -> String {
+    "auto".to_string()
+}
+
+fn default_colab_tunnel() -> String {
+    "ssh".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabLaunchResponse {
+    pub ok: bool,
+    pub started: bool,
+    pub session: String,
+    pub gpu: String,
+    pub model: String,
+    pub engine: String,
+    pub tunnel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabStopRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabStopResponse {
+    pub ok: bool,
+    pub session: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabPresetsResponse {
+    pub colab_cli_installed: bool,
+    pub install_cmd: String,
+    pub auth_cmd: String,
+    pub presets: Vec<ColabModelPreset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

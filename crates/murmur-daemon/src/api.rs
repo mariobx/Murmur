@@ -89,6 +89,18 @@ pub fn router() -> Router<Arc<DaemonState>> {
             post(google_colab_connect_handler),
         )
         .route(
+            "/api/v1/google/colab/presets",
+            get(google_colab_presets_handler),
+        )
+        .route(
+            "/api/v1/google/colab/launch",
+            post(google_colab_launch_handler),
+        )
+        .route(
+            "/api/v1/google/colab/stop",
+            post(google_colab_stop_handler),
+        )
+        .route(
             "/api/v1/orchestrator/mode",
             get(get_orchestrator_mode_handler).post(update_orchestrator_mode_handler),
         )
@@ -752,6 +764,81 @@ async fn google_colab_connect_handler(
         message,
     })
     .into_response()
+}
+
+async fn google_colab_presets_handler() -> Json<murmur_core::ColabPresetsResponse> {
+    let cli_installed = tokio::task::spawn_blocking(crate::google_auth::is_colab_cli_installed)
+        .await
+        .unwrap_or(false);
+    Json(murmur_core::ColabPresetsResponse {
+        colab_cli_installed: cli_installed,
+        install_cmd: crate::google_auth::COLAB_CLI_INSTALL_CMD.to_string(),
+        auth_cmd: format!(
+            "gcloud auth application-default login --scopes={}",
+            crate::google_auth::COLAB_OAUTH_SCOPES
+        ),
+        presets: crate::google_auth::colab_model_presets(),
+    })
+}
+
+async fn google_colab_launch_handler(
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<murmur_core::ColabLaunchRequest>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let port = state.config.port;
+    let resp = tokio::task::spawn_blocking(move || {
+        crate::google_auth::launch_colab_gpu_headless(&req, port)
+    })
+    .await
+    .unwrap_or_else(|err| murmur_core::ColabLaunchResponse {
+        ok: false,
+        started: false,
+        session: crate::google_auth::DEFAULT_COLAB_SESSION.to_string(),
+        gpu: "auto".to_string(),
+        model: "auto".to_string(),
+        engine: "auto".to_string(),
+        tunnel: "ssh".to_string(),
+        log_path: None,
+        message: format!("Colab launch task panicked: {err}"),
+    });
+    let status = if resp.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(resp)).into_response()
+}
+
+async fn google_colab_stop_handler(
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<murmur_core::ColabStopRequest>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let resp = tokio::task::spawn_blocking(move || {
+        crate::google_auth::stop_colab_gpu_headless(req.session.as_deref())
+    })
+    .await
+    .unwrap_or_else(|err| murmur_core::ColabStopResponse {
+        ok: false,
+        session: crate::google_auth::DEFAULT_COLAB_SESSION.to_string(),
+        message: format!("Colab stop task panicked: {err}"),
+    });
+    state.remote_prober.invalidate().await;
+    let status = if resp.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(resp)).into_response()
 }
 
 async fn providers_handler(State(state): State<Arc<DaemonState>>) -> Json<ProvidersResponse> {
