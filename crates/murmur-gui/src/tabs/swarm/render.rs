@@ -190,8 +190,12 @@ pub(super) fn draw_all_conduits(
                 wire_col
             };
 
-            for seg in pts.windows(2) {
-                p.line(seg[0], seg[1], glow_w, strand_col.alpha(glow_alpha));
+            let palette = brand_ink::active_palette(w.brand, w.phase, false);
+            let tint = |idx:usize| palette.map_or(strand_col, |ink| {
+                brand_ink::wire_tint(ink, (idx as f32 + 0.5) / BEZIER_SEGMENTS as f32, strand_col)
+            });
+            for (idx, seg) in pts.windows(2).enumerate() {
+                p.line(seg[0], seg[1], glow_w, tint(idx).alpha(glow_alpha));
             }
 
             let wave_speed = 3.6 + (s as f32) * 0.55;
@@ -210,17 +214,17 @@ pub(super) fn draw_all_conduits(
                 p.line(
                     seg[0],
                     seg[1],
-                    core_w,
-                    strand_col.alpha((core_alpha * shimmer).clamp(0.0, 0.98)),
+                    if palette.is_some() { core_w.max(1.85) } else { core_w },
+                    tint(idx).alpha((core_alpha * shimmer).clamp(0.0, 0.98)),
                 );
             }
 
-            for seg in pts.windows(2) {
+            for (idx, seg) in pts.windows(2).enumerate() {
                 p.line(
                     seg[0],
                     seg[1],
                     filament_w,
-                    strand_col.lerp(Color::WHITE, 0.58).alpha(fil_alpha),
+                    tint(idx).lerp(Color::WHITE, if palette.is_some() { 0.12 } else { 0.58 }).alpha(fil_alpha),
                 );
             }
         }
@@ -1111,6 +1115,11 @@ pub(super) fn draw_center_core(
                 },
                 border_col,
             );
+            if is_active && !permission && response <= 0.0
+                && let Some(palette) = brand_ink::active_palette(core_brand, SwarmPhase::Streaming, false)
+            {
+                brand_ink::frame(&mut p, core_rect, (42.0 * z).clamp(16.0, 56.0), palette, core_rim_col, is_hovered || is_selected);
+            }
             if motion && !permission && response <= 0.0 && core_brand.vendor_color().is_some()
                 && let Some(&(t, _)) = graph.core_pulses.get(core_key)
             {
@@ -1578,35 +1587,15 @@ pub(super) fn draw_endpoint_pods(
                 );
             }
 
+            let palette = brand_ink::active_palette(pod.brand, phase, thermal_warn);
             let bar_inset = (14.0 * z).clamp(6.0, 20.0);
-            if pod_rect.width() > bar_inset * 2.0 + 16.0 {
-                let top_y = pod_rect.min.y + 1.4;
-                let bar_w = (2.2 * z).clamp(1.3, 2.8);
-                let bar_alpha = if !phase.is_terminal() || is_selected || thermal_warn {
-                    0.94
-                } else {
-                    0.54
-                };
-                if !thermal_warn && !phase.is_terminal()
-                    && matches!(pod.brand, EndpointBrand::Gemini | EndpointBrand::Antigravity)
-                {
-                    draw_google_wave_bar(
-                        &mut p,
-                        pod_rect.min.x + bar_inset,
-                        pod_rect.max.x - bar_inset,
-                        top_y,
-                        bar_w,
-                        if motion { sweep.phase() } else { 0.0 },
-                        bar_alpha,
-                    );
-                } else {
-                    // Dual-tone vendor highlight sheen across the top glass edge
-                    let x0 = pod_rect.min.x + bar_inset;
-                    let x1 = pod_rect.max.x - bar_inset;
-                    let xm = (x0 + x1) * 0.5;
-                    p.line(vec2(x0, top_y), vec2(xm, top_y), bar_w, rim_tint.alpha(bar_alpha));
-                    p.line(vec2(xm, top_y), vec2(x1, top_y), bar_w, hi_tint.alpha(bar_alpha));
-                }
+            if palette.is_none() && pod_rect.width() > bar_inset * 2.0 + 16.0 {
+                let y = pod_rect.min.y + 1.4;
+                let w = (2.2 * z).clamp(1.3, 2.8);
+                let alpha = if !phase.is_terminal() || is_selected || thermal_warn { 0.94 } else { 0.54 };
+                let mid = vec2(pod_rect.center().x, y);
+                p.line(vec2(pod_rect.min.x + bar_inset, y), mid, w, rim_tint.alpha(alpha));
+                p.line(mid, vec2(pod_rect.max.x - bar_inset, y), w, hi_tint.alpha(alpha));
             }
 
             let stroke_col = if thermal_warn {
@@ -1634,6 +1623,9 @@ pub(super) fn draw_endpoint_pods(
                 },
                 stroke_col,
             );
+            if let Some(ink) = palette {
+                brand_ink::frame(&mut p, pod_rect, (16.0 * z).clamp(8.0, 22.0), ink, node_col, is_hovered || is_selected);
+            }
             if motion {
                 sweep.draw(&mut p, pod_rect, (16.0 * z).clamp(8.0, 22.0), entry_port, pod.brand, node_col);
             }
@@ -2157,7 +2149,8 @@ pub(super) fn draw_subagent_petals(
             }
 
             let bar_inset = (12.0 * z).clamp(5.0, 16.0);
-            if petal_rect.width() > bar_inset * 2.0 + 12.0 {
+            let palette = brand_ink::active_palette(petal_brand, phase, false);
+            if palette.is_none() && petal_rect.width() > bar_inset * 2.0 + 12.0 {
                 let top_y = petal_rect.min.y + 1.2;
                 let bar_w = (1.8 * z).clamp(1.1, 2.4);
                 let bar_a = if !phase.is_terminal() || is_selected {
@@ -2193,6 +2186,9 @@ pub(super) fn draw_subagent_petals(
                 },
                 stroke_col,
             );
+            if let Some(ink) = palette {
+                brand_ink::frame(&mut p, petal_rect, (13.0 * z).clamp(7.0, 18.0), ink, petal_accent, is_hovered || is_selected);
+            }
             if motion && let Some(a) = graph.wire_anims.get(&petal.request_id) {
                 a.sweep.draw(&mut p, petal_rect, (13.0 * z).clamp(7.0, 18.0), entry_port, petal_brand, petal_accent);
             }

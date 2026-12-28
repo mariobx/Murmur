@@ -373,31 +373,6 @@ pub(super) fn draw_google_wave_ring(
     }
 }
 
-pub(super) fn draw_google_wave_bar(
-    p: &mut Painter<'_>,
-    x0: f32,
-    x1: f32,
-    y: f32,
-    width: f32,
-    phase: f32,
-    alpha: f32,
-) {
-    let span = (x1 - x0).max(1.0);
-    let steps = 12usize;
-    let step_w = span / steps as f32;
-    for i in 0..steps {
-        let t = ((i as f32 / steps as f32) + phase) % 1.0;
-        let f = t * 4.0;
-        let idx = (f.floor() as usize) % 4;
-        let frac = f - f.floor();
-        let col = GOOGLE_WAVE_COLORS[idx]
-            .lerp(GOOGLE_WAVE_COLORS[(idx + 1) % 4], frac)
-            .alpha(alpha);
-        let sx = x0 + i as f32 * step_w;
-        p.line(vec2(sx, y), vec2(sx + step_w + 0.6, y), width, col);
-    }
-}
-
 /// Extracts a real tool/function name from a streaming or non-streaming `ToolCall` chunk
 /// while ignoring continuation JSON argument fragments (like `"{\"path\":"` or `"\"foo\"}"`).
 pub(super) fn extract_new_tool_call_name(text: &str, buf_was_empty: bool) -> Option<String> {

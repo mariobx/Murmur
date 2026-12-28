@@ -205,6 +205,100 @@ impl Rim {
     }
 }
 
+/// A persistent provider frame while work is in flight. Some adapters
+/// announce a tool or dispatch, then publish no text until completion.
+pub(super) fn active_palette(
+    brand: EndpointBrand,
+    phase: SwarmPhase,
+    warning: bool,
+) -> Option<[Color; 4]> {
+    if phase.is_terminal() || warning {
+        return None;
+    }
+    let primary = brand.vendor_color()?;
+    let light = brand.highlight_color(primary);
+    Some(match brand {
+        EndpointBrand::Antigravity
+        | EndpointBrand::Gemini
+        | EndpointBrand::Model(BrandIconKey::Gemma) => GOOGLE_WAVE_COLORS,
+        EndpointBrand::OpenAi => [
+            Color::hex(0xF5F7FA),
+            Color::hex(0x626D79),
+            Color::hex(0xCBD4DF),
+            Color::hex(0x7B8794),
+        ],
+        _ => [primary, light, primary, light],
+    })
+}
+
+pub(super) fn frame(
+    p: &mut Painter<'_>,
+    rect: Rect,
+    radius: f32,
+    palette: [Color; 4],
+    action: Color,
+    emphasis: bool,
+) {
+    let r = radius.min(rect.width().min(rect.height()) * 0.5);
+    let size = rect.size();
+    let width = (size.y * 0.022).clamp(1.7, 2.55) + if emphasis { 0.6 } else { 0.0 };
+    let inner = rect.shrink(r);
+    let corners = [
+        inner.min,
+        vec2(inner.max.x, inner.min.y),
+        inner.max,
+        vec2(inner.min.x, inner.max.y),
+    ];
+    let normals = [vec2(0., -1.), vec2(1., 0.), vec2(0., 1.), vec2(-1., 0.)];
+    let colors = palette.map(|c| c.lerp(action, 0.12));
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        let c = colors[i];
+        let corner = corners[i];
+        let start = PI + i as f32 * FRAC_PI_2;
+        // Color the glass at all four corners without painting over the text.
+        // On the rounder core a full corner diameter would wash out the center label.
+        let spread = (1.9 * r).min(size.y * 0.29);
+        let glow = Rect::from_center_size(corner, Vec2::splat(spread));
+        p.shadow(
+            glow,
+            Corner::Capsule,
+            size.y * 0.32,
+            c.alpha(0.37 * spread / (1.9 * r).max(1.0)),
+        );
+        p.arc(
+            corner,
+            r,
+            width,
+            start,
+            FRAC_PI_2,
+            c.alpha(0.95),
+            c.alpha(0.95),
+        );
+        let from = corner + normals[i] * r;
+        let to = corners[j] + normals[i] * r;
+        const N: usize = 10;
+        for k in 0..N {
+            let t = (k as f32 + 0.5) / N as f32;
+            let mix = ((t - 0.28) / 0.44).clamp(0.0, 1.0);
+            let col = c.lerp(colors[j], mix);
+            let a = from.lerp(to, k as f32 / N as f32);
+            let b = from.lerp(to, (k + 1) as f32 / N as f32);
+            p.line(a, b, width, col.alpha(0.91));
+        }
+    }
+}
+
+/// Match the child rather than borrowing a single color from its parent.
+pub(super) fn wire_tint(palette: [Color; 4], t: f32, action: Color) -> Color {
+    let t = (t * 4.0 - 0.5).clamp(0.0, 3.0);
+    let idx = t as usize;
+    let blend = ((t.fract() - 0.25) * 2.0).clamp(0.0, 1.0);
+    palette[idx]
+        .lerp(palette[(idx + 1).min(3)], blend)
+        .lerp(action, 0.18)
+}
+
 fn rim_palette(brand: EndpointBrand, base: Color) -> [Color; 4] {
     match brand {
         EndpointBrand::Antigravity
@@ -421,4 +515,37 @@ fn trails_keep_four_google_hues_and_local_hardware_colors() {
     let mono = rim_palette(EndpointBrand::OpenAi, action);
     assert_eq!(mono[0], Color::WHITE);
     assert!(mono[0].luma() - mono[3].luma() > 0.35);
+}
+
+#[test]
+fn full_brand_frame_survives_tool_waits_then_yields_to_status() {
+    use SwarmPhase::*;
+    for phase in [Prompting, Thinking, Streaming, ToolCalling] {
+        for brand in [EndpointBrand::Antigravity, EndpointBrand::Gemini] {
+            let ink = active_palette(brand, phase, false).unwrap();
+            assert_eq!(ink, GOOGLE_WAVE_COLORS);
+            for (i, hue) in ink.into_iter().enumerate() {
+                let tint = wire_tint(ink, (i as f32 + 0.5) / 4.0, DOT_OK);
+                assert_eq!(tint, hue.lerp(DOT_OK, 0.18));
+            }
+        }
+        for brand in [
+            EndpointBrand::OpenAi,
+            EndpointBrand::Kimi,
+            EndpointBrand::Anthropic,
+            EndpointBrand::DeepSeek,
+            EndpointBrand::Nous,
+            EndpointBrand::Copilot,
+            EndpointBrand::Mistral,
+        ] {
+            let ink = active_palette(brand, phase, false).unwrap();
+            assert_ne!(ink[0], ink[1]);
+            assert_ne!(ink[2], ink[3]);
+            assert_eq!(active_palette(brand, phase, true), None);
+        }
+        assert_eq!(active_palette(EndpointBrand::LocalGpu, phase, false), None);
+    }
+    for phase in [Done, Error] {
+        assert_eq!(active_palette(EndpointBrand::Gemini, phase, false), None);
+    }
 }
