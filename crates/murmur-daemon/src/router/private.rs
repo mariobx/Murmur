@@ -360,13 +360,15 @@ mod tests {
 
     #[test]
     fn private_selection_never_guesses_an_engine_or_expands_an_alias() {
-        let mut probes = BackendProbes::default();
-        probes.ollama = BackendProbeState {
-            online: true, models: vec!["Coder".into(), "coder:cloud".into(), "auto".into()],
-            loaded_models: vec!["stale".into()],
-        };
-        probes.remote = BackendProbeState {
-            online: true, models: vec!["remote-only".into()], ..Default::default()
+        let mut probes = BackendProbes {
+            ollama: BackendProbeState {
+                online: true, models: vec!["Coder".into(), "coder:cloud".into(), "auto".into()],
+                loaded_models: vec!["stale".into()],
+            },
+            remote: BackendProbeState {
+                online: true, models: vec!["remote-only".into()], ..Default::default()
+            },
+            ..Default::default()
         };
         for id in ["coder", "Coder ", "ollama/Coder", "coder:cloud", "auto", "remote-only", "stale"] {
             assert!(exact_backend(&probes, id).is_none());

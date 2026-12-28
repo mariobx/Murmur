@@ -126,7 +126,7 @@ enum TargetError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum NormalizedEvent {
+pub(crate) enum NormalizedEvent {
     Thinking(String),
     Text(String),
     ToolCallDelta {
@@ -226,7 +226,7 @@ impl AggregatedResponse {
 // Target resolution, URL & auth helpers
 // ============================================================================
 
-fn gemini_api_root(node: &RemoteNode) -> String {
+pub(crate) fn gemini_api_root(node: &RemoteNode) -> String {
     let base = node.api_base_url();
     if let Some(stripped) = base.strip_suffix("/v1beta/openai") {
         stripped.trim_end_matches('/').to_string()
@@ -1097,7 +1097,7 @@ fn gemini_req_to_openai(payload: &Value, target_model: &str, stream: bool) -> Va
 }
 
 /// Converts a canonical OpenAI `/v1/chat/completions` JSON payload into Anthropic `/v1/messages`.
-fn openai_req_to_anthropic(payload: &Value, target_model: &str) -> Value {
+pub(crate) fn openai_req_to_anthropic(payload: &Value, target_model: &str) -> Value {
     let mut system_parts: Vec<String> = Vec::new();
     let mut anth_messages: Vec<Value> = Vec::new();
 
@@ -1305,7 +1305,7 @@ fn openai_req_to_anthropic(payload: &Value, target_model: &str) -> Value {
 }
 
 /// Converts a canonical OpenAI `/v1/chat/completions` JSON payload into Google Gemini `generateContent`.
-fn openai_req_to_gemini(payload: &Value) -> Value {
+pub(crate) fn openai_req_to_gemini(payload: &Value) -> Value {
     let mut system_parts: Vec<String> = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
 
@@ -1695,7 +1695,7 @@ fn map_anthropic_stop_reason_to_openai(stop_reason: &str) -> String {
     }
 }
 
-fn parse_anthropic_sse_chunk(json: &Value) -> Vec<NormalizedEvent> {
+pub(crate) fn parse_anthropic_sse_chunk(json: &Value) -> Vec<NormalizedEvent> {
     let mut events = Vec::new();
     let Some(ev_type) = json.get("type").and_then(Value::as_str) else {
         return events;
@@ -1888,7 +1888,7 @@ fn parse_anthropic_non_stream(json: &Value) -> Vec<NormalizedEvent> {
     events
 }
 
-fn parse_gemini_chunk(json: &Value) -> Vec<NormalizedEvent> {
+pub(crate) fn parse_gemini_chunk(json: &Value) -> Vec<NormalizedEvent> {
     let mut events = Vec::new();
     if let Some(cand) = json
         .get("candidates")
@@ -3427,6 +3427,10 @@ async fn execute_translated_bridge(
         BridgeTarget::Remote { node, target_model } => match upstream {
             UpstreamProtocol::OpenAi => {
                 let url = node.openai_endpoint_url("/chat/completions");
+                let mut canonical_openai_payload = canonical_openai_payload;
+                if let Some(obj) = canonical_openai_payload.as_object_mut() {
+                    crate::router::normalize_openai_limit(&url, obj);
+                }
                 let mut rb = state
                     .client
                     .post(&url)

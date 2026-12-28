@@ -312,117 +312,29 @@ async fn test_provider_handler(
         api_key_env: req.api_key_env.clone(),
         protocol: req.protocol,
     };
-    let effective_proto = node.effective_protocol();
-    let api_key = req
-        .api_key_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            req.api_key_env
-                .as_deref()
-                .and_then(|k| crate::google_auth::resolve_node_api_key(&state.config, k))
-                .map(|s| s.expose().to_string())
-        });
+    let api_key = req.api_key_override.as_deref()
+        .map(str::trim).filter(|s| !s.is_empty())
+        .map(murmur_core::SecretString::new)
+        .or_else(|| req.api_key_env.as_deref()
+            .and_then(|k| crate::google_auth::resolve_node_api_key(&state.config, k)));
 
-    let probe_url = match effective_proto {
-        RemoteProtocol::Anthropic => format!("{}/v1/models", node.api_base_url()),
-        RemoteProtocol::Gemini => {
-            if let Some(ref key) = api_key {
-                format!("{}/v1beta/models?key={key}", node.api_base_url())
-            } else {
-                format!("{}/v1beta/models", node.api_base_url())
-            }
-        }
-        RemoteProtocol::OpenAi => node.openai_endpoint_url("models"),
-    };
-
+    // Use exactly the discovery path and response checks that drive Swarm.
     let started = Instant::now();
-    let mut http_req = state
-        .client
-        .get(&probe_url)
-        .timeout(std::time::Duration::from_secs(6));
-    if let Some(ref key) = api_key {
-        match effective_proto {
-            RemoteProtocol::Anthropic => {
-                http_req = http_req
-                    .header("x-api-key", key.as_str())
-                    .header("anthropic-version", "2023-06-01");
-            }
-            RemoteProtocol::OpenAi => {
-                http_req = http_req.bearer_auth(key.as_str());
-            }
-            RemoteProtocol::Gemini => {}
-        }
-    }
-
-    match http_req.send().await {
-        Ok(resp) => {
-            let latency_ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            if !status.is_success() {
-                return Json(ProviderTestResponse {
-                    ok: false,
-                    latency_ms,
-                    models_count: 0,
-                    sample_models: Vec::new(),
-                    error: Some(format!("HTTP {} from endpoint", status.as_u16())),
-                })
-                .into_response();
-            }
-            let parsed: serde_json::Value =
-                serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-            let mut models: Vec<String> = Vec::new();
-            if let Some(arr) = parsed.get("data").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                        models.push(id.to_string());
-                    }
-                }
-            } else if let Some(arr) = parsed.get("models").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(name) = item
-                        .get("name")
-                        .or_else(|| item.get("id"))
-                        .and_then(|v| v.as_str())
-                    {
-                        models.push(name.strip_prefix("models/").unwrap_or(name).to_string());
-                    }
-                }
-            }
-            let models_count = models.len();
-            let sample_models = models.into_iter().take(5).collect();
-            Json(ProviderTestResponse {
-                ok: true,
-                latency_ms,
-                models_count,
-                sample_models,
-                error: None,
-            })
-            .into_response()
-        }
-        Err(err) => {
-            let latency_ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-            // Sanitize reqwest error so query-string keys (Gemini) can never leak in error text.
-            let msg = if err.is_timeout() {
-                "connection timed out".to_string()
-            } else if err.is_connect() {
-                "connection refused or host unreachable".to_string()
-            } else {
-                "transport error contacting endpoint".to_string()
-            };
-            Json(ProviderTestResponse {
-                ok: false,
-                latency_ms,
-                models_count: 0,
-                sample_models: Vec::new(),
-                error: Some(msg),
-            })
-            .into_response()
-        }
-    }
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        crate::backends::probe_single_remote_node(&state.client, &node, api_key.as_ref()),
+    ).await.unwrap_or_else(|_| Err("timeout".into()));
+    let (models, error) = match result {
+        Ok((_, models)) => (models, None),
+        Err(reason) => (Vec::new(), Some(reason)),
+    };
+    Json(ProviderTestResponse {
+        ok: error.is_none(),
+        latency_ms: (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+        models_count: models.len(),
+        sample_models: models.into_iter().take(5).collect(),
+        error,
+    }).into_response()
 }
 
 async fn save_remote_node_handler(
@@ -1264,7 +1176,7 @@ async fn run_benchmark_handler(
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| fallback_hw.clone())
         };
-        return match run_streaming_benchmark(&state.client, &cfg, hw_sampler).await {
+        return match crate::benchmark::run_benchmark_for_node(&state.client, &cfg, Some(remote_node), hw_sampler).await {
             Ok(record) => {
                 {
                     let mut store = state
@@ -2210,12 +2122,13 @@ async fn create_task_handler(
         .map(ToString::to_string)
         .or_else(|| state.recent_active_orchestrator(30 * 60 * 1_000))
         .unwrap_or_else(|| "Murmur".to_string());
-    let next_run_at_ms = if let Some(ref expr) = req.cron_expr {
-        murmur_core::compute_next_run_ms(expr, now_ms).ok()
-    } else if let Some(delay) = req.delay_secs {
-        Some(now_ms + (delay as i64) * 1_000)
-    } else {
-        Some(now_ms)
+    let next_run_at_ms = match crate::task_runner::initial_run_ms(
+        req.trigger_kind, req.cron_expr.as_deref(), req.delay_secs, now_ms,
+    ) {
+        Ok(at) => Some(at),
+        Err(message) => return (StatusCode::BAD_REQUEST, Json(murmur_core::TaskActionResponse {
+            ok: false, task: None, message,
+        })).into_response(),
     };
     let rec = murmur_core::ScheduledTaskRecord {
         id: format!("task-{}-{}", now_ms, state.next_request_id()),

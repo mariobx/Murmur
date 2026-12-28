@@ -868,7 +868,7 @@ impl Default for RemoteNodeProber {
     }
 }
 
-async fn probe_single_remote_node(
+pub(crate) async fn probe_single_remote_node(
     client: &reqwest::Client,
     node: &RemoteNode,
     api_key: Option<&SecretString>,
@@ -961,7 +961,7 @@ async fn probe_single_remote_node(
 /// Parses a remote `/v1/models` (or Gemini `/v1beta/models`) payload while filtering out
 /// already-proxied transitive peer models (preventing mutual `PeerA <-> PeerB` model-list
 /// amplification loops) and deduplicating.
-fn parse_remote_models_payload(body: &Value, strip_models_prefix: bool) -> Option<Vec<String>> {
+pub(crate) fn parse_remote_models_payload(body: &Value, strip_models_prefix: bool) -> Option<Vec<String>> {
     if body.get("error").is_some_and(|e| !e.is_null())
         || body.get("errors").is_some_and(|e| !e.is_null() && !e.as_array().is_some_and(Vec::is_empty))
         || body["ok"] == false || body["success"] == false

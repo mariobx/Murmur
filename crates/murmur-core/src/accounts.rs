@@ -200,6 +200,10 @@ impl AgentAccount {
         ] {
             command.env_remove(key);
         }
+        // Include future BYOK presets without depending on the static list above.
+        for preset in crate::default_provider_presets() {
+            for key in preset.env_keys { command.env_remove(key); }
+        }
         let Some(variable) = selector(&self.vendor) else { return };
         // A wrapper may run another agent. Clear inherited profile overrides first.
         for &(_, _, key) in ACCOUNT_VENDORS {
@@ -354,7 +358,7 @@ mod tests {
         duplicate.name = "REVIEW".into();
         duplicate.vendor = "kimi".into();
         assert!(duplicate.update(&file, false).is_err());
-        assert_eq!(read(&file).unwrap().accounts, [native.clone()]);
+        assert_eq!(read(&file).unwrap().accounts, std::slice::from_ref(&native));
         native.update(&file, true).unwrap();
         assert_eq!(read(&file).unwrap().api_accounts, [api.clone()]);
         api.update(&file, true).unwrap();
@@ -375,6 +379,11 @@ mod tests {
             let mut child = Command::new("unused");
             child.env("CODEX_HOME", "inherited").env("KIMI_API_KEY", "unused");
             profile.apply(&mut child);
+            for preset in crate::default_provider_presets() {
+                for key in preset.env_keys {
+                    assert!(child.get_envs().any(|(k, v)| k == key.as_str() && v.is_none()));
+                }
+            }
             let env = child.get_envs().collect::<std::collections::HashMap<_, _>>();
             let value = |key: &str| env.get(std::ffi::OsStr::new(key)).copied().flatten();
             assert_eq!(value(selector), Some(profile.home.as_os_str()), "{vendor}");

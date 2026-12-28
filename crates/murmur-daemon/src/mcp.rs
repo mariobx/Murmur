@@ -328,9 +328,9 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "orchestrator": { "type": "string", "description": "Target Orchestrator Core name." },
                     "workspace": { "type": "string", "description": "Optional workspace folder or path." },
                     "parent_request_id": { "type": "string" },
-                    "trigger_kind": { "type": "string", "enum": ["cron", "one_shot", "condition", "daemon", "external"], "default": "one_shot" },
-                    "action_kind": { "type": "string", "enum": ["shell", "prompt", "orchestrate_file", "notify", "external"], "default": "shell" },
-                    "cron_expr": { "type": "string", "description": "Optional 5-field cron expression." },
+                    "trigger_kind": { "type": "string", "enum": ["cron", "one_shot", "condition", "daemon", "external"], "description": "Defaults to cron with cron_expr and one_shot otherwise." },
+                    "action_kind": { "type": "string", "enum": ["shell", "prompt", "orchestrate_file", "external"], "default": "shell" },
+                    "cron_expr": { "type": "string", "description": "Five-field UTC cron expression or interval. Required for cron tasks." },
                     "check_cmd": { "type": "string" },
                     "check_match_pattern": { "type": "string" },
                     "command": { "type": "string" },
@@ -948,7 +948,7 @@ fn fleet_benchmarks(records: Vec<murmur_core::BenchmarkRecord>, compact: bool) -
     let mut measured: Vec<_> = records.into_iter().filter(|b| {
         !b.tags.iter().any(|tag| tag == "CHUNK_RATE") && b.status.eq_ignore_ascii_case("passed") && b.decode_tok_s.is_finite() && b.decode_tok_s > 0.0
     }).filter_map(|b| Some((murmur_core::store::observation_time(&b.last_tested)?, b))).collect();
-    measured.sort_by(|a, b| b.0.cmp(&a.0));
+    measured.sort_by_key(|row| std::cmp::Reverse(row.0));
     if compact { measured.truncate(10); }
     measured.into_iter().map(|(ts, b)| json!({
         "engine": b.engine,
@@ -2269,16 +2269,6 @@ fn handle_profile_model(state: &Arc<DaemonState>, args: &Value) -> Value {
     }
 }
 
-fn parse_trigger_kind(raw: Option<&str>) -> TaskTriggerKind {
-    raw.and_then(TaskTriggerKind::parse)
-        .unwrap_or(TaskTriggerKind::OneShot)
-}
-
-fn parse_action_kind(raw: Option<&str>) -> TaskActionKind {
-    raw.and_then(TaskActionKind::parse)
-        .unwrap_or(TaskActionKind::Shell)
-}
-
 fn handle_schedule_task(state: &Arc<DaemonState>, args: &Value) -> Value {
     let name = args["name"].as_str().unwrap_or("").trim();
     if name.is_empty() {
@@ -2286,8 +2276,21 @@ fn handle_schedule_task(state: &Arc<DaemonState>, args: &Value) -> Value {
     }
     let now_ms = now_epoch_ms();
     let seq = format!("task-{}-{}", now_ms, state.next_request_id());
-    let trigger_kind = parse_trigger_kind(args.get("trigger_kind").and_then(Value::as_str));
-    let action_kind = parse_action_kind(args.get("action_kind").and_then(Value::as_str));
+    let trigger_kind = match args.get("trigger_kind") {
+        None if args["cron_expr"].is_string() => TaskTriggerKind::Cron,
+        None => TaskTriggerKind::OneShot,
+        Some(v) => match v.as_str().and_then(TaskTriggerKind::parse) {
+            Some(kind) => kind,
+            None => return json!({"ok":false,"error":"invalid trigger_kind"}),
+        },
+    };
+    let action_kind = match args.get("action_kind") {
+        None => TaskActionKind::Shell,
+        Some(v) => match v.as_str().and_then(TaskActionKind::parse) {
+            Some(kind) => kind,
+            None => return json!({"ok":false,"error":"invalid action_kind"}),
+        },
+    };
     let orchestrator = args
         .get("orchestrator")
         .and_then(Value::as_str)
@@ -2296,22 +2299,17 @@ fn handle_schedule_task(state: &Arc<DaemonState>, args: &Value) -> Value {
         .map(ToString::to_string)
         .or_else(|| state.recent_active_orchestrator(30 * 60 * 1_000))
         .unwrap_or_else(|| "Murmur".to_string());
-    let delay_secs = args
-        .get("delay_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cron_expr = args
-        .get("cron_expr")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let next_run_at_ms = if let Some(ref expr) = cron_expr {
-        murmur_core::compute_next_run_ms(expr, now_ms).ok()
-    } else if delay_secs > 0 {
-        Some(now_ms + (delay_secs as i64) * 1_000)
-    } else {
-        Some(now_ms)
+    if args.get("delay_secs").is_some_and(|v| !v.is_u64())
+        || args.get("cron_expr").is_some_and(|v| !v.is_string())
+    {
+        return json!({"ok":false,"error":"expected a nonnegative delay or a schedule string"});
+    }
+    let cron_expr = args["cron_expr"].as_str().map(str::trim).map(String::from);
+    let next_run_at_ms = match crate::task_runner::initial_run_ms(
+        trigger_kind, cron_expr.as_deref(), args["delay_secs"].as_u64(), now_ms,
+    ) {
+        Ok(at) => Some(at),
+        Err(error) => return json!({"ok":false,"error":error}),
     };
     let ephemeral_oneshot = args
         .get("ephemeral_oneshot")
@@ -2472,6 +2470,23 @@ mod tests {
         InferenceMetrics, LocalEngineStatus, MemoryHeadroom, ModelSlotInfo, RemoteNodeStatus,
         TelemetryCollector, WakeLockMode, WakeLockStatus,
     };
+
+    #[test]
+    fn invalid_schedules_never_create_ghost_tasks() {
+        let state = Arc::new(DaemonState::new(murmur_core::AppConfig::default(),
+            murmur_core::TelemetryStore::open_in_memory().unwrap(), TelemetryCollector::new()));
+        for args in [
+            json!({"name":"empty","trigger_kind":"cron"}),
+            json!({"name":"typo","cron_expr":"every Monday"}),
+            json!({"name":"delay","delay_secs":-1}),
+        ] {
+            assert_eq!(handle_schedule_task(&state, &args)["ok"], false);
+        }
+        assert!(state.list_all_tasks().is_empty());
+        let ok = handle_schedule_task(&state, &json!({"name":"valid","cron_expr":"1m"}));
+        assert_eq!(ok["task"]["trigger_kind"], "cron");
+        assert_eq!(ok["task"]["ephemeral_oneshot"], false);
+    }
 
     #[test]
     fn fleet_evals_filter_before_aggregation_and_do_not_pollute_the_shared_cache() {

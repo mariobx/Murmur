@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use chrono::{Datelike, TimeZone, Timelike, Utc};
+use chrono::{Datelike, TimeZone, Utc};
+#[cfg(test)]
+use chrono::Timelike;
 use serde::{Deserialize, Serialize};
 
 /// Trigger mechanism for a scheduled, continuous, or hook-observed task.
@@ -287,7 +289,7 @@ fn parse_duration_ms(raw: &str) -> Option<i64> {
     if s.len() < 2 {
         return None;
     }
-    let (num_part, unit) = s.split_at(s.len() - 1);
+    let (num_part, unit) = s.split_at_checked(s.len() - 1)?;
     let n: i64 = num_part.trim().parse().ok()?;
     if n <= 0 {
         return None;
@@ -345,20 +347,19 @@ fn parse_cron_field(field: &str, min: u32, max: u32) -> Result<Vec<bool>, String
             }
         };
 
-        let norm = |v: u32| -> u32 {
-            // Allow Sunday as 7 in weekday field (0..=6)
-            if min == 0 && max == 6 && v == 7 { 0 } else { v }
-        };
-        let s = norm(start);
-        let e = norm(end);
-        if s < min || e > max || s > e {
+        // Validate before mapping Sunday to 0 so ranges like 5-7 remain ascending.
+        let weekday = min == 0 && max == 6;
+        let upper = if weekday { 7 } else { max };
+        let end = if weekday && start == 7 && range_part == "7" { 7 } else { end };
+        if start < min || end > upper || start > end {
             return Err(format!(
-                "cron value '{trimmed}' out of range [{min}..={max}]"
+                "cron value '{trimmed}' out of range [{min}..={upper}]"
             ));
         }
-        let mut cur = s;
-        while cur <= e {
-            allowed[cur as usize] = true;
+        let mut cur = start;
+        while cur <= end {
+            let index = if weekday && cur == 7 { 0 } else { cur as usize };
+            allowed[index] = true;
             cur = cur.saturating_add(step);
         }
     }
@@ -377,7 +378,7 @@ pub fn compute_next_run_ms(expr: &str, now_ms: i64) -> Result<i64, String> {
         return Err("schedule expression cannot be empty".to_string());
     }
     if let Some(delta) = parse_duration_ms(trimmed) {
-        return Ok(now_ms.saturating_add(delta));
+        return now_ms.checked_add(delta).ok_or_else(|| "schedule time out of range".into());
     }
 
     let fields: Vec<&str> = trimmed.split_whitespace().collect();
@@ -392,24 +393,28 @@ pub fn compute_next_run_ms(expr: &str, now_ms: i64) -> Result<i64, String> {
     let months = parse_cron_field(fields[3], 1, 12)?;
     let dows = parse_cron_field(fields[4], 0, 6)?;
 
-    // Start on the next whole minute strictly after `now_ms`.
-    let base_secs = (now_ms.div_euclid(1_000) / 60 + 1) * 60;
-    const MAX_MINUTES: i64 = 527_040; // 366 days
-    for step in 0..MAX_MINUTES {
-        let cand_secs = base_secs + step * 60;
-        let Some(dt) = Utc.timestamp_opt(cand_secs, 0).single() else {
-            continue;
-        };
-        let min_i = dt.minute() as usize;
-        let hour_i = dt.hour() as usize;
-        let dom_i = dt.day() as usize;
-        let month_i = dt.month() as usize;
-        let dow_i = dt.weekday().num_days_from_sunday() as usize;
-        if mins[min_i] && hours[hour_i] && doms[dom_i] && months[month_i] && dows[dow_i] {
-            return Ok(cand_secs * 1_000);
+    // Cron matches either day field when both are restricted. A wildcard
+    // (including */n) requires both. Search by date, not minute, so Feb 29
+    // can cross the eight-year leap-day gap around non-leap centuries.
+    let either_day = !fields[2].starts_with('*') && !fields[4].starts_with('*');
+    let now = Utc.timestamp_millis_opt(now_ms).single().ok_or("schedule time out of range")?;
+    let mut date = now.date_naive();
+    for _ in 0..=8 * 366 {
+        let dom = doms[date.day() as usize];
+        let dow = dows[date.weekday().num_days_from_sunday() as usize];
+        let day_matches = if either_day { dom || dow } else { dom && dow };
+        if months[date.month() as usize] && day_matches {
+            for (hour, _) in hours.iter().enumerate().filter(|(_, yes)| **yes) {
+                for (minute, _) in mins.iter().enumerate().filter(|(_, yes)| **yes) {
+                    let Some(at) = date.and_hms_opt(hour as u32, minute as u32, 0) else { continue };
+                    let ms = at.and_utc().timestamp_millis();
+                    if ms > now_ms { return Ok(ms); }
+                }
+            }
         }
+        date = date.succ_opt().ok_or("schedule time out of range")?;
     }
-    Err(format!("no matching run time within 366 days for '{trimmed}'"))
+    Err(format!("no matching calendar date for '{trimmed}'"))
 }
 
 /// Formats remaining time until `next_run_at_ms` concisely (`"due"`, `"42s"`, `"4m12s"`, `"2h15m"`, `"1d3h"`).
@@ -484,6 +489,19 @@ mod tests {
 
         assert!(compute_next_run_ms("bad cron", now_ms).is_err());
         assert!(compute_next_run_ms("*/0 * * * *", now_ms).is_err());
+    }
+
+    #[test]
+    fn cron_uses_calendar_days_and_checked_intervals() {
+        let at = |y, m, d| Utc.with_ymd_and_hms(y, m, d, 9, 0, 0).unwrap().timestamp_millis();
+        let fri = at(2026, 12, 25);
+        assert_eq!(compute_next_run_ms("0 9 * * 6-7", at(2026, 12, 26)), Ok(at(2026, 12, 27)));
+        assert_eq!(compute_next_run_ms("0 9 1 * 1", fri), Ok(at(2026, 12, 28)));
+        assert_eq!(compute_next_run_ms("0 9 1 * 1", at(2026, 12, 28)), Ok(at(2027, 1, 1)));
+        assert_eq!(compute_next_run_ms("0 9 29 2 *", at(2096, 2, 29)), Ok(at(2104, 2, 29)));
+        assert!(compute_next_run_ms("0 9 31 2 *", fri).is_err());
+        assert!(compute_next_run_ms("5分", fri).is_err());
+        assert!(compute_next_run_ms("1m", i64::MAX).is_err());
     }
 
     #[test]

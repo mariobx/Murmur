@@ -312,20 +312,13 @@ pub async fn probe_colab_endpoint(
                 last_latency = started.elapsed().as_secs_f64() * 1_000.0;
                 let code = resp.status();
                 if code.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
-                    let models = serde_json::from_str::<serde_json::Value>(&body)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("data").and_then(|d| d.as_array()).map(|arr| {
-                                arr.iter()
-                                    .filter_map(|m| {
-                                        m.get("id").and_then(|id| id.as_str()).map(str::to_string)
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                        })
-                        .unwrap_or_default();
-                    return (true, models, last_latency, None);
+                    let models = resp.json::<serde_json::Value>().await.ok()
+                        .and_then(|v| crate::backends::parse_remote_models_payload(&v, false));
+                    if let Some(models) = models {
+                        return (true, models, last_latency, None);
+                    }
+                    last_err = Some("invalid model list".into());
+                    continue;
                 }
                 if code == reqwest::StatusCode::UNAUTHORIZED
                     || code == reqwest::StatusCode::FORBIDDEN
@@ -381,21 +374,8 @@ pub async fn probe_google_cloud_status(
             let base_v1 = base.trim_end_matches('/').to_string();
             let (ok, models, _, _) =
                 probe_colab_endpoint(http, &base_v1, api_key.as_deref(), 1).await;
-            if ok {
-                (true, Some(node.url.clone()), models)
-            } else if !node.url.contains("127.0.0.1:8000") {
-                // Also check local :8000 SSH tunnel fallback.
-                let (loc_ok, loc_models, _, _) =
-                    probe_colab_endpoint(http, "http://127.0.0.1:8000/v1", api_key.as_deref(), 1)
-                        .await;
-                if loc_ok {
-                    (true, Some("http://127.0.0.1:8000/v1".to_string()), loc_models)
-                } else {
-                    (false, Some(node.url.clone()), Vec::new())
-                }
-            } else {
-                (false, Some(node.url.clone()), Vec::new())
-            }
+            // A different server on the default local port cannot confirm this node.
+            (ok, Some(node.url.clone()), models)
         } else {
             let api_key = resolve_node_api_key(config, COLAB_API_KEY_ENV)
                 .map(|s| s.expose().to_string());
@@ -493,6 +473,20 @@ pub fn trigger_gcloud_adc_login() -> GoogleLoginResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn colab_requires_a_recognizable_model_catalog() {
+        use axum::{Router, routing::get};
+        let app = Router::new()
+            .route("/bad/models", get(|| async { "<html>sign in</html>" }))
+            .route("/ok/models", get(|| async { r#"{"data":[{"id":"qwen"}]}"# }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        assert!(!probe_colab_endpoint(&http, &format!("{base}/bad"), None, 1).await.0);
+        assert_eq!(probe_colab_endpoint(&http, &format!("{base}/ok"), None, 1).await.1, ["qwen"]);
+    }
 
     #[test]
     fn vertex_openai_url_formats_project_and_default_region() {

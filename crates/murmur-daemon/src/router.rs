@@ -1107,6 +1107,18 @@ impl Drop for SwarmRunGuard {
     }
 }
 
+/// Adapt legacy callers only for direct OpenAI Chat Completions. Other
+/// compatible gateways may still require max_tokens.
+pub(crate) fn normalize_openai_limit(endpoint: &str, obj: &mut serde_json::Map<String, Value>) {
+    if !obj.contains_key("max_tokens") { return; }
+    let Ok(url) = reqwest::Url::parse(endpoint) else { return };
+    if url.host_str() == Some("api.openai.com") && url.path() == "/v1/chat/completions"
+        && let Some(limit) = obj.remove("max_tokens")
+    {
+        obj.entry("max_completion_tokens").or_insert(limit);
+    }
+}
+
 /// Translates Murmur's internal `"no_think"` flag into provider-native fields and strips
 /// non-standard keys before forwarding upstream.
 pub(crate) fn normalize_upstream_thinking_flags(
@@ -1401,6 +1413,7 @@ async fn proxy_openai_request(
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("model".to_string(), Value::String(target_model.clone()));
         normalize_upstream_thinking_flags(obj, local_target, &target_endpoint, &target_model);
+        normalize_openai_limit(&target_endpoint, obj);
     }
     let rewritten_body = match serde_json::to_vec(&payload) {
         Ok(b) => b,
@@ -2532,6 +2545,19 @@ mod tests {
             summarize_upstream_error(false, false, "broken pipe"),
             "broken pipe"
         );
+    }
+
+    #[test]
+    fn direct_openai_uses_one_modern_limit_and_other_providers_keep_their_own() {
+        let mut body = serde_json::json!({"max_tokens":99});
+        normalize_openai_limit("https://api.deepseek.com/v1/chat/completions", body.as_object_mut().unwrap());
+        assert_eq!(body["max_tokens"], 99);
+        let endpoint = "https://api.openai.com/v1/chat/completions";
+        normalize_openai_limit(endpoint, body.as_object_mut().unwrap());
+        assert_eq!(body, serde_json::json!({"max_completion_tokens":99}));
+        body["max_tokens"] = Value::from(54);
+        normalize_openai_limit(endpoint, body.as_object_mut().unwrap());
+        assert_eq!(body, serde_json::json!({"max_completion_tokens":99}));
     }
 
     #[test]

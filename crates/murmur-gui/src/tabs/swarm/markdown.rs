@@ -308,10 +308,10 @@ pub(super) fn draw_markdown(ui: &mut Ui, text: &str, size: f32, color: Color) {
                     ui.painter().fill(rule, 0.0, BORDER_SUBTLE);
                 }
                 let id = ui.next_id();
-                if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Label, area) {
-                    if let (Some(first), Some(last)) = (pieces.first(), pieces.last()) {
-                        node.label(&doc.text[first.text.start..last.text.end]);
-                    }
+                if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Label, area)
+                    && let (Some(first), Some(last)) = (pieces.first(), pieces.last())
+                {
+                    node.label(&doc.text[first.text.start..last.text.end]);
                 }
             }
         }

@@ -2517,9 +2517,9 @@ fn test_activity_kinds() {
 #[test]
 fn snapshot_deletion_kills_orb_and_clears_selection() {
     let mut s = SwarmCanvasState::default();
-    let mut live = LiveDataState::default();
-    live.task_snapshot = Some(0);
-    live.task_snapshot_gen = 1;
+    let mut live = LiveDataState {
+        task_snapshot: Some(0), task_snapshot_gen: 1, ..Default::default()
+    };
     let id = "task-1".to_string();
     live.scheduled_tasks.push(ScheduledTaskRecord {
         id: id.clone(),

@@ -24,7 +24,21 @@ use crate::state::{now_epoch_ms, DaemonState};
 
 const RUNNER_TICK_SECS: u64 = 2;
 const OUTPUT_TRUNCATE_BYTES: usize = 2048;
-const FALLBACK_RESCHEDULE_MS: i64 = 300_000;
+pub(crate) const FALLBACK_RESCHEDULE_MS: i64 = 300_000;
+
+/// A rejected schedule must never appear as an armed task with no due time.
+pub(crate) fn initial_run_ms(
+    trigger: TaskTriggerKind, expr: Option<&str>, delay: Option<u64>, now: i64,
+) -> Result<i64, String> {
+    if let Some(expr) = expr { return compute_next_run_ms(expr, now); }
+    if trigger == TaskTriggerKind::Cron {
+        return Err("cron tasks require a schedule".into());
+    }
+    i64::try_from(delay.unwrap_or(0)).ok()
+        .and_then(|seconds| seconds.checked_mul(1_000))
+        .and_then(|ms| now.checked_add(ms))
+        .ok_or_else(|| "task delay out of range".into())
+}
 
 /// Spawn the background native task runner loop.
 ///
@@ -78,7 +92,11 @@ pub async fn execute_task_now(
     state: Arc<DaemonState>,
     task_id: &str,
 ) -> Result<ScheduledTaskRecord, String> {
-    execute_task(state, task_id, false).await
+    // A disconnected REST/MCP caller must not drop the future that owns
+    // the running record. Explicit cancellation still uses task_runs.
+    let id = task_id.to_owned();
+    tokio::spawn(async move { execute_task(state, &id, false).await })
+        .await.map_err(|_| "scheduled worker stopped unexpectedly".to_string())?
 }
 
 async fn execute_task(
@@ -102,7 +120,20 @@ async fn execute_task(
         {
             return Err("task is no longer due".into());
         }
-        let cwd = resolve_task_cwd(task.workspace.as_deref())?;
+        let cwd = match resolve_task_cwd(task.workspace.as_deref()) {
+            Ok(path) => path,
+            Err(message) => {
+                if due_only {
+                    task.state = TaskOrbState::Failed;
+                    task.next_run_at_ms = None;
+                    task.updated_at_ms = now;
+                    task.last_ok = Some(false);
+                    task.last_output = truncate_utf8(&message, OUTPUT_TRUNCATE_BYTES);
+                    state.upsert_scheduled_task(&task, false);
+                }
+                return Err(message);
+            }
+        };
         runs.insert(task_id.to_owned(), cancel.clone());
         task.state = TaskOrbState::Running;
         task.run_count = task.run_count.saturating_add(1);
@@ -131,19 +162,29 @@ async fn execute_task(
     task.updated_at_ms = finish_ms;
 
     // Reload current state so an external Pause/Kill during execution is respected.
-    if matches!(latest.state, TaskOrbState::Killed | TaskOrbState::Paused) {
+    if latest.state == TaskOrbState::Killed {
         task.state = latest.state;
         task.next_run_at_ms = latest.next_run_at_ms;
-    } else if !task.ephemeral_oneshot {
-        let next_ms = task
-            .cron_expr
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|expr| compute_next_run_ms(expr, finish_ms).ok())
-            .unwrap_or(finish_ms + FALLBACK_RESCHEDULE_MS);
-        task.next_run_at_ms = Some(next_ms);
-        task.state = TaskOrbState::Armed;
+    } else if !task.ephemeral_oneshot && task.trigger_kind != TaskTriggerKind::OneShot {
+        let next = task.cron_expr.as_deref().map_or_else(
+            || Ok(finish_ms + FALLBACK_RESCHEDULE_MS),
+            |expr| compute_next_run_ms(expr, finish_ms),
+        );
+        match next {
+            Ok(at) => {
+                task.next_run_at_ms = Some(at);
+                task.state = if latest.state == TaskOrbState::Paused {
+                    TaskOrbState::Paused
+                } else {
+                    TaskOrbState::Armed
+                };
+            }
+            Err(reason) => {
+                task.next_run_at_ms = None;
+                task.state = TaskOrbState::Failed;
+                task.last_output = reason;
+            }
+        }
     } else {
         task.next_run_at_ms = None;
         task.state = if ok {
@@ -342,6 +383,46 @@ async fn run_model_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creation_checks_schedule_and_delay_before_arming() {
+        let next = |kind, expr, secs| initial_run_ms(kind, expr, secs, 123);
+        assert!(next(TaskTriggerKind::Cron, None, None).is_err());
+        assert!(next(TaskTriggerKind::Cron, Some("every Monday"), None).is_err());
+        assert!(next(TaskTriggerKind::OneShot, None, Some(u64::MAX)).is_err());
+        assert_eq!(next(TaskTriggerKind::OneShot, None, Some(3)), Ok(3123));
+        assert_eq!(next(TaskTriggerKind::Cron, Some("5m"), None), Ok(300123));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_manual_request_does_not_strand_an_active_one_shot() {
+        use murmur_core::{AppConfig, TelemetryCollector, TelemetryStore};
+        use tokio::time::{sleep, timeout};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let state = Arc::new(DaemonState::new(AppConfig::default(),
+            TelemetryStore::open_in_memory().unwrap(), TelemetryCollector::new()));
+        let task = ScheduledTaskRecord {
+            id: "once".into(), name: "once".into(), trigger_kind: TaskTriggerKind::OneShot,
+            workspace: Some(dir.path().display().to_string()),
+            command: Some("touch started; sleep 0.2".into()),
+            ephemeral_oneshot: false, ..Default::default()
+        };
+        state.upsert_scheduled_task(&task, false);
+        let caller = tokio::spawn(execute_task_now(state.clone(), "once"));
+        timeout(Duration::from_secs(5), async {
+            while !dir.path().join("started").exists() { sleep(Duration::from_millis(5)).await; }
+            caller.abort();
+            while !state.get_task("once").unwrap().state.is_terminal() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let finished = state.get_task("once").unwrap();
+        assert_eq!(finished.state, TaskOrbState::Done);
+        assert_eq!(finished.next_run_at_ms, None);
+        assert!(!state.task_runs.lock().unwrap().contains_key("once"));
+    }
 
     #[cfg(unix)]
     async fn cancel_running_cron(delete: bool) {

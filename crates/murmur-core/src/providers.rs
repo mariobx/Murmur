@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::{AppConfig, RemoteProtocol};
+use crate::engines::GCLOUD_ADC_ENV_MARKER;
 
 /// Built-in BYOK (Bring Your Own Key) provider preset.
 /// Stores ONLY official public URLs and environment-variable names — NEVER raw API keys.
@@ -74,12 +75,12 @@ pub fn default_provider_presets() -> Vec<ProviderPreset> {
     vec![
         ProviderPreset {
             id: "kimi".to_string(),
-            label: "Kimi Code (Moonshot subscription & API)".to_string(),
+            label: "Kimi Code".to_string(),
             default_url: "https://api.kimi.ai/coding/v1".to_string(),
             protocol: RemoteProtocol::OpenAi,
             env_keys: vec!["KIMI_API_KEY".to_string()],
             category: "Frontier".to_string(),
-            description: "Kimi Code (Moonshot subscription & API), OpenAI-compatible chat completions"
+            description: "Kimi Code membership key for the international coding endpoint"
                 .to_string(),
         },
         ProviderPreset {
@@ -93,21 +94,22 @@ pub fn default_provider_presets() -> Vec<ProviderPreset> {
         },
         ProviderPreset {
             id: "minimax-coding".to_string(),
-            label: "MiniMax Coding Plan".to_string(),
+            label: "MiniMax (M Plan or API)".to_string(),
             default_url: "https://api.minimax.io/v1".to_string(),
             protocol: RemoteProtocol::OpenAi,
             env_keys: vec!["MINIMAX_API_KEY".to_string()],
             category: "Frontier".to_string(),
-            description: "OpenAI-compatible flat-rate monthly MiniMax Coding Plan".to_string(),
+            description: "Use an M Plan key for subscription quota or a standard key for pay-as-you-go billing".to_string(),
         },
         ProviderPreset {
             id: "moonshot".to_string(),
             label: "Moonshot / Kimi API".to_string(),
             default_url: "https://api.moonshot.ai/v1".to_string(),
             protocol: RemoteProtocol::OpenAi,
-            env_keys: vec!["MOONSHOT_API_KEY".to_string(), "KIMI_API_KEY".to_string()],
+            // Kimi Code membership and the API platform have separate keys and billing.
+            env_keys: vec!["MOONSHOT_API_KEY".to_string()],
             category: "Frontier".to_string(),
-            description: "Moonshot global OpenAI-compatible API".to_string(),
+            description: "Moonshot international pay-as-you-go API".to_string(),
         },
         ProviderPreset {
             id: "gemini".to_string(),
@@ -124,9 +126,9 @@ pub fn default_provider_presets() -> Vec<ProviderPreset> {
             label: "Google Vertex AI".to_string(),
             default_url: "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/PROJECT_ID/locations/us-central1/endpoints/openapi".to_string(),
             protocol: RemoteProtocol::OpenAi,
-            env_keys: vec!["GCLOUD_ADC".to_string()],
+            env_keys: vec![GCLOUD_ADC_ENV_MARKER.to_string()],
             category: "Google Cloud".to_string(),
-            description: "Official Vertex AI & Colab Enterprise via gcloud OAuth ADC (no API key file)"
+            description: "Set PROJECT_ID and region, then sign in using gcloud Application Default Credentials"
                 .to_string(),
         },
         ProviderPreset {
@@ -217,7 +219,7 @@ pub fn default_provider_presets() -> Vec<ProviderPreset> {
         ProviderPreset {
             id: "together".to_string(),
             label: "Together AI".to_string(),
-            default_url: "https://api.together.xyz/v1".to_string(),
+            default_url: "https://api.together.ai/v1".to_string(),
             protocol: RemoteProtocol::OpenAi,
             env_keys: vec!["TOGETHER_API_KEY".to_string()],
             category: "Fast Inference".to_string(),
@@ -243,12 +245,12 @@ pub fn default_provider_presets() -> Vec<ProviderPreset> {
         },
         ProviderPreset {
             id: "litellm".to_string(),
-            label: "LiteLLM / Bifrost".to_string(),
+            label: "LiteLLM Proxy".to_string(),
             default_url: "http://127.0.0.1:4000/v1".to_string(),
             protocol: RemoteProtocol::OpenAi,
             env_keys: vec!["LITELLM_API_KEY".to_string()],
             category: "Gateway".to_string(),
-            description: "Delegate to a local LiteLLM Proxy or Bifrost AI Gateway".to_string(),
+            description: "Local LiteLLM proxy. For Bifrost use a custom endpoint at http://127.0.0.1:8080/openai with its own virtual key.".to_string(),
         },
     ]
 }
@@ -416,21 +418,23 @@ pub fn evaluate_provider_statuses(config: &AppConfig, gateway_base_url: &str) ->
     let providers = default_provider_presets()
         .into_iter()
         .map(|preset| {
-            let detected_env_key = preset
+            // The daemon resolves ADC through gcloud, independently of environment secrets.
+            let (detected_env_key, key_source) = preset
                 .env_keys
                 .iter()
-                .find(|key| config.resolve_env_secret(key).is_some())
-                .cloned();
-            let key_source = detected_env_key
-                .as_deref()
-                .and_then(|k| config.resolve_env_secret_source(k))
-                .map(str::to_string);
+                .filter(|key| key.as_str() != GCLOUD_ADC_ENV_MARKER)
+                .find_map(|key| {
+                    config.resolve_env_secret_source(key)
+                        .map(|source| (key.clone(), source.to_owned()))
+                })
+                .unzip();
             let key_detected = detected_env_key.is_some();
             let configured = effective_nodes.iter().any(|rn| {
+                let base = rn.api_base_url();
                 rn.name.eq_ignore_ascii_case(&preset.id)
-                    || rn
-                        .api_base_url()
-                        .eq_ignore_ascii_case(preset.default_url.trim_end_matches("/v1").trim_end_matches('/'))
+                    || base.eq_ignore_ascii_case(preset.default_url.trim_end_matches("/v1").trim_end_matches('/'))
+                    // Existing endpoints keep the address their owner configured.
+                    || (preset.id == "together" && base.eq_ignore_ascii_case("https://api.together.xyz"))
             });
             ProviderStatusEntry {
                 preset,
@@ -454,6 +458,79 @@ pub fn evaluate_provider_statuses(config: &AppConfig, gateway_base_url: &str) ->
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn provider_chat_and_discovery_preserve_api_roots() {
+        use crate::config::RemoteNode;
+        let mut ids = std::collections::HashSet::new();
+        for preset in default_provider_presets() {
+            assert!(ids.insert(preset.id.clone()), "duplicate preset {}", preset.id);
+            let node = RemoteNode {
+                name: preset.id.clone(),
+                url: format!("{}/", preset.default_url),
+                ephemeral: false,
+                api_key_env: preset.env_keys.first().cloned(),
+                protocol: preset.protocol,
+            };
+            assert_eq!(node.effective_protocol(), preset.protocol, "{}", preset.id);
+            if preset.id == "anthropic" {
+                assert_eq!(node.effective_protocol(), RemoteProtocol::Anthropic);
+                assert_eq!(format!("{}/v1/messages", node.api_base_url()), "https://api.anthropic.com/v1/messages");
+            } else {
+                assert_eq!(node.effective_protocol(), RemoteProtocol::OpenAi, "{}", preset.id);
+                for path in ["models", "chat/completions"] {
+                    assert_eq!(
+                        node.openai_endpoint_url(path),
+                        format!("{}/{path}", preset.default_url),
+                        "unexpected endpoint for {}", preset.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn presets_keep_keys_and_gateway_defaults_distinct() {
+        let presets = default_provider_presets();
+        let preset = |id: &str| presets.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(preset("kimi").env_keys, ["KIMI_API_KEY"]);
+        assert_eq!(preset("moonshot").env_keys, ["MOONSHOT_API_KEY"]);
+        assert_eq!(preset("litellm").default_url, "http://127.0.0.1:4000/v1");
+        assert_eq!(preset("litellm").env_keys, ["LITELLM_API_KEY"]);
+        assert_eq!(preset("vertex").env_keys, [GCLOUD_ADC_ENV_MARKER]);
+    }
+
+    #[test]
+    fn existing_together_endpoint_is_recognized_and_adc_is_not_a_key() {
+        use crate::config::{RemoteNode, StorageConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_env_path = dir.path().join("test.env");
+        fs::write(&secrets_env_path, "GCLOUD_ADC=placeholder\n").unwrap();
+        let cfg = AppConfig {
+            secrets_env_path,
+            storage: StorageConfig {
+                dynamic_nodes_path: dir.path().join("nodes.json"),
+                ..Default::default()
+            },
+            remote_nodes: vec![RemoteNode {
+                name: "saved-provider".into(),
+                url: "https://api.together.xyz/v1/".into(),
+                ephemeral: false,
+                api_key_env: None,
+                protocol: RemoteProtocol::OpenAi,
+            }],
+            ..Default::default()
+        };
+        let resp = evaluate_provider_statuses(&cfg, "http://localhost");
+        let together = resp.providers.iter().find(|p| p.preset.id == "together").unwrap();
+        assert!(together.configured);
+        assert_eq!(together.preset.default_url, "https://api.together.ai/v1");
+        assert_eq!(cfg.remote_nodes[0].url, "https://api.together.xyz/v1/");
+        let vertex = resp.providers.iter().find(|p| p.preset.id == "vertex").unwrap();
+        assert!(!vertex.key_detected);
+        assert_eq!(vertex.detected_env_key, None);
+        assert_eq!(vertex.key_source, None);
+    }
 
     #[test]
     fn provider_presets_detect_env_keys_from_secrets_env_without_exposing_values() {
@@ -531,7 +608,7 @@ mod tests {
             .iter()
             .find(|p| p.preset.id == "minimax-coding")
             .expect("minimax-coding preset");
-        assert_eq!(minimax.preset.label, "MiniMax Coding Plan");
+        assert_eq!(minimax.preset.label, "MiniMax (M Plan or API)");
         assert_eq!(minimax.preset.default_url, "https://api.minimax.io/v1");
         assert!(minimax.key_detected);
         assert_eq!(minimax.detected_env_key.as_deref(), Some("MINIMAX_API_KEY"));
@@ -541,7 +618,7 @@ mod tests {
             .iter()
             .find(|p| p.preset.id == "kimi")
             .expect("kimi preset");
-        assert_eq!(kimi.preset.label, "Kimi Code (Moonshot subscription & API)");
+        assert_eq!(kimi.preset.label, "Kimi Code");
         assert_eq!(kimi.preset.default_url, "https://api.kimi.ai/coding/v1");
     }
 }

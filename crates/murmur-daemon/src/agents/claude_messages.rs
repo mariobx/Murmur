@@ -299,7 +299,7 @@ mod tests {
         }).collect();
         let lines = messages(&answer(&folder, rows.clone()), &folder, ID).unwrap();
         assert_eq!(lines.len(), 128);
-        for (n, pair) in lines.chunks_exact(2).enumerate() {
+        for (n, pair) in lines.as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(pair[0]["text"], format!("answer{}", n + 6));
             assert_eq!(pair[1]["text"], format!("tool{}", n + 6));
         }

@@ -1843,12 +1843,38 @@ impl DaemonState {
                     let _ = guard.delete_scheduled_task(&task.id);
                     continue;
                 }
-                // Roll recurring cron next_run_at_ms forward past restart downtime.
-                if let Some(ref expr) = task.cron_expr
+                // No native worker survives the daemon. Never replay an interrupted
+                // one-shot. Re-arm recurring work at its next future tick only.
+                let interrupted = !task.is_external && task.state == TaskOrbState::Running;
+                if interrupted {
+                    task.last_ok = None;
+                    task.last_output = "Daemon restarted before the result was recorded".into();
+                    task.updated_at_ms = boot_now_ms;
+                    task.next_run_at_ms = None;
+                    task.state = if task.ephemeral_oneshot || task.trigger_kind == TaskTriggerKind::OneShot {
+                        TaskOrbState::Failed
+                    } else {
+                        TaskOrbState::Armed
+                    };
+                }
+                let roll_forward = task.state == TaskOrbState::Armed
+                    && !task.ephemeral_oneshot && task.trigger_kind != TaskTriggerKind::OneShot
                     && task.next_run_at_ms.is_none_or(|n| n <= boot_now_ms)
-                    && let Ok(next_ms) = compute_next_run_ms(expr, boot_now_ms)
-                {
-                    task.next_run_at_ms = Some(next_ms);
+                    && (task.cron_expr.is_some() || interrupted);
+                if roll_forward {
+                    match task.cron_expr.as_deref().map(|expr| compute_next_run_ms(expr, boot_now_ms)) {
+                        Some(Ok(next)) => task.next_run_at_ms = Some(next),
+                        Some(Err(reason)) => {
+                            task.state = TaskOrbState::Failed;
+                            task.next_run_at_ms = None;
+                            task.last_output = reason;
+                        }
+                        None => task.next_run_at_ms = Some(boot_now_ms + crate::task_runner::FALLBACK_RESCHEDULE_MS),
+                    }
+                }
+                // Native lookups and the due scanner read SQLite, not initial_hive.
+                if (interrupted || roll_forward) && let Err(err) = guard.upsert_scheduled_task(&task) {
+                    warn!(error = %err, "could not persist recovered task");
                 }
                 if task.is_external {
                     initial_external_tasks.insert(task.id.clone(), task.clone());
@@ -2128,7 +2154,7 @@ impl DaemonState {
     }
 
     /// Advances overdue external hook-observed cron schedules to their next fire window,
-    /// transitions expired external one-shot timers (`schedule(DurationSeconds=...)`) to `Done`
+    /// transitions expired external one-shot timers (`schedule(DurationSeconds=...)`) to `Killed`
     /// after a 15-second grace window so they do not stay `Armed` forever with negative
     /// countdowns, expires external crons that miss 2 consecutive scheduled ticks without a
     /// real `PreInvocation` heartbeat (for example after being cancelled via a mismatched task ID),
@@ -2175,10 +2201,9 @@ impl DaemonState {
                 continue;
             }
             if task.trigger_kind == TaskTriggerKind::OneShot || task.ephemeral_oneshot {
-                task.state = TaskOrbState::Done;
-                task.last_run_at_ms = task.next_run_at_ms;
-                task.last_ok = Some(true);
-                task.run_count = task.run_count.saturating_add(1);
+                // A deadline alone is not evidence that the vendor ran the task.
+                task.state = TaskOrbState::Killed;
+                task.last_output = "Timer expired without a vendor event".into();
                 task.next_run_at_ms = None;
                 task.updated_at_ms = now_ms;
                 self.upsert_scheduled_task(&task, true);
@@ -2215,6 +2240,10 @@ impl DaemonState {
     pub fn set_task_state(&self, id: &str, next: TaskOrbState) -> Option<ScheduledTaskRecord> {
         let mut runs = self.task_runs.lock().unwrap_or_else(|e| e.into_inner());
         let mut task = self.get_task(id)?;
+        // A late resume or pause must never resurrect a cancelled record.
+        if task.state == TaskOrbState::Killed && next != TaskOrbState::Killed {
+            return None;
+        }
         if next == TaskOrbState::Killed {
             if let Some(cancel) = runs.remove(id) {
                 cancel.cancel();
@@ -4918,6 +4947,37 @@ mod tests {
     }
 
     #[test]
+    fn restart_recovers_native_jobs_in_the_store_without_replaying_one_shots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("restart.db");
+        let store = TelemetryStore::open(&path).unwrap();
+        for (id, state, once) in [
+            ("overdue", TaskOrbState::Armed, false),
+            ("interrupted", TaskOrbState::Running, false),
+            ("once", TaskOrbState::Running, true),
+            ("paused", TaskOrbState::Paused, false),
+        ] {
+            store.upsert_scheduled_task(&ScheduledTaskRecord {
+                id: id.into(), state, ephemeral_oneshot: once,
+                cron_expr: (!once).then(|| "5m".into()),
+                next_run_at_ms: Some(100), ..Default::default()
+            }).unwrap();
+        }
+        let before = now_epoch_ms();
+        let state = DaemonState::new(AppConfig::default(), store, TelemetryCollector::new());
+        for id in ["overdue", "interrupted"] {
+            let t = state.get_task(id).unwrap();
+            assert_eq!(t.state, TaskOrbState::Armed);
+            assert!(t.next_run_at_ms.unwrap() > before);
+        }
+        let once = state.get_task("once").unwrap();
+        assert_eq!(once.state, TaskOrbState::Failed);
+        assert_eq!(once.next_run_at_ms, None);
+        assert_eq!(once.last_ok, None);
+        assert_eq!(state.get_task("paused").unwrap().state, TaskOrbState::Paused);
+    }
+
+    #[test]
     fn external_recurring_cron_persists_across_daemon_restart_while_ephemeral_cmd_does_not() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("murmur_restart_test.sqlite3");
@@ -5101,7 +5161,7 @@ mod tests {
     }
 
     #[test]
-    fn external_scheduled_tasks_reconcile_completes_overdue_oneshot_and_rolls_cron_forward() {
+    fn external_scheduled_tasks_reconcile_expires_overdue_oneshot_and_rolls_cron_forward() {
         let store = TelemetryStore::open_in_memory().unwrap();
         let state = DaemonState::new(AppConfig::default(), store, TelemetryCollector::new());
         let now = now_epoch_ms();
@@ -5197,10 +5257,13 @@ mod tests {
         assert_eq!(updated, 2);
 
         let deadline = state.get_task("ext-sched-deadline").unwrap();
-        assert_eq!(deadline.state, TaskOrbState::Done);
+        assert_eq!(deadline.state, TaskOrbState::Killed);
         assert_eq!(deadline.next_run_at_ms, None);
-        assert_eq!(deadline.last_ok, Some(true));
-        assert_eq!(deadline.run_count, 1);
+        assert_eq!(deadline.last_ok, None);
+        assert_eq!(deadline.last_run_at_ms, None);
+        assert_eq!(deadline.run_count, 0);
+        assert!(state.set_task_state(&deadline.id, TaskOrbState::Armed).is_none());
+        assert!(state.set_task_state(&deadline.id, TaskOrbState::Paused).is_none());
 
         let hourly = state.get_task("ext-sched-hourly").unwrap();
         assert_eq!(hourly.state, TaskOrbState::Armed);

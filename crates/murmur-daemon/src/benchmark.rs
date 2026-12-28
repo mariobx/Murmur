@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use murmur_core::{BackendKind, BenchmarkRecord, HardwareSnapshot, SecretString};
+use murmur_core::{BackendKind, BenchmarkRecord, HardwareSnapshot, RemoteNode, RemoteProtocol, SecretString};
 use serde_json::{Value, json};
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -95,7 +95,7 @@ struct SseStats {
     failed: bool,
 }
 
-fn process_sse_line(line_bytes: &[u8], start: Instant, stats: &mut SseStats) {
+fn process_sse_line(line_bytes: &[u8], start: Instant, stats: &mut SseStats, protocol: RemoteProtocol) {
     let Ok(raw) = std::str::from_utf8(line_bytes) else {
         return;
     };
@@ -107,7 +107,7 @@ fn process_sse_line(line_bytes: &[u8], start: Instant, stats: &mut SseStats) {
         return;
     };
     let payload = payload_raw.trim();
-    if payload == "[DONE]" {
+    if protocol == RemoteProtocol::OpenAi && payload == "[DONE]" {
         stats.done = true;
         return;
     }
@@ -117,6 +117,36 @@ fn process_sse_line(line_bytes: &[u8], start: Instant, stats: &mut SseStats) {
 
     if !value["error"].is_null() || value["type"] == "error" {
         stats.failed = true;
+        return;
+    }
+    if protocol != RemoteProtocol::OpenAi {
+        use crate::sdk_bridge::{NormalizedEvent, parse_anthropic_sse_chunk, parse_gemini_chunk};
+        let events = if protocol == RemoteProtocol::Anthropic {
+            // The final usage event can precede message_stop.
+            stats.done |= value["type"] == "message_stop";
+            stats.failed |= matches!(value["delta"]["stop_reason"].as_str(), Some("refusal" | "error"));
+            parse_anthropic_sse_chunk(&value)
+        } else {
+            if let Some(reason) = value["candidates"][0]["finishReason"].as_str() {
+                stats.finished = matches!(reason, "STOP" | "MAX_TOKENS");
+                stats.failed |= !stats.finished;
+            }
+            parse_gemini_chunk(&value)
+        };
+        for event in events {
+            match event {
+                NormalizedEvent::Text(t) | NormalizedEvent::Thinking(t) if !t.is_empty() => {
+                    stats.ttft_ms.get_or_insert_with(|| start.elapsed().as_secs_f64() * 1000.0);
+                    stats.delta_chunks = stats.delta_chunks.saturating_add(1);
+                }
+                NormalizedEvent::Usage { prompt_tokens, completion_tokens, .. } => {
+                    let count = |n: u64| n.min(u32::MAX as u64) as u32;
+                    stats.usage_prompt_tokens = prompt_tokens.map(count).or(stats.usage_prompt_tokens);
+                    stats.usage_completion_tokens = completion_tokens.map(count).or(stats.usage_completion_tokens);
+                }
+                _ => {}
+            }
+        }
         return;
     }
     match value["choices"][0]["finish_reason"].as_str() {
@@ -209,7 +239,7 @@ fn validate_stream(stats: &SseStats) -> Result<(), String> {
 fn partial_and_failed_benchmarks_cannot_count_as_passes() {
     let mut stats = SseStats::default();
     let mut feed = |row: &[u8]| {
-        process_sse_line(row, Instant::now(), &mut stats);
+        process_sse_line(row, Instant::now(), &mut stats, RemoteProtocol::OpenAi);
         validate_stream(&stats)
     };
     assert!(feed(br#"data: {"choices":[{"delta":{"content":"start"}}]}"#).is_err());
@@ -384,6 +414,18 @@ pub async fn run_streaming_benchmark<F>(
 where
     F: Fn() -> HardwareSnapshot + Send + Sync,
 {
+    run_benchmark_for_node(client, cfg, None, hw_sampler).await
+}
+
+pub(crate) async fn run_benchmark_for_node<F>(
+    client: &reqwest::Client,
+    cfg: &BenchmarkConfig,
+    remote: Option<&RemoteNode>,
+    hw_sampler: F,
+) -> Result<BenchmarkRecord, String>
+where
+    F: Fn() -> HardwareSnapshot + Send + Sync,
+{
     if cfg.is_image {
         return run_image_benchmark(client, cfg, hw_sampler).await;
     }
@@ -396,30 +438,48 @@ where
         return Err("benchmark model cannot be empty".to_string());
     }
 
-    let url = format!("{base}/v1/chat/completions");
-    let body = json!({
+    let protocol = remote.map(RemoteNode::effective_protocol).unwrap_or_default();
+    let mut body = json!({
         "model": cfg.model,
-        "messages": [
-            { "role": "user", "content": cfg.prompt }
-        ],
+        "messages": [{ "role": "user", "content": cfg.prompt }],
         "stream": true,
         "max_tokens": cfg.max_tokens,
-        "temperature": 0.0,
-        "stream_options": { "include_usage": true },
     });
-
-    let mut req = client.post(&url).json(&body);
-    if let Some(secret) = cfg.api_key.as_ref() {
-        let raw = secret.expose().trim();
-        if !raw.is_empty() {
-            req = req.bearer_auth(raw);
+    let key = cfg.api_key.as_ref().map(|k| k.expose().trim()).filter(|k| !k.is_empty());
+    let req = match (protocol, remote) {
+        (RemoteProtocol::Anthropic, Some(_)) => {
+            let payload = crate::sdk_bridge::openai_req_to_anthropic(&body, &cfg.model);
+            let mut req = client.post(format!("{base}/v1/messages"))
+                .header("anthropic-version", "2023-06-01").json(&payload);
+            if let Some(k) = key { req = req.header("x-api-key", k); }
+            req
         }
-    }
+        (RemoteProtocol::Gemini, Some(node)) => {
+            let root = crate::sdk_bridge::gemini_api_root(node);
+            let model = cfg.model.strip_prefix("models/").unwrap_or(&cfg.model);
+            let url = format!("{root}/v1beta/models/{model}:streamGenerateContent?alt=sse");
+            let mut req = client.post(url).json(&crate::sdk_bridge::openai_req_to_gemini(&body));
+            if let Some(k) = key { req = req.header("x-goog-api-key", k); }
+            req
+        }
+        _ => {
+            let url = remote.map(|node| node.openai_endpoint_url("chat/completions"))
+                .unwrap_or_else(|| format!("{base}/v1/chat/completions"));
+            if remote.is_none() { body["temperature"] = json!(0.0); }
+            body["stream_options"] = json!({"include_usage": true});
+            if let Some(obj) = body.as_object_mut() {
+                crate::router::normalize_openai_limit(&url, obj);
+            }
+            let mut req = client.post(url).json(&body);
+            if let Some(k) = key { req = req.bearer_auth(k); }
+            req
+        }
+    }.timeout(Duration::from_secs(300));
 
     let mut hw = HwAccumulator::default();
     let start = Instant::now();
     let mut last_sample = start;
-    hw.record(&hw_sampler());
+    if remote.is_none() { hw.record(&hw_sampler()); }
 
     let response = req
         .send()
@@ -464,14 +524,14 @@ where
             let trimmed = trimmed
                 .strip_suffix(b"\r")
                 .unwrap_or(trimmed);
-            process_sse_line(trimmed, start, &mut stats);
+            process_sse_line(trimmed, start, &mut stats, protocol);
             if stats.failed || stats.done {
                 break;
             }
         }
 
         if last_sample.elapsed() >= HW_SAMPLE_INTERVAL {
-            hw.record(&hw_sampler());
+            if remote.is_none() { hw.record(&hw_sampler()); }
             last_sample = Instant::now();
         }
 
@@ -482,14 +542,15 @@ where
 
     if !stats.done && !line_buf.is_empty() {
         let trimmed = line_buf.strip_suffix(b"\r").unwrap_or(&line_buf);
-        process_sse_line(trimmed, start, &mut stats);
+        process_sse_line(trimmed, start, &mut stats, protocol);
     }
 
     let elapsed_s = start.elapsed().as_secs_f64();
-    hw.record(&hw_sampler());
+    if remote.is_none() { hw.record(&hw_sampler()); }
 
     validate_stream(&stats)?;
     let mut tags = cfg.tags.clone();
+    if remote.is_some() { tags.push("REMOTE_HW_UNAVAILABLE".into()); }
     if stats.timings_predicted_n.is_none() && stats.usage_completion_tokens.is_none() {
         tags.push("CHUNK_COUNT".into());
         if stats.timings_decode_tps.is_none() { tags.push("CHUNK_RATE".into()); }
@@ -640,6 +701,67 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn remote_benchmarks_use_native_paths_and_never_sample_local_hardware() {
+        use axum::Json;
+        let app = Router::new()
+            .route("/v1/messages", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["x-api-key"], "fixture");
+                assert_eq!(headers["anthropic-version"], "2023-06-01");
+                assert_eq!(body["max_tokens"], 16);
+                assert_eq!(body["stream"], true);
+                concat!(
+                    r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}"#, "\n",
+                    r#"data: {"type":"message_delta","usage":{"output_tokens":3},"delta":{"stop_reason":"end_turn"}}"#, "\n",
+                    r#"data: {"type":"message_stop"}"#,
+                )
+            }))
+            .route("/v1beta/models/{action}", post(|headers: HeaderMap, uri: axum::http::Uri, Json(body): Json<Value>| async move {
+                assert_eq!(headers["x-goog-api-key"], "fixture");
+                assert_eq!(uri, "/v1beta/models/test:streamGenerateContent?alt=sse");
+                assert_eq!(body["generationConfig"]["maxOutputTokens"], 16);
+                assert_eq!(body["contents"][0]["parts"][0]["text"], "hi");
+                r#"data: {"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":4}}"#
+            }))
+            .route("/v1beta/openai/chat/completions", post(|headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer fixture");
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"completion_tokens\":5}}\ndata: [DONE]"
+            }));
+        let root = spawn_server(app).await;
+        for (protocol, suffix, tokens) in [
+            (RemoteProtocol::Anthropic, "/v1", 3),
+            (RemoteProtocol::Gemini, "/v1beta", 4),
+            (RemoteProtocol::OpenAi, "/v1beta/openai", 5),
+        ] {
+            let node = RemoteNode { name: "fixture".into(), url: format!("{root}{suffix}"),
+                ephemeral: false, api_key_env: None, protocol };
+            let cfg = BenchmarkConfig {
+                model: "test".into(), display_name: "test".into(), backend: BackendKind::Remote,
+                engine_override: None, base_url: node.api_base_url(), api_key: Some(SecretString::new("fixture")),
+                max_tokens: 16, prompt: "hi".into(), quant: String::new(), size_gb: 0.0,
+                context_tested: 16, tags: Vec::new(), is_image: false,
+            };
+            let result = run_benchmark_for_node(&reqwest::Client::new(), &cfg, Some(&node),
+                || panic!("remote benchmark sampled local hardware")).await.unwrap();
+            assert_eq!(result.total_tokens, tokens);
+            assert_eq!(result.avg_power_w, 0.0);
+            assert!(result.tags.iter().any(|t| t == "REMOTE_HW_UNAVAILABLE"));
+        }
+    }
+
+    #[test]
+    fn native_benchmarks_reject_partial_and_refused_streams() {
+        for (protocol, row) in [
+            (RemoteProtocol::Anthropic, r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#),
+            (RemoteProtocol::Gemini, r#"data: {"candidates":[{"finishReason":"SAFETY"}]}"#),
+            (RemoteProtocol::Anthropic, r#"data: {"type":"error","error":{"message":"overloaded"}}"#),
+        ] {
+            let mut stats = SseStats::default();
+            process_sse_line(row.as_bytes(), Instant::now(), &mut stats, protocol);
+            assert!(validate_stream(&stats).is_err());
+        }
     }
 
     #[tokio::test]

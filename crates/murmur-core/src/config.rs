@@ -137,7 +137,9 @@ impl RemoteNode {
             return String::new();
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.ends_with("/v1beta/openai") || lower.ends_with("/openai") {
+        if ["/openai", "/endpoints/openapi", "/paas/v4"]
+            .iter().any(|root| lower.ends_with(root))
+        {
             format!("{trimmed}/{sub}")
         } else {
             let base = self.api_base_url();

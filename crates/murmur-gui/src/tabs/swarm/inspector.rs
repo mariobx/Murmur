@@ -2994,7 +2994,9 @@ pub(super) fn draw_endpoint_reliability_scorecard(
             if b.ttft_ms > 0.0 {
                 parts.push(format!("TTFT {:.0}ms", b.ttft_ms));
             }
-            if b.tok_per_w > 0.0 && !b.tags.iter().any(|tag| tag == "CHUNK_COUNT") {
+            if b.tok_per_w > 0.0 && !b.engine.starts_with("remote:")
+                && !b.tags.iter().any(|tag| tag == "CHUNK_COUNT")
+            {
                 parts.push(format!("{:.2} t/W", b.tok_per_w));
             }
             ui.styled_text(&parts.join(" · "), TextStyle::new(10.0).mono(), TEXT_SECONDARY);

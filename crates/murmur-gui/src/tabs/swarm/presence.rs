@@ -528,9 +528,11 @@ mod tests {
 
     #[test]
     fn reconnect_grace_expires_and_even_a_selected_last_peer_leaves() {
-        let mut canvas = SwarmCanvasState::default();
-        canvas.selection = Some(SwarmSelection::Core(KEY.into()));
-        canvas.focused_core_key = Some(KEY.into());
+        let mut canvas = SwarmCanvasState {
+            selection: Some(SwarmSelection::Core(KEY.into())),
+            focused_core_key: Some(KEY.into()),
+            ..Default::default()
+        };
         let mut data = live(LendingState::Ready);
         for (time, expected) in [
             (1089, "CONNECTED"),
