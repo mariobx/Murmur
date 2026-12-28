@@ -3567,22 +3567,15 @@ impl SwarmGraph {
         needs_fast_repaint
     }
 
-    pub(super) fn build_wire_geometries(
+    /// Screen-space obstacles shared by wire labels and question cards.
+    pub(super) fn card_obstacles(
         &self,
         camera: SwarmCamera,
         viewport_center: Vec2,
-        selection: &Option<SwarmSelection>,
-        hovered: &HitTarget,
-        hovered_dock_node: Option<&str>,
-        focused_core: Option<&str>,
-    ) -> Vec<ComputedWireGeom> {
-        let mut out = Vec::new();
-        let zoom = camera.zoom;
-        let cores = self.active_cores();
-
-        // Collect all node & spark screen rects so mid-wire pills never overlap ANY entity.
+        cores: &[(String, Vec2, SwarmOrchestratorState)],
+    ) -> Vec<Rect> {
         let mut obstacles: Vec<Rect> = Vec::new();
-        for &(_, core_pos, _) in &cores {
+        for &(_, core_pos, _) in cores {
             obstacles.push(
                 camera
                     .world_rect_to_screen(core_pos, CORE_SIZE, viewport_center)
@@ -3629,6 +3622,23 @@ impl SwarmGraph {
                 );
             }
         }
+        obstacles
+    }
+
+    pub(super) fn build_wire_geometries(
+        &self,
+        camera: SwarmCamera,
+        viewport_center: Vec2,
+        selection: &Option<SwarmSelection>,
+        hovered: &HitTarget,
+        hovered_dock_node: Option<&str>,
+        focused_core: Option<&str>,
+    ) -> Vec<ComputedWireGeom> {
+        let mut out = Vec::new();
+        let zoom = camera.zoom;
+        let cores = self.active_cores();
+
+        let obstacles = self.card_obstacles(camera, viewport_center, &cores);
 
         let mut placed_pills: Vec<Rect> = Vec::new();
         let find_clear_pill = |p0: Vec2,

@@ -569,6 +569,56 @@ fn render_providers_scrolled_and_compact() {
 }
 
 #[test]
+fn render_connected_question() {
+    let (out_dir, _tmp_guard) = screenshot_output_dir();
+    let (w, h) = (1280u32, 800u32);
+    let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
+    let mut app = MurmurApp::with_demo_data(1);
+    app.swarm_preview_question(false);
+    app.set_accent_preset(AccentPreset::ProMonochrome);
+    app.setup(&mut host.ctx);
+    for _ in 0..16 {
+        host.step(&mut app, 1.0 / 60.0, &[]);
+    }
+    let compact = host.pixels();
+    let badge = "swarm_question_compact.png";
+    assert_oled_black_gutters(badge, &compact, w, h);
+    save_and_verify_png(&out_dir.join(badge), w, h, &compact);
+
+    // A lone idle core leaves the space to its right clear for the question.
+    // Locate the visible badge there independently of the layout code.
+    let mut rows = (200..620)
+        .filter(|&y| max_band_luma(&compact, w, y, y + 1, 820, 910) > 64.0);
+    let top = rows.next().expect("missing question beside the live core");
+    let bottom = rows.next_back().expect("question badge has no height");
+    let center = vec2(865.0, (top + bottom) as f32 * 0.5);
+    // The space between the agent and question must carry a continuous wire.
+    let wire_visible = |rgba: &[u8]| (765..795).all(|x|
+        max_band_luma(rgba, w, top, bottom, x, x + 1) > 48.);
+    assert!(wire_visible(&compact), "detached badge");
+    for event in [
+        Event::PointerMoved(center),
+        Event::PointerDown,
+        Event::PointerUp,
+        Event::PointerMoved(vec2(4.0, 4.0)),
+    ] {
+        host.step(&mut app, 1.0 / 60.0, &[event]);
+    }
+    for _ in 0..16 {
+        host.step(&mut app, 1.0 / 60.0, &[]);
+    }
+    let expanded = host.pixels();
+    assert!(wire_visible(&expanded), "detached expanded question");
+    let panel = "swarm_question_expanded.png";
+    assert_oled_black_gutters(panel, &expanded, w, h);
+    save_and_verify_png(&out_dir.join(panel), w, h, &expanded);
+    assert!(
+        region_diff_fraction(&compact, &expanded, w, 200, 700, 790, 1170) > 0.1,
+        "clicking the badge at {center:?} did not expand the question"
+    );
+}
+
+#[test]
 fn render_swarm_all_states_and_inspectors() {
     let (out_dir, _tmp_guard) = screenshot_output_dir();
 

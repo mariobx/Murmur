@@ -163,6 +163,14 @@ impl MurmurApp {
     }
 
     #[doc(hidden)]
+    pub fn swarm_preview_question(&mut self, expanded: bool) {
+        if let Some(live) = self.demo_state.as_mut() {
+            self.swarm_state = SwarmCanvasState::default();
+            self.swarm_state.preview_question(live, expanded);
+        }
+    }
+
+    #[doc(hidden)]
     pub fn swarm_seed_long_badge_idle(&mut self) {
         self.swarm_state = SwarmCanvasState::default();
         if let Some(ref mut live) = self.demo_state {

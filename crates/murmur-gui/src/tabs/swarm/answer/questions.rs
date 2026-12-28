@@ -25,6 +25,7 @@ struct Draft {
     height: Option<f32>,
     entries: BTreeMap<String, Entry>,
     sending: Option<u64>,
+    pulse: Option<(usize, bool, f64)>,
 }
 
 #[derive(Clone, Default)]
@@ -101,13 +102,15 @@ impl Questions {
         }
         let page = draft.page.min(fields.len().saturating_sub(1));
         draft.page = page;
+        let ink = AskInk::new(agent);
         let scope = ui.make_id(("question", &key, page));
-        ui.scope_id(scope, |ui| draw_tinted_card(ui, SEMANTIC_TEAL, |ui| {
+        ui.scope_id(scope, |ui| draw_tinted_card(ui, ink.accent, |ui| {
             ui.spacing = 5.0;
             if fields.is_empty() {
-                eyebrow(ui, "QUESTION", SEMANTIC_TEAL);
+                eyebrow(ui, "QUESTION", ink.accent);
             } else {
-                eyebrow(ui, &format!("QUESTION   {}/{}", page + 1, fields.len()), SEMANTIC_TEAL);
+                eyebrow(ui, &format!("QUESTION   {}/{}", page + 1, fields.len()), ink.accent);
+                ink.progress(ui, page, fields.len());
             }
             if !message.is_empty() {
                 ui.styled_text(message, small(13.0).weight(Weight::Semibold).wrap(ui.available_width()), TEXT_PRIMARY);
@@ -120,7 +123,7 @@ impl Questions {
             let mut valid = false;
             if let Some(field) = fields.get(page) {
                 let entry = draft.entries.entry(field.key.clone()).or_default();
-                *typing |= draw_field(ui, field, entry);
+                *typing |= draw_field(ui, field, entry, ink.accent);
                 valid = validate_field(field, entry).is_ok();
             } else {
                 ui.styled_text("This agent supplied no supported form fields.", small(12.0).wrap(ui.available_width()), TEXT_MUTED);
@@ -172,7 +175,7 @@ impl Questions {
     }
 }
 
-fn draw_field(ui: &mut Ui, field: &Field, entry: &mut Entry) -> bool {
+fn draw_field(ui: &mut Ui, field: &Field, entry: &mut Entry, accent: Color) -> bool {
     let label = if field.required {
         crate::requests::plain(&field.title)
     } else {
@@ -202,7 +205,7 @@ fn draw_field(ui: &mut Ui, field: &Field, entry: &mut Entry) -> bool {
                 ui.styled_text("Select all that apply", small(11.5), TEXT_SECONDARY);
             }
             for option in options {
-                draw_pick(ui, &option.value, &option.label, *many, entry);
+                draw_pick(ui, &option.value, &option.label, *many, entry, accent);
                 if !option.description.is_empty() {
                     ui.styled_text(
                         &option.description,
@@ -227,7 +230,7 @@ fn draw_field(ui: &mut Ui, field: &Field, entry: &mut Entry) -> bool {
         }
         FieldKind::YesNo => {
             for (value, label) in [("yes", "Yes"), ("no", "No")] {
-                draw_pick(ui, value, label, false, entry);
+                draw_pick(ui, value, label, false, entry, accent);
             }
             false
         }
@@ -256,7 +259,7 @@ fn draw_field(ui: &mut Ui, field: &Field, entry: &mut Entry) -> bool {
     }
 }
 
-fn draw_pick(ui: &mut Ui, value: &str, label: &str, many: bool, entry: &mut Entry) {
+fn draw_pick(ui: &mut Ui, value: &str, label: &str, many: bool, entry: &mut Entry, accent: Color) {
     let picked = entry.picks.iter().any(|x| x == value);
     let width = ui.available_width();
     let layout = ui.layout_text(label, &small(13.0).wrap((width - 36.0).max(1.0)));
@@ -271,13 +274,13 @@ fn draw_pick(ui: &mut Ui, value: &str, label: &str, many: bool, entry: &mut Entr
     } else {
         Corner::Capsule
     };
-    let tint = if picked { SEMANTIC_TEAL } else { BORDER_STRONG };
+    let tint = if picked { accent } else { BORDER_STRONG };
     let mut p = ui.painter();
     p.fill(
         response.rect,
         8.0,
         if picked {
-            SEMANTIC_TEAL.alpha(0.15)
+            accent.alpha(0.15)
         } else if response.hovered {
             BG_ELEVATED
         } else {
@@ -308,19 +311,34 @@ fn draw_pick(ui: &mut Ui, value: &str, label: &str, many: bool, entry: &mut Entr
     }
 }
 
-fn anchored(bounds: Rect, core: Rect, size: Vec2) -> Rect {
-    let right = core.max.x + 12.0;
-    let left = core.min.x - size.x - 12.0;
-    let x = if right + size.x <= bounds.max.x || left < bounds.min.x {
-        right
-    } else {
-        left
-    };
-    let min = vec2(
-        x.clamp(bounds.min.x, (bounds.max.x - size.x).max(bounds.min.x)),
-        (core.min.y - 4.0).clamp(bounds.min.y, (bounds.max.y - size.y).max(bounds.min.y)),
-    );
-    Rect::from_min_size(min, size)
+mod card;
+use card::*;
+
+impl SwarmCanvasState {
+    pub(crate) fn preview_question(&mut self, live: &mut LiveDataState, expanded: bool) {
+        let form = Request::question(&serde_json::json!({"form":{"properties":{
+            "focus":{"type":"string","title":"Which part of Swarm should I test first?",
+                "enum":["Worker colors and sparks","Question placement","Both"]},
+            "scope":{"type":"string","title":"Which project should I use?"}
+        },"required":["focus","scope"]}}));
+        let agent = AgentView {
+            id: "demo".into(), node: "Antigravity · Murmur".into(), session_id: "demo-session".into(),
+            folder: "/demo/Murmur".into(), pending_questions: vec![(1,form)], ..Default::default()
+        };
+        live.swarm_orchestrator = SwarmOrchestratorState {
+            name: agent.node.clone(), workspace: Some("Murmur".into()), workspace_path: Some(agent.folder.clone()),
+            active_sessions: vec![agent.session_id.clone()], updated_at_ms: 1_766_500_000_000,
+            ..Default::default()
+        };
+        live.swarm_orchestrators = vec![live.swarm_orchestrator.clone()];
+        live.agents.on = true;
+        live.agents.access = crate::agents::Access::In;
+        live.agents.lost = false;
+        let forms = &mut self.chat.answers.questions;
+        forms.session = live.agents.session;
+        forms.expanded = expanded.then(||KeyForForm::new(&agent,1));
+        live.agents.agents = vec![agent];
+    }
 }
 
 pub(in super::super) fn draw_questions(
@@ -329,6 +347,7 @@ pub(in super::super) fn draw_questions(
     viewport: Vec2,
     state: &mut SwarmCanvasState,
     live: &LiveDataState,
+    brands: &BrandTextureAtlas,
 ) -> Option<AgentCommand> {
     let native = state.chat.native_questions(live);
     if !live.agents.on
@@ -353,28 +372,14 @@ pub(in super::super) fn draw_questions(
         .chain(native)
         .filter(|a| !a.ended && !a.pending_questions.is_empty())
     {
-        let key = SwarmGraph::normalize_orch_key(&agent.node);
-        let core = cores
-            .iter()
-            .find(|(_, _, o)| {
-                !agent.session_id.is_empty() && o.active_sessions.contains(&agent.session_id)
-            })
-            .or_else(|| {
-                cores.iter().find(|(k, _, o)| {
-                    k == &key
-                        && o.workspace_path
-                            .as_ref()
-                            .is_none_or(|path| path == &agent.folder)
-                })
-            });
-        // If the hook hasn't created a core yet, keep the agent identifiable by name.
-        let rect = core
-            .map(|(_, pos, _)| state.camera.world_rect_to_screen(*pos, CORE_SIZE, viewport))
-            .unwrap_or_else(|| Rect::from_min_size(bounds.min, Vec2::ZERO));
+        let rect = question_core(agent, &cores)
+            .map(|pos| state.camera.world_rect_to_screen(pos, CORE_SIZE, viewport))
+            .filter(|r| bounds.contains(r.center()));
         for (request, form) in &agent.pending_questions {
             pending.push((KeyForForm::new(agent, *request), agent, form, rect));
         }
     }
+    let obstacles = state.live_graph.card_obstacles(state.camera, viewport, &cores);
     let forms = &mut state.chat.answers.questions;
     let Some(index) = pending
         .iter()
@@ -382,36 +387,23 @@ pub(in super::super) fn draw_questions(
     else {
         let mut placed = Vec::new();
         for (key, agent, form, core) in &pending {
-            let draft = forms.drafts.get(key);
-            let n = if let Request::Question { fields, .. } = form {
-                fields.len()
-            } else {
-                0
-            };
-            let page = draft.map_or(1, |d| d.page + 1);
-            let w = bounds.width().min(204.0);
-            let mut rect = anchored(bounds, *core, vec2(w, 40.0));
-            while placed.iter().any(|r: &Rect| r.intersects(&rect)) {
-                let top = rect.max.y + 5.0;
-                if top + rect.height() > bounds.max.y {
-                    break;
-                }
-                rect = Rect::from_min_size(vec2(rect.min.x, top), rect.size());
-            }
-            if placed.iter().any(|r| r.intersects(&rect)) {
+            let size = vec2(bounds.width().min(238.0), 64.0);
+            let rect = anchored(bounds, *core, size, &obstacles, &placed);
+            if placed.iter().any(|r: &Rect| r.intersects(&rect)) {
                 continue;
             }
             placed.push(rect);
+            let ink = AskInk::new(agent);
+            let draft = forms.drafts.entry(key.clone()).or_default();
+            let pulse = draft.pulse(ctx, false);
             Panel::new(("question_badge", key), rect)
                 .order(Order::Window)
                 .material(card_glass_material(false))
-                .corner(Corner::Radius(13.0))
-                .padding(6.0)
+                .corner(Corner::Radius(15.0))
+                .padding(0.0)
                 .show(ctx, |ui| {
-                    let who = truncate_chars(&agent.node, if w > 190.0 { 14 } else { 9 });
-                    let label = format!("{who}  ·  Ask {page}/{}", n.max(1));
-                    let width = ui.available_width();
-                    if swarm_hud_button(ui, &label, Some(SEMANTIC_TEAL), width, true, false) {
+                    ink.connect(ui, bounds, *core, rect, pulse);
+                    if ink.badge(ui, agent, brands, form, draft.page) {
                         forms.expanded = Some(key.clone());
                         ui.ctx.set_focus(None);
                         ui.ctx.request_repaint();
@@ -429,7 +421,9 @@ pub(in super::super) fn draw_questions(
         .unwrap_or(max_h)
         .min(max_h);
     let size = vec2(bounds.width().min(388.0), height);
-    let rect = anchored(bounds, *core, size);
+    let rect = anchored(bounds, *core, size, &obstacles, &[]);
+    let ink = AskInk::new(agent);
+    let pulse = forms.drafts.entry(key.clone()).or_default().pulse(ctx, true);
     let mut command = None;
     let mut typing = false;
     let mut mat = card_glass_material(false);
@@ -440,8 +434,11 @@ pub(in super::super) fn draw_questions(
         .corner(Corner::Radius(16.0))
         .padding(12.0)
         .show(ctx, |ui| {
+            ink.connect(ui, bounds, *core, rect, pulse);
             ui.spacing = 6.0;
             ui.horizontal(|ui| {
+                let icon = ui.allocate(vec2(26., 28.));
+                ink.emblem(ui, agent, brands, icon.center(), 12.);
                 let extra = if pending.len() > 1 { 79.0 } else { 0.0 };
                 let w = (ui.available_width() - 38.0 - extra).max(20.0);
                 let name = truncate_chars(&agent.node, (w / 7.8) as usize);

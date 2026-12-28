@@ -2564,7 +2564,7 @@ pub fn show_swarm_fullscreen(
             min: vec2(area.min.x + inset_x, hud_rect.max.y + 10.0),
             max: vec2(area.min.x + usable_w - inset_x, area.max.y - 52.0),
         };
-        if let Some(command) = draw_questions(ctx, bounds, viewport_center, state, live) {
+        if let Some(command) = draw_questions(ctx, bounds, viewport_center, state, live, brands) {
             action = SwarmAction::Agent(command);
         } else if action == SwarmAction::None && let Some(refresh) = state.chat.question_refresh(live) {
             action = SwarmAction::Agent(refresh);
