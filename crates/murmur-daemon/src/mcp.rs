@@ -111,7 +111,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "parent_request_id": { "type": "string", "description": "Parent request ID for nested calls." },
                     "task_type": { "type": "string", "description": "Task type for routing." },
                     "route_reason": { "type": "string", "description": "Reason for this routing decision." },
-                    "max_tokens": { "type": "integer", "description": "Maximum tokens to generate." },
+                    "max_tokens": { "type": "integer", "description": "Maximum tokens to generate. An answer cut off at this limit comes back with ok=false and the text so far." },
                     "temperature": { "type": "number", "description": "Sampling temperature." },
                     "no_think": { "type": "boolean", "description": "Request non-thinking mode where supported." },
                     "timeout_secs": { "type": "integer", "description": "Timeout per attempt in seconds (1..=600 for CLI agents, 10..=600 otherwise). Defaults to 260 for Antigravity CLI and 120 otherwise." },
@@ -1162,8 +1162,20 @@ async fn handle_delegate(state: &Arc<DaemonState>, args: &Value, local: bool) ->
     let mut attempt = 1;
     loop {
         let mut out = delegate_once(state, args, &feedback, display.as_ref()).await;
-        if out.get("ok") != Some(&json!(true)) {
+        let cut_off = out["finish_reason"] == "length";
+        if out.get("ok") != Some(&json!(true)) && !cut_off {
             return out;
+        }
+        if cut_off {
+            // Not checked: half an answer can pass a check that only looks at part of it.
+            if attempt > retries {
+                out["verified"] = json!(false);
+                out["attempts"] = json!(attempt);
+                return out;
+            }
+            feedback = "\n\nAn earlier answer was cut off at the length limit. Give a complete, shorter answer.".into();
+            attempt += 1;
+            continue;
         }
         let content = out["content"].as_str().unwrap_or("");
         let mut answer = extract_code_from_response(content, file.ends_with(".md"));
@@ -1556,6 +1568,7 @@ async fn delegate_once(
     let mut reasoning_content = String::new();
     let mut usage = json!({});
     let mut request_id = String::new();
+    let mut finish_reason = String::new();
 
     if is_sse {
         let mut complete = false;
@@ -1598,6 +1611,7 @@ async fn delegate_once(
                     &mut reasoning_content,
                     &mut usage,
                     &mut request_id,
+                    &mut finish_reason,
                 );
             }
         }
@@ -1610,10 +1624,21 @@ async fn delegate_once(
                 &mut reasoning_content,
                 &mut usage,
                 &mut request_id,
+                &mut finish_reason,
             );
         }
         if borrowed && !complete {
             return json!({"ok":false, "error":"Peer stream ended before completion."});
+        }
+        // Servers end an answer with a finish reason, [DONE] or both.
+        if !complete && finish_reason.is_empty() {
+            return json!({
+                "ok": false,
+                "error": "The answer broke off before it was finished. The model or its machine may have stopped.",
+                "model": model,
+                "content": content,
+                "request_id": request_id,
+            });
         }
     } else {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1640,6 +1665,7 @@ async fn delegate_once(
                     &mut reasoning_content,
                     &mut usage,
                     &mut request_id,
+                    &mut finish_reason,
                 );
             }
         } else {
@@ -1664,6 +1690,7 @@ async fn delegate_once(
                 .unwrap_or("")
                 .to_string();
             usage = parsed.get("usage").cloned().unwrap_or(json!({}));
+            finish_reason = parsed["choices"][0]["finish_reason"].as_str().unwrap_or("").to_string();
             request_id = parsed
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -1689,6 +1716,11 @@ async fn delegate_once(
     if include_reasoning && !reasoning_content.is_empty() {
         out["reasoning_content"] = json!(reasoning_content);
     }
+    if finish_reason.eq_ignore_ascii_case("length") {
+        out["ok"] = json!(false);
+        out["finish_reason"] = json!("length");
+        out["error"] = json!("The answer was cut off at the length limit. Raise max_tokens or ask for less at once.");
+    }
     out
 }
 
@@ -1698,6 +1730,7 @@ fn accumulate_delegate_sse_line(
     reasoning: &mut String,
     usage: &mut Value,
     request_id: &mut String,
+    finish_reason: &mut String,
 ) {
     let trimmed = line.trim();
     let Some(payload) = trimmed.strip_prefix("data:") else {
@@ -1716,6 +1749,9 @@ fn accumulate_delegate_sse_line(
         *request_id = id.to_string();
     }
     if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
+        if let Some(reason) = choice["finish_reason"].as_str().filter(|reason| !reason.is_empty()) {
+            *finish_reason = reason.to_string();
+        }
         if let Some(delta) = choice.get("delta") {
             if let Some(piece) = delta.get("content").and_then(Value::as_str) {
                 content.push_str(piece);
@@ -2792,6 +2828,7 @@ mod tests {
         let mut reasoning = String::new();
         let mut usage = json!({});
         let mut req_id = String::new();
+        let mut finish = String::new();
 
         accumulate_delegate_sse_line(
             r#"data: {"id":"cmpl-1","choices":[{"delta":{"reasoning_content":"step 1"}}]}"#,
@@ -2799,6 +2836,7 @@ mod tests {
             &mut reasoning,
             &mut usage,
             &mut req_id,
+            &mut finish,
         );
         accumulate_delegate_sse_line(
             r#"data: {"id":"cmpl-1","choices":[{"delta":{"content":"hello world"}}],"usage":{"prompt_tokens":12,"completion_tokens":5}}"#,
@@ -2806,11 +2844,18 @@ mod tests {
             &mut reasoning,
             &mut usage,
             &mut req_id,
+            &mut finish,
         );
         assert_eq!(req_id, "cmpl-1");
         assert_eq!(reasoning, "step 1");
         assert_eq!(content, "hello world");
         assert_eq!(usage["completion_tokens"], 5);
+        assert_eq!(finish, "");
+        // Later parts repeat the field as null.
+        for line in [r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#, r#"data: {"choices":[{"delta":{},"finish_reason":null}]}"#] {
+            accumulate_delegate_sse_line(line, &mut content, &mut reasoning, &mut usage, &mut req_id, &mut finish);
+        }
+        assert_eq!(finish, "length");
     }
 
     #[test]
