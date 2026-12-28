@@ -389,10 +389,10 @@ pub fn detect_harnesses_in_home(home: &Path, port: u16) -> Vec<HarnessStatus> {
 }
 
 pub fn detect_harnesses(port: u16) -> Vec<HarnessStatus> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    detect_harnesses_in_home(&home, port)
+    // Use the same profile as connect_harness. Explorer does not normally set HOME.
+    dirs::home_dir()
+        .map(|home| detect_harnesses_in_home(&home, port))
+        .unwrap_or_default()
 }
 
 const CODEX_TRUST: &str = "Open /hooks in Codex, review and trust the Murmur commands in ~/.codex/hooks.json. If the new entries are missing, restart Codex and resume this conversation.";

@@ -38,7 +38,21 @@
 
 ## Quick Start
 
-### 1. Build from Source (Rust 1.90+)
+### Install the desktop app
+
+Download a package for your computer from [Releases](https://github.com/mariobx/Murmur/releases) or the artifacts of a successful [Desktop packages run](https://github.com/mariobx/Murmur/actions/workflows/desktop.yml). Extract the GitHub artifact ZIP first.
+
+| Platform | Open Murmur |
+| --- | --- |
+| Windows x64 | Run the installer, then choose **Murmur** in Start. |
+| macOS on Apple Silicon or Intel | Choose the arm64 or x86_64 disk image, drag **Murmur** to Applications and open it there. |
+| Linux x86_64 | Install the Debian package and use the application menu, or extract the portable archive and run `bin/murmur`. |
+
+The app starts its bundled gateway when needed. Under **Connect**, choose which agents to connect to Murmur MCP. Under **Providers**, add the accounts or endpoints you want to use. Vendor tools and sign-in stay under your control.
+
+These are development builds. Windows packages are unsigned and macOS builds have an ad-hoc signature without notarization. See the [desktop guide](docs/desktop.md) for verification, platform limitations and build instructions.
+
+### 1. Build from source on Linux (Rust 1.90+)
 
 ```bash
 cargo build --release --workspace
