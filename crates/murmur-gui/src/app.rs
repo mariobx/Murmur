@@ -357,6 +357,20 @@ impl App for MurmurApp {
             ctx.toast(Some(Icon::Info), toast);
         }
 
+        if let Some(client) = &self.client {
+            for node in client.take_saved_nodes() {
+                self.config.remote_nodes.retain(|n| !n.name.eq_ignore_ascii_case(&node.name));
+                if let Some(pos) = self.nodes.iter().enumerate().skip(1)
+                    .find(|(_, n)| n.name.eq_ignore_ascii_case(&node.name)).map(|(i, _)| i)
+                {
+                    self.nodes.remove(pos);
+                }
+                if !node.ephemeral {
+                    self.nodes.push(NodeTarget { name: node.name.clone(), base_url: node.url.clone() });
+                }
+                self.config.remote_nodes.push(node);
+            }
+        }
         let live = self.current_live_state();
         if !self.wizard_state.auto_prompted
             && live
@@ -887,6 +901,7 @@ impl App for MurmurApp {
                     url,
                     ephemeral,
                     api_key_env,
+                    secret,
                     protocol,
                 } => {
                     let valid_scheme =
@@ -914,8 +929,10 @@ impl App for MurmurApp {
                             api_key_env,
                             protocol,
                         };
-                        self.config.remote_nodes.push(new_node.clone());
-                        if !ephemeral {
+                        if self.client.is_none() {
+                            self.config.remote_nodes.push(new_node.clone());
+                        }
+                        if self.client.is_none() && !ephemeral {
                             self.nodes.push(NodeTarget {
                                 name: name.clone(),
                                 base_url: url,
@@ -927,7 +944,7 @@ impl App for MurmurApp {
                         self.models_state.new_node_api_key_env.clear();
                         self.models_state.new_node_protocol_idx = 0;
                         if self.client.is_some() {
-                            pending_cmds.push(ClientCommand::SaveRemoteNode(new_node));
+                            pending_cmds.push(ClientCommand::SaveRemoteNode(new_node, secret));
                         } else if let Some(ref mut demo) = self.demo_state
                             && let Some(ref mut snap) = demo.snapshot
                         {

@@ -45,6 +45,15 @@ ACP workers use the profile's configured model for one new turn. They receive no
 
 The local registry is `agent-accounts.toml` next to the default Murmur configuration. It stores names, vendors, directories and API connection and model references. The vendor and the provider connection retain their own credentials. **Remove** disables new launches through the registration. Stop existing chats separately. Existing terminal chat discovery uses the default vendor profile. Registration is a local routing preference. A worker still has its vendor's permissions and access to files available to the daemon user.
 
+## Connect Poe or Anthropic directly
+
+On the computer that will run requests, open **Providers → Connected Providers**. Pick a preset, paste the key into the masked field, click **Test**, then **Add**. Leave the variable name in its own field. The key stays on that computer. To use the connection for project delegation, select **Add account → API connection** and choose the exact model ID and project.
+
+- **Poe API** uses [a Poe API key](https://poe.com/api/keys) in `POE_API_KEY`. Murmur checks the [authenticated point balance](https://creator.poe.com/docs/resources/usage-api) before listing [public models](https://creator.poe.com/api-reference/listModels). The check sends no prompt. Use `poe/<model-id>` for direct requests. The separate `poe-acp/default` agent requires OpenCode.
+- **Anthropic Claude** uses an [Anthropic API key](https://platform.claude.com/docs/en/manage-claude/api-keys) in `ANTHROPIC_API_KEY` and the native Messages protocol. Testing checks model discovery. A successful test alone cannot confirm billing or access to a particular model.
+
+For an existing connection, click its **edit key** row, paste a replacement, click **Test**, then **Save Key**. Selecting the vendor preset again prepares a separate account. An environment variable in the daemon process takes precedence over a saved key. If Murmur reports an override, update that variable and restart the daemon, or add a separate account with a different variable name. When reporting problems, share only the status code and the short error shown by Murmur.
+
 ## Use ten Kimi and ten DeepSeek API accounts
 
 1. In **Providers → Connected Providers**, select Kimi and add the first connection. Pick the same preset again for each additional key. Murmur suggests unused names such as `kimi-2` and `KIMI_API_KEY_2`. Repeat with DeepSeek. The connections can share a URL and model. Use a separate key for each login.

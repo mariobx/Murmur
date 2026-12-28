@@ -3226,6 +3226,57 @@ fn mock_reasoning_openai_router() -> Router {
 }
 
 #[tokio::test]
+async fn changing_anthropic_key_refreshes_discovery_and_permissions_only_for_that_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Router::new().route("/v1/models", get(|headers: HeaderMap| async move {
+        assert_eq!(headers["anthropic-version"], "2023-06-01");
+        if headers.get("x-api-key").is_some_and(|v| v == "fixture-new") {
+            Json(json!({"data": [{"id": "claude-fixture"}]})).into_response()
+        } else {
+            (StatusCode::UNAUTHORIZED, "private diagnostic").into_response()
+        }
+    }));
+    let (url, _host) = spawn_axum(app).await;
+    let env = "MURMUR_TEST_ANTHROPIC_REFRESH";
+    let mut config = AppConfig {
+        secrets_env_path: dir.path().join("secrets.env"),
+        extra_env_paths: vec![],
+        remote_nodes: vec![RemoteNode {
+            name: "Claude-Test".into(),
+            url: format!("{url}/v1/"),
+            ephemeral: true,
+            api_key_env: Some(env.into()),
+            protocol: RemoteProtocol::Anthropic,
+        }],
+        ..Default::default()
+    };
+    config.storage.dynamic_nodes_path = dir.path().join("nodes.json");
+    fs::write(&config.secrets_env_path, format!("{env}=fixture-old\n")).unwrap();
+    let state = Arc::new(DaemonState::new(config, TelemetryStore::open_in_memory().unwrap(), TelemetryCollector::new()));
+    let (daemon, _server) = spawn_axum(build_router(state.clone())).await;
+    let probe = || state.remote_prober.probe_all(&state.config, false);
+    let first = probe().await;
+    assert!(!first[0].online);
+    let error = first[0].error.as_deref().unwrap();
+    assert!(error.contains("401") && !error.contains("private"));
+    state.mark_model_forbidden("claude-test", "claude-fixture");
+    state.mark_model_forbidden("other", "claude-fixture");
+    let http = reqwest::Client::new();
+    let secrets = format!("{daemon}/api/v1/secrets");
+    let saved = http.post(&secrets).json(&json!({"env_key":env,"value":"fixture-new"})).send().await.unwrap();
+    assert!(saved.status().is_success());
+    assert!(!saved.text().await.unwrap().contains("fixture-new"));
+    assert!(!state.is_model_forbidden("claude-test", "claude-fixture"));
+    assert!(state.is_model_forbidden("other", "claude-fixture"));
+    let updated = probe().await;
+    assert!(updated[0].online);
+    assert_eq!(updated[0].models, ["claude-fixture"]);
+    let deleted = http.delete(format!("{secrets}/{env}")).send().await.unwrap();
+    assert!(deleted.status().is_success());
+    assert!(!probe().await[0].online);
+}
+
+#[tokio::test]
 async fn providers_endpoint_detects_secret_env_keys_without_leaking_secrets() {
     let dir = tempfile::tempdir().expect("tmp");
     let env_file = dir.path().join(".env");

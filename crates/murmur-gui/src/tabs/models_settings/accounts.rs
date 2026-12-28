@@ -473,6 +473,20 @@ mod tests {
     }
 
     #[test]
+    fn poe_and_anthropic_use_separate_slots_for_each_account() {
+        for id in ["poe", "anthropic"] {
+            let mut entry = preset(id);
+            entry.detected_env_key = None;
+            let key = &entry.preset.env_keys[0];
+            let cfg = fixture_config();
+            assert_eq!(provider_slot(&entry, &cfg, &[]), (id.into(), key.clone()));
+            entry.configured = true;
+            let nodes = vec![(node(id, Some(key)), false)];
+            assert_eq!(provider_slot(&entry, &cfg, &nodes), (format!("{id}-2"), format!("{key}_2")));
+        }
+    }
+
+    #[test]
     fn next_preset_skips_both_names_and_bound_keys() {
         let mut entry = preset("kimi");
         entry.configured = true;

@@ -1921,6 +1921,19 @@ impl DaemonState {
         }
     }
 
+    /// Discovery and model permissions both depend on the active credential.
+    pub(crate) async fn key_changed(&self, env: &str) {
+        let names: std::collections::HashSet<_> = self.effective_config().effective_remote_nodes()
+            .into_iter()
+            .filter(|node| node.api_key_env.as_deref().map(str::trim) == Some(env.trim()))
+            .map(|node| node.name.to_ascii_lowercase())
+            .collect();
+        self.remote_prober.invalidate_nodes(&names).await;
+        self.forbidden_models.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(node, _), _| !names.contains(node));
+    }
+
     /// Cache an HTTP 403 permission-denied `(node, model)` for 1 hour so routing and compact
     /// fleet discovery skip subscription-gated models automatically.
     pub fn mark_model_forbidden(&self, node: &str, model: &str) {

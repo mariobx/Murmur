@@ -697,7 +697,7 @@ pub(crate) fn draw_google_colab_companion_card(
                         ephemeral: true,
                         api_key_env: Some(GCLOUD_ADC_ENV_MARKER.to_string()),
                         protocol: RemoteProtocol::OpenAi,
-                    }));
+                    }, None));
                 }
             } else if wizard_button(
                 ui,
@@ -1054,13 +1054,11 @@ fn draw_step2_cloud_byok(
             if let Some(pidx) = item.preset_idx {
                 let entry = &providers[pidx];
                 state.custom_mode = false;
-                state.node_name = entry.preset.id.clone();
+                (state.node_name, state.env_key) = crate::tabs::models_settings::provider_slot(
+                    entry, config, &config.effective_remote_nodes_with_source(),
+                );
                 state.node_url = entry.preset.default_url.clone();
-                state.env_key = entry
-                    .detected_env_key
-                    .clone()
-                    .or_else(|| entry.preset.env_keys.first().cloned())
-                    .unwrap_or_default();
+                state.show_secret = false;
                 state.protocol_idx = match entry.preset.protocol {
                     RemoteProtocol::OpenAi => 0,
                     RemoteProtocol::Anthropic => 1,
@@ -1243,7 +1241,13 @@ fn draw_step2_cloud_byok(
             let u = state.node_url.trim().to_ascii_lowercase();
             u.starts_with("http://") || u.starts_with("https://")
         };
-        let can_add = !state.node_name.trim().is_empty() && valid_url;
+        let name = state.node_name.trim();
+        let env = state.env_key.trim();
+        let can_add = !name.is_empty() && name.len() <= 64 && !name.contains('/') && valid_url
+            && !config.effective_remote_nodes().iter().any(|n| n.name.eq_ignore_ascii_case(name))
+            && (state.secret_input.trim().is_empty() || (env != GCLOUD_ADC_ENV_MARKER
+                && murmur_core::validate_env_key(env).is_ok()
+                && config.resolve_env_secret_source(env).is_none()));
         ui.horizontal(|ui| {
             ui.spacing = 8.0;
             if wizard_button(
@@ -1271,14 +1275,10 @@ fn draw_step2_cloud_byok(
                 });
             }
             if wizard_button(ui, "Add to Fleet", Some(DOT_OK), 118.0, can_add, can_add) {
-                // If the user pasted a key and clicked Add directly, persist the secret too!
-                if !state.env_key.trim().is_empty() && !state.secret_input.trim().is_empty() {
-                    pending_cmds.push(ClientCommand::SaveSecret {
-                        env_key: state.env_key.trim().to_string(),
-                        value: state.secret_input.trim().to_string(),
-                    });
-                    state.secret_input.clear();
-                }
+                let secret = (!state.secret_input.trim().is_empty())
+                    .then(|| murmur_core::SecretString::new(state.secret_input.trim()));
+                state.secret_input.clear();
+                state.show_secret = false;
                 pending_cmds.push(ClientCommand::SaveRemoteNode(RemoteNode {
                     name: state.node_name.trim().to_string(),
                     url: state.node_url.trim().trim_end_matches('/').to_string(),
@@ -1286,22 +1286,20 @@ fn draw_step2_cloud_byok(
                     api_key_env: (!state.env_key.trim().is_empty())
                         .then(|| state.env_key.trim().to_string()),
                     protocol: proto,
-                }));
-            }
-            if let Some((ref label, ref res)) = live.provider_test_result {
-                if res.ok {
-                    let msg = format!(
-                        "{label}: OK · {:.0}ms · {} models",
-                        res.latency_ms, res.models_count
-                    );
-                    draw_rfc_pill(ui, &truncate_chars(&msg, 42), Some(DOT_OK), true);
-                } else {
-                    let err = res.error.as_deref().unwrap_or("connection failed");
-                    let msg = format!("{label}: {err}");
-                    draw_rfc_pill(ui, &truncate_chars(&msg, 42), Some(DOT_BAD), false);
-                }
+                }, secret));
             }
         });
+        if let Some((ref label, ref res)) = live.provider_test_result
+            && label == state.node_name.trim()
+        {
+            if res.ok {
+                let msg = format!("{label}: OK · {:.0}ms · {} models", res.latency_ms, res.models_count);
+                draw_rfc_pill(ui, &truncate_chars(&msg, 42), Some(DOT_OK), true);
+            } else {
+                let err = res.error.as_deref().unwrap_or("connection failed");
+                ui.styled_text(&format!("{label}: {err}"), TextStyle::new(12.0), DOT_BAD);
+            }
+        }
     });
     let total_h = used.y + 24.0;
     if (total_h - prev_h).abs() > 0.5 {

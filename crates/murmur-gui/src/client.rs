@@ -85,6 +85,7 @@ pub struct LiveDataState {
     pub benchmark_running: bool,
     pub benchmark_progress: Option<(String, String, f32)>,
     pub status_toast: Option<String>,
+    pub saved_nodes: Vec<RemoteNode>,
     pub active_node_name: String,
     pub active_node_url: String,
     /// Hydrated orchestrator snapshot from `GET /api/v1/swarm/state` (plus live pulse updates).
@@ -175,6 +176,7 @@ impl Default for LiveDataState {
             benchmark_running: false,
             benchmark_progress: None,
             status_toast: None,
+            saved_nodes: Vec::new(),
             active_node_name: "Local".to_string(),
             active_node_url: "http://127.0.0.1:11435".to_string(),
             swarm_orchestrator: SwarmOrchestratorState::default(),
@@ -330,7 +332,7 @@ pub enum ClientCommand {
         label: String,
         req: ProviderTestRequest,
     },
-    SaveRemoteNode(RemoteNode),
+    SaveRemoteNode(RemoteNode, Option<murmur_core::SecretString>),
     DeleteRemoteNode(String),
     CompleteOnboarding,
     AutoConfigure {
@@ -432,6 +434,10 @@ impl DaemonClientHandle {
         let mut live = self.state.lock().map(|g| g.clone()).unwrap_or_default();
         live.check_freshness(Instant::now());
         live
+    }
+
+    pub fn take_saved_nodes(&self) -> Vec<RemoteNode> {
+        self.state.lock().map(|mut g| std::mem::take(&mut g.saved_nodes)).unwrap_or_default()
     }
 
     pub fn take_toast(&self) -> Option<String> {
@@ -1235,6 +1241,24 @@ async fn refresh_engines_task(
     wake_ui(&waker);
 }
 
+async fn store_provider_key(
+    http: &reqwest::Client,
+    base_url: &str,
+    env_key: &str,
+    value: String,
+) -> Result<(), String> {
+    let env_key = murmur_core::validate_env_key(env_key)
+        .map_err(|_| "Key name must be 2–64 uppercase letters, digits or underscores, starting with a letter")?;
+    let response = http.post(format!("{base_url}/api/v1/secrets"))
+        .json(&SecretSaveRequest { env_key, value })
+        .send().await.map_err(|_| "Daemon offline while saving key")?;
+    match response.status().as_u16() {
+        200..=299 => Ok(()),
+        409 => Err("Environment overrides this key. Use another key name.".into()),
+        code => Err(format!("Failed saving key (HTTP {code})")),
+    }
+}
+
 async fn save_secret_task(
     http: reqwest::Client,
     base_url: String,
@@ -1243,21 +1267,9 @@ async fn save_secret_task(
     state: Arc<Mutex<LiveDataState>>,
     waker: Arc<Mutex<Option<Waker>>>,
 ) {
-    let body = SecretSaveRequest {
-        env_key: env_key.clone(),
-        value,
-    };
-    let toast = match http
-        .post(format!("{base_url}/api/v1/secrets"))
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            format!("Saved {env_key}")
-        }
-        Ok(resp) => format!("Failed saving {env_key} (HTTP {})", resp.status().as_u16()),
-        Err(_) => "Daemon offline while saving secret".to_string(),
+    let toast = match store_provider_key(&http, &base_url, &env_key, value).await {
+        Ok(()) => format!("Saved {env_key}"),
+        Err(err) => err,
     };
     let _ = fetch_providers_and_onboarding_inner(&http, &base_url, &state).await;
     if let Ok(mut g) = state.lock() {
@@ -1337,9 +1349,23 @@ async fn save_remote_node_task(
     http: reqwest::Client,
     base_url: String,
     node: RemoteNode,
+    secret: Option<murmur_core::SecretString>,
     state: Arc<Mutex<LiveDataState>>,
     waker: Arc<Mutex<Option<Waker>>>,
 ) {
+    // Adding a connection must never race its key write.
+    if let Some(secret) = secret
+        && let Err(err) = store_provider_key(
+            &http, &base_url, node.api_key_env.as_deref().unwrap_or_default(),
+            secret.expose().to_owned(),
+        ).await
+    {
+        if let Ok(mut g) = state.lock() {
+            g.status_toast = Some(err);
+        }
+        wake_ui(&waker);
+        return;
+    }
     let name = node.name.clone();
     let toast = match http
         .post(format!("{base_url}/api/v1/providers/nodes"))
@@ -1347,7 +1373,12 @@ async fn save_remote_node_task(
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => format!("Added endpoint '{name}' to fleet"),
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(mut g) = state.lock() {
+                g.saved_nodes.push(node);
+            }
+            format!("Added endpoint '{name}' to fleet")
+        }
         Ok(resp) => format!("Failed adding '{name}' (HTTP {})", resp.status().as_u16()),
         Err(_) => "Daemon offline while saving endpoint".to_string(),
     };
@@ -2924,11 +2955,12 @@ async fn worker_loop(
                                         Arc::clone(&waker),
                                     ));
                                 }
-                                Some(ClientCommand::SaveRemoteNode(node)) => {
+                                Some(ClientCommand::SaveRemoteNode(node, secret)) => {
                                     platform::spawn(save_remote_node_task(
                                         http.clone(),
                                         base_url.clone(),
                                         node,
+                                        secret,
                                         Arc::clone(&state),
                                         Arc::clone(&waker),
                                     ));
@@ -3198,7 +3230,7 @@ async fn worker_loop(
                     | Some(ClientCommand::SaveSecret { .. })
                     | Some(ClientCommand::DeleteSecret { .. })
                     | Some(ClientCommand::TestProvider { .. })
-                    | Some(ClientCommand::SaveRemoteNode(_))
+                    | Some(ClientCommand::SaveRemoteNode(..))
                     | Some(ClientCommand::DeleteRemoteNode(_))
                     | Some(ClientCommand::CompleteOnboarding)
                     | Some(ClientCommand::AutoConfigure { .. })
@@ -3350,6 +3382,47 @@ mod tests {
     use futures_util::SinkExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn provider_add_waits_for_the_key_and_stops_on_conflict() {
+        for (status, saved) in [("409 Conflict", false), ("200 OK", true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let state = Arc::new(Mutex::new(LiveDataState::default()));
+            let node = RemoteNode {
+                name: "poe".into(),
+                url: "https://api.poe.com/v1".into(),
+                api_key_env: Some("POE_API_KEY".into()),
+                ephemeral: true,
+                protocol: murmur_core::RemoteProtocol::OpenAi,
+            };
+            let job = tokio::spawn(save_remote_node_task(
+                reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap(),
+                base, node, Some(murmur_core::SecretString::new("fixture")),
+                state.clone(), Arc::new(Mutex::new(None)),
+            ));
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"POST /api/v1/secrets "));
+            assert!(state.lock().unwrap().saved_nodes.is_empty());
+            stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            if saved {
+                let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+                let n = stream.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                assert!(request.starts_with("POST /api/v1/providers/nodes "));
+                assert!(!request.contains("fixture"));
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            }
+            drop(listener);
+            job.await.unwrap();
+            let live = state.lock().unwrap();
+            assert_eq!(live.saved_nodes.len(), usize::from(saved));
+            let toast = live.status_toast.as_deref().unwrap();
+            assert!(toast.contains(if saved { "Added endpoint" } else { "Environment overrides" }));
+        }
+    }
 
     #[tokio::test]
     async fn agent_commands_bypass_a_stalled_dashboard_without_overtaking_node_switches() {

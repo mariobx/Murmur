@@ -99,6 +99,7 @@ pub enum NodeEditAction {
         url: String,
         ephemeral: bool,
         api_key_env: Option<String>,
+        secret: Option<murmur_core::SecretString>,
         protocol: RemoteProtocol,
     },
     Remove(String),
@@ -1120,7 +1121,11 @@ fn draw_remote_nodes_section(
                 let (status_txt, status_dot, status_strong) = format_remote_node_status(rn);
                 let status_lay = ui.layout_text(&status_txt, &status_st);
                 let dyn_lay = rn.dynamic.then(|| ui.layout_text("auto", &tag_st));
-                let key_lay = has_key.then(|| ui.layout_text("auth", &tag_st));
+                let editable = cfg_node.filter(|n| !rn.dynamic && has_key
+                    && n.api_key_env.as_deref() != Some(murmur_core::GCLOUD_ADC_ENV_MARKER));
+                let key_lay = has_key.then(|| ui.layout_text(
+                    if editable.is_some() { "edit key" } else { "auth" }, &tag_st,
+                ));
                 let proto_badge = match effective_proto {
                     RemoteProtocol::Anthropic => {
                         Some((ui.layout_text("anthropic", &tag_st), SEMANTIC_AMBER))
@@ -1139,9 +1144,23 @@ fn draw_remote_nodes_section(
                     min: row_r.min,
                     max: vec2(row_r.max.x - remove_reserve, row_r.max.y),
                 };
-                let hover = ui.interact(ui.make_id(("remote_health", idx)), hover_area, Sense::Hover);
+                let sense = if editable.is_some() { Sense::Click } else { Sense::Hover };
+                let hover = ui.interact(ui.make_id(("remote_health", idx)), hover_area, sense);
+                if hover.clicked && let Some(node) = editable {
+                    state.new_node_name.clone_from(&node.name);
+                    state.new_node_url.clone_from(&node.url);
+                    state.new_node_api_key_env = node.api_key_env.clone().unwrap_or_default();
+                    state.new_node_protocol_idx = protocol_to_idx(effective_proto);
+                    state.new_node_ephemeral = node.ephemeral;
+                    state.new_node_secret_value.clear();
+                    state.show_secret = false;
+                    ui.ctx.toast(Some(Icon::Info), "Paste a replacement below, then Test and Save Key.");
+                }
                 if hover.hovered {
                     let mut tip = remote_probe_tip(rn);
+                    if editable.is_some() {
+                        tip.push_str("\nClick to test or replace this connection’s key.");
+                    }
                     if rn.online && let Some(first) = rn.models.first() {
                         tip.push_str(&format!("\n{}", truncate_chars(first, 64)));
                     }
@@ -1324,12 +1343,11 @@ pub(super) fn pick_account_option(ui: &mut Ui, id: &'static str, selected: &str,
 
 // Repeated clicks prepare a new identity. Do not put the previous key or an
 // already bound key reference in a new provider's form.
-fn select_provider_preset(
-    state: &mut ModelsSettingsState,
+pub(crate) fn provider_slot(
     entry: &ProviderStatusEntry,
     config: &AppConfig,
     nodes: &[(RemoteNode, bool)],
-) {
+) -> (String, String) {
     let base = &entry.preset.id;
     let key = entry.detected_env_key.as_ref().or_else(|| entry.preset.env_keys.first())
         .map(String::as_str).unwrap_or("");
@@ -1345,10 +1363,18 @@ fn select_provider_preset(
         {
             continue;
         }
-        state.new_node_name = name;
-        state.new_node_api_key_env = env;
-        break;
+        return (name, env);
     }
+    unreachable!()
+}
+
+fn select_provider_preset(
+    state: &mut ModelsSettingsState,
+    entry: &ProviderStatusEntry,
+    config: &AppConfig,
+    nodes: &[(RemoteNode, bool)],
+) {
+    (state.new_node_name, state.new_node_api_key_env) = provider_slot(entry, config, nodes);
     state.new_node_secret_value.clear();
     state.show_secret = false;
     state.new_node_url = entry.preset.default_url.clone();
@@ -1621,7 +1647,8 @@ fn draw_add_remote_node_form(
     let hdr_r = ui.allocate(vec2(avail_w, 22.0));
     {
         let title_st = TextStyle::new(11.5).weight(Weight::Semibold);
-        let title_lay = ui.layout_text("Add Provider", &title_st);
+        let editing = config.remote_nodes.iter().any(|n| n.name.eq_ignore_ascii_case(state.new_node_name.trim()));
+        let title_lay = ui.layout_text(if editing { "Update key" } else { "Add Provider" }, &title_st);
         let env_pill_lay = (!env_name.is_empty()).then(|| {
             let status_txt = if env_key_found {
                 format!("{env_name}: Key found")
@@ -1687,6 +1714,9 @@ fn draw_add_remote_node_form(
     let proto_w = measure_protocol_selector_width(ui);
     let single_row_env_w = row2_w - proto_w - eph_w - add_w - gap * 3.0;
 
+    let can_add = |state: &ModelsSettingsState| !state.new_node_name.trim().is_empty()
+        && !state.new_node_url.trim().is_empty()
+        && !config.remote_nodes.iter().any(|n| n.name.eq_ignore_ascii_case(state.new_node_name.trim()));
     let mut trigger_add = false;
     if single_row_env_w >= 112.0 {
         ui.horizontal(|ui| {
@@ -1711,8 +1741,7 @@ fn draw_add_remote_node_form(
             ) {
                 state.new_node_ephemeral = !state.new_node_ephemeral;
             }
-            let can_add =
-                !state.new_node_name.trim().is_empty() && !state.new_node_url.trim().is_empty();
+            let can_add = can_add(state);
             if rfc_action_button(ui, "Add", Some(DOT_OK), add_w, can_add, can_add) {
                 trigger_add = true;
             }
@@ -1745,8 +1774,7 @@ fn draw_add_remote_node_form(
             ) {
                 state.new_node_ephemeral = !state.new_node_ephemeral;
             }
-            let can_add =
-                !state.new_node_name.trim().is_empty() && !state.new_node_url.trim().is_empty();
+            let can_add = can_add(state);
             if rfc_action_button(ui, "Add", Some(DOT_OK), add_w, can_add, can_add) {
                 trigger_add = true;
             }
@@ -1764,10 +1792,10 @@ fn draw_add_remote_node_form(
                 Some(trimmed.to_string())
             }
         };
-        // SaveSecret dispatches before app.rs validates the node. Never change
-        // an existing account on a rejected Add or an accidental key collision.
+        let mut secret = None;
         let nodes = config.effective_remote_nodes();
-        if nodes.iter().any(|node| node.name.eq_ignore_ascii_case(&name))
+        if name.is_empty() || name.len() > 64 || name.contains('/')
+            || nodes.iter().any(|node| node.name.eq_ignore_ascii_case(&name))
             || !(url.starts_with("https://") || url.starts_with("http://"))
         {
             ui.ctx.toast(Some(Icon::Warning), "Use a unique provider name and an HTTP or HTTPS URL.");
@@ -1788,10 +1816,7 @@ fn draw_add_remote_node_form(
                 ui.spacing = old_spacing;
                 return;
             }
-            pending_cmds.push(ClientCommand::SaveSecret {
-                env_key: env_k.clone(),
-                value: state.new_node_secret_value.trim().to_string(),
-            });
+            secret = Some(murmur_core::SecretString::new(state.new_node_secret_value.trim()));
             state.new_node_secret_value.clear();
             state.show_secret = false;
         }
@@ -1801,6 +1826,7 @@ fn draw_add_remote_node_form(
             url,
             ephemeral: state.new_node_ephemeral,
             api_key_env,
+            secret,
             protocol,
         });
     }
@@ -1924,7 +1950,9 @@ fn draw_add_remote_node_form(
         );
     }
 
-    if let Some((ref label, ref res)) = live.provider_test_result {
+    if let Some((ref label, ref res)) = live.provider_test_result
+        && (label == state.new_node_name.trim() || (label == "custom" && state.new_node_name.trim().is_empty()))
+    {
         let msg = if res.ok {
             format!(
                 "{label}: ONLINE · {:.0}ms · {} model{}",
@@ -1938,12 +1966,11 @@ fn draw_add_remote_node_form(
                 res.error.as_deref().unwrap_or("connection failed")
             )
         };
-        draw_rfc_pill(
-            ui,
-            &truncate_chars(&msg, 56),
-            Some(if res.ok { DOT_OK } else { DOT_BAD }),
-            res.ok,
-        );
+        if res.ok {
+            draw_rfc_pill(ui, &truncate_chars(&msg, 56), Some(DOT_OK), true);
+        } else {
+            ui.styled_text(&msg, TextStyle::new(12.0), DOT_BAD);
+        }
     }
 
     ui.spacing = old_spacing;

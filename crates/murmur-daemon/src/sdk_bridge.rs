@@ -1098,6 +1098,29 @@ fn gemini_req_to_openai(payload: &Value, target_model: &str, stream: bool) -> Va
 
 /// Converts a canonical OpenAI `/v1/chat/completions` JSON payload into Anthropic `/v1/messages`.
 pub(crate) fn openai_req_to_anthropic(payload: &Value, target_model: &str) -> Value {
+    translate_messages(payload, target_model, ANTHROPIC_VERSION_DEFAULT)
+}
+
+fn supports_sampling(model: &str, version: &str) -> bool {
+    // https://platform.claude.com/docs/en/api/migration-2026-10-21
+    if version >= "2026-10-21" {
+        return false;
+    }
+    let lower = model.to_ascii_lowercase();
+    let Some(claude) = lower.strip_prefix("claude-") else { return true };
+    if claude.starts_with("mythos") {
+        return false;
+    }
+    let mut parts = claude.split(['-', '.']).skip_while(|part| !part.starts_with(|c: char| c.is_ascii_digit()));
+    match parts.next().and_then(|s| s.parse::<u32>().ok()) {
+        Some(4) => !parts.next().and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|minor| (7..100).contains(&minor)),
+        Some(major) => major < 5,
+        None => true,
+    }
+}
+
+fn translate_messages(payload: &Value, target_model: &str, version: &str) -> Value {
     let mut system_parts: Vec<String> = Vec::new();
     let mut anth_messages: Vec<Value> = Vec::new();
 
@@ -1231,11 +1254,13 @@ pub(crate) fn openai_req_to_anthropic(payload: &Value, target_model: &str) -> Va
     }
     out.insert("messages".to_string(), Value::Array(anth_messages));
 
-    if let Some(v) = payload.get("temperature") {
-        out.insert("temperature".to_string(), v.clone());
-    }
-    if let Some(v) = payload.get("top_p") {
-        out.insert("top_p".to_string(), v.clone());
+    if supports_sampling(target_model, version) {
+        // Claude 4.5+ rejects a request containing both parameters.
+        if let Some(v) = payload.get("temperature").filter(|v| v.is_number()) {
+            out.insert("temperature".to_string(), v.clone());
+        } else if let Some(v) = payload.get("top_p").filter(|v| v.is_number()) {
+            out.insert("top_p".to_string(), v.clone());
+        }
     }
     if let Some(v) = payload.get("stream") {
         out.insert("stream".to_string(), v.clone());
@@ -3454,13 +3479,13 @@ async fn execute_translated_bridge(
                     .client
                     .post(&url)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .header("anthropic-version", version);
+                    .header("anthropic-version", &version);
                 if let Some(key) =
                     resolve_anthropic_api_key(&state.config, node, incoming_headers, false)
                 {
                     rb = rb.header("x-api-key", key);
                 }
-                let anth_payload = openai_req_to_anthropic(&canonical_openai_payload, target_model);
+                let anth_payload = translate_messages(&canonical_openai_payload, target_model, &version);
                 let body = serde_json::to_vec(&anth_payload).unwrap_or_default();
                 (url, rb, body)
             }
@@ -4204,6 +4229,22 @@ pub async fn proxy_openai_to_gemini(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anthropic_sampling_matches_model_and_api_version() {
+        let payload = json!({"temperature": 0.1, "top_p": 0.8, "messages": []});
+        for model in ["claude-opus-4-7", "claude-opus-4.8", "claude-haiku-5-5", "claude-mythos-preview"] {
+            let body = openai_req_to_anthropic(&payload, model);
+            assert!(body.get("temperature").is_none() && body.get("top_p").is_none());
+        }
+        let legacy = openai_req_to_anthropic(&payload, "claude-sonnet-4-6");
+        assert_eq!(legacy["temperature"], 0.1);
+        assert!(legacy.get("top_p").is_none());
+        let newer = translate_messages(&payload, "claude-sonnet-4-6", "2026-10-21");
+        assert!(newer.get("temperature").is_none() && newer.get("top_p").is_none());
+        let dated = openai_req_to_anthropic(&json!({"top_p": 0.8}), "claude-opus-4-20250514");
+        assert_eq!(dated["top_p"], 0.8);
+    }
 
     #[test]
     fn anthropic_request_translates_system_blocks_and_tools_to_openai() {

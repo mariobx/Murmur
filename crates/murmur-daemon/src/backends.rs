@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -740,6 +741,7 @@ pub struct RemoteNodeProber {
     client: reqwest::Client,
     cache: Arc<Mutex<HashMap<String, RemoteNodeCacheEntry>>>,
     probe_gate: Arc<Mutex<()>>,
+    revision: Arc<AtomicU64>,
 }
 
 impl RemoteNodeProber {
@@ -755,6 +757,7 @@ impl RemoteNodeProber {
             client,
             cache: Arc::new(Mutex::new(HashMap::new())),
             probe_gate: Arc::new(Mutex::new(())),
+            revision: Arc::default(),
         }
     }
 
@@ -790,7 +793,17 @@ impl RemoteNodeProber {
     }
 
     pub async fn invalidate(&self) {
-        self.cache.lock().await.clear();
+        let mut cache = self.cache.lock().await;
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        cache.clear();
+    }
+
+    pub(crate) async fn invalidate_nodes(&self, names: &HashSet<String>) {
+        if !names.is_empty() {
+            let mut cache = self.cache.lock().await;
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            cache.retain(|name, _| !names.contains(name));
+        }
     }
 
     pub async fn probe_all(&self, config: &AppConfig, force: bool) -> Vec<RemoteNodeStatus> {
@@ -830,8 +843,10 @@ impl RemoteNodeProber {
 
         let now = Instant::now();
         let mut pending = FuturesUnordered::new();
+        let revision;
         {
             let cache = self.cache.lock().await;
+            revision = self.revision.load(Ordering::Relaxed);
             for (node, _) in &nodes {
                 let key = node.name.to_ascii_lowercase();
                 if !force && cache.get(&key)
@@ -852,6 +867,10 @@ impl RemoteNodeProber {
         // the timestamp or TTL of other nodes in the same refresh.
         while let Some((key, node, result, checked_at_ms, finished)) = pending.next().await {
             let mut cache = self.cache.lock().await;
+            // Do not repopulate an invalidated entry using a previous credential.
+            if self.revision.load(Ordering::Relaxed) != revision {
+                break;
+            }
             let entry = RemoteNodeCacheEntry::checked(
                 &node.url, cache.get(&key), result, checked_at_ms, finished,
             );
@@ -868,12 +887,55 @@ impl Default for RemoteNodeProber {
     }
 }
 
+fn probe_http_error(status: u16) -> String {
+    // Keep arbitrary provider response bodies out of snapshots and UI messages.
+    let reason = match status {
+        400 => "Check API URL and protocol",
+        401 => "Key rejected. Check API key and source",
+        402 => "Check API credits or billing",
+        403 => "Check account and key permissions",
+        404 => "Check model list URL and protocol",
+        429 => "Rate limit or quota reached",
+        500..=599 => "Provider temporarily unavailable",
+        _ => return format!("HTTP {status}"),
+    };
+    format!("HTTP {status} · {reason}")
+}
+
+// Poe's public catalog succeeds even with a bad key. Confirm the key with
+// the documented, read-only usage endpoint. Never retain or return a balance.
+async fn verify_poe_key(client: &reqwest::Client, base: &str, key: Option<&SecretString>) -> Result<(), String> {
+    let key = key.filter(|s| !s.is_empty()).ok_or("Poe API key required")?;
+    let response = client.get(format!("{base}/usage/current_balance"))
+        .bearer_auth(key.expose()).send().await
+        .map_err(|_| "Poe key check unavailable")?;
+    if !response.status().is_success() {
+        return Err(probe_http_error(response.status().as_u16()));
+    }
+    let body = response.json::<Value>().await.map_err(|_| "Invalid Poe key check response")?;
+    match body["current_point_balance"].as_i64() {
+        Some(points) if points > 0 => Ok(()),
+        Some(_) => Err("Poe point balance exhausted".into()),
+        None => Err("Invalid Poe key check response".into()),
+    }
+}
+
 pub(crate) async fn probe_single_remote_node(
     client: &reqwest::Client,
     node: &RemoteNode,
     api_key: Option<&SecretString>,
 ) -> RemoteProbe {
     let protocol = node.effective_protocol();
+    let start = Instant::now();
+    let base = node.api_base_url();
+    let poe = protocol == RemoteProtocol::OpenAi && base.eq_ignore_ascii_case("https://api.poe.com");
+    if poe {
+        verify_poe_key(client, "https://api.poe.com", api_key).await?;
+    } else if base.eq_ignore_ascii_case("https://api.anthropic.com")
+        && api_key.is_none_or(SecretString::is_empty)
+    {
+        return Err("Anthropic API key required".into());
+    }
     let (req, strip_models_prefix) = match protocol {
         RemoteProtocol::OpenAi => {
             let url = node.openai_endpoint_url("/models");
@@ -889,7 +951,7 @@ pub(crate) async fn probe_single_remote_node(
             }
             let strip_prefix = lower.contains("generativelanguage.googleapis.com")
                 || lower.contains("/v1beta/openai/");
-            (apply_auth(rb, api_key), strip_prefix)
+            (if poe { rb } else { apply_auth(rb, api_key) }, strip_prefix)
         }
         RemoteProtocol::Anthropic => {
             let base = node.api_base_url();
@@ -925,12 +987,14 @@ pub(crate) async fn probe_single_remote_node(
             (rb, true)
         }
     };
-    let start = Instant::now();
     match req.send().await {
         Ok(resp) if resp.status().is_success() => {
-            let body = resp.json::<Value>().await.map_err(|err| {
+            let mut body = resp.json::<Value>().await.map_err(|err| {
                 if err.is_timeout() { "timeout" } else { "invalid model list" }.to_owned()
             })?;
+            if poe && let Some(models) = body.get_mut("data").and_then(Value::as_array_mut) {
+                models.retain(poe_chat_model);
+            }
             let models = parse_remote_models_payload(&body, strip_models_prefix)
                 .ok_or_else(|| "invalid model list".to_owned())?;
             Ok((round_2(start.elapsed().as_secs_f64() * 1000.0), models))
@@ -940,7 +1004,7 @@ pub(crate) async fn probe_single_remote_node(
             if node.ephemeral {
                 debug!(node = %node.name, status, "ephemeral remote node returned non-success");
             }
-            Err(format!("HTTP {status}"))
+            Err(probe_http_error(status))
         }
         Err(err) => {
             let reason = if err.is_connect() {
@@ -956,6 +1020,13 @@ pub(crate) async fn probe_single_remote_node(
             Err(reason)
         }
     }
+}
+
+fn poe_chat_model(model: &Value) -> bool {
+    ["input_modalities", "output_modalities"].iter().all(|key| {
+        model["architecture"][*key].as_array()
+            .is_none_or(|modes| modes.is_empty() || modes.iter().any(|mode| mode == "text"))
+    })
 }
 
 /// Parses a remote `/v1/models` (or Gemini `/v1beta/models`) payload while filtering out
@@ -2088,6 +2159,53 @@ mod tests {
             json!({"errors":["invalid"],"models":[]}), json!({"ok":false,"data":[]}),
         ] {
             assert_eq!(parse_remote_models_payload(&payload, false), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn poe_requires_a_working_key_without_a_completion() {
+        use axum::{Json, http::{HeaderMap, StatusCode}, response::IntoResponse};
+        let app = axum::Router::new().route("/usage/current_balance", axum::routing::get(
+            |headers: HeaderMap| async move {
+                match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                    Some("Bearer valid") => Json(serde_json::json!({"current_point_balance": 10})).into_response(),
+                    Some("Bearer empty") => Json(serde_json::json!({"current_point_balance": 0})).into_response(),
+                    Some("Bearer malformed") => Json(serde_json::json!({})).into_response(),
+                    _ => (StatusCode::UNAUTHORIZED, "private diagnostic").into_response(),
+                }
+            }
+        ));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", tcp.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(tcp, app).await });
+        let client = reqwest::Client::builder().no_proxy().timeout(REMOTE_PROBE_TIMEOUT).build().unwrap();
+        for (key, result) in [
+            ("valid", Ok(())),
+            ("empty", Err("Poe point balance exhausted".into())),
+            ("malformed", Err("Invalid Poe key check response".into())),
+            ("invalid", Err(probe_http_error(401))),
+        ] {
+            assert_eq!(verify_poe_key(&client, &base, Some(&SecretString::new(key))).await, result);
+        }
+        server.abort();
+        for (url, message) in [
+            ("https://api.poe.com/v1/", "Poe API key required"),
+            ("https://api.anthropic.com/v1", "Anthropic API key required"),
+        ] {
+            let node = fixture_node(url, true);
+            assert_eq!(probe_single_remote_node(&client, &node, None).await.unwrap_err(), message);
+        }
+    }
+
+    #[test]
+    fn poe_catalog_accepts_text_and_skips_media_only_models() {
+        use serde_json::json;
+        assert!(poe_chat_model(&json!({"id": "Example"})));
+        assert!(poe_chat_model(&json!({"architecture": {
+            "input_modalities": ["text", "image"], "output_modalities": ["text"]
+        }})));
+        for key in ["input_modalities", "output_modalities"] {
+            assert!(!poe_chat_model(&json!({"architecture": { (key): ["video"] }})));
         }
     }
 

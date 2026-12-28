@@ -241,13 +241,26 @@ async fn save_secret_handler(
     if let Err(resp) = ensure_local_admin_request(peer, &headers) {
         return resp;
     }
+    if murmur_core::validate_env_key(&req.env_key).is_ok()
+        && state.config.resolve_env_secret_source(&req.env_key) == Some("env")
+        && state.config.resolve_env_secret(&req.env_key)
+            .is_some_and(|key| key.expose() != req.value.trim())
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"ok": false, "error": "Environment overrides this key. Choose another key name."})),
+        ).into_response();
+    }
     match save_secret_env_var(&state.config.secrets_env_path, &req.env_key, &req.value) {
-        Ok(()) => Json(SecretActionResponse {
-            ok: true,
-            env_key: req.env_key.trim().to_string(),
-            stored: true,
-        })
-        .into_response(),
+        Ok(()) => {
+            state.key_changed(&req.env_key).await;
+            Json(SecretActionResponse {
+                ok: true,
+                env_key: req.env_key.trim().to_string(),
+                stored: true,
+            })
+            .into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
@@ -266,12 +279,15 @@ async fn delete_secret_handler(
         return resp;
     }
     match delete_secret_env_var(&state.config.secrets_env_path, &env_key) {
-        Ok(removed) => Json(SecretActionResponse {
-            ok: true,
-            env_key: env_key.trim().to_string(),
-            stored: !removed,
-        })
-        .into_response(),
+        Ok(removed) => {
+            state.key_changed(&env_key).await;
+            Json(SecretActionResponse {
+                ok: true,
+                env_key: env_key.trim().to_string(),
+                stored: !removed,
+            })
+            .into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
@@ -379,25 +395,28 @@ async fn save_remote_node_handler(
     }
 
     let node_name = node.name.clone();
-    state.upsert_remote_node(node.clone());
-    state.remote_prober.invalidate().await;
-
     if let Some(ref cfg_path) = state.config_path {
-        let mut disk_cfg = AppConfig::load_or_default(Some(cfg_path))
-            .unwrap_or_else(|_| state.effective_config());
-        if let Some(existing) = disk_cfg
-            .remote_nodes
-            .iter_mut()
+        let failure = || (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"ok": false, "error": "Could not update provider configuration"})),
+        ).into_response();
+        let Ok(mut disk_cfg) = AppConfig::load_or_default(Some(cfg_path)) else {
+            return failure();
+        };
+        if let Some(existing) = disk_cfg.remote_nodes.iter_mut()
             .find(|n| n.name.eq_ignore_ascii_case(&node.name))
         {
-            *existing = node;
+            *existing = node.clone();
         } else {
-            disk_cfg.remote_nodes.push(node);
+            disk_cfg.remote_nodes.push(node.clone());
         }
         if let Err(err) = disk_cfg.save(cfg_path) {
             warn!(error = %err, "failed to persist remote node to config.toml");
+            return failure();
         }
     }
+    state.upsert_remote_node(node);
+    state.remote_prober.invalidate().await;
 
     Json(serde_json::json!({
         "ok": true,

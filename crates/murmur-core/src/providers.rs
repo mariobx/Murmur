@@ -161,6 +161,15 @@ pub fn default_provider_presets() -> Vec<ProviderPreset> {
             description: "OpenAI Chat Completions & Responses API".to_string(),
         },
         ProviderPreset {
+            id: "poe".to_string(),
+            label: "Poe API".to_string(),
+            default_url: "https://api.poe.com/v1".to_string(),
+            protocol: RemoteProtocol::OpenAi,
+            env_keys: vec!["POE_API_KEY".to_string()],
+            category: "Aggregator".to_string(),
+            description: "Poe API key from poe.com/api/keys. Uses Poe points. No OpenCode required.".to_string(),
+        },
+        ProviderPreset {
             id: "openrouter".to_string(),
             label: "OpenRouter".to_string(),
             default_url: "https://openrouter.ai/api/v1".to_string(),
@@ -493,6 +502,8 @@ mod tests {
     fn presets_keep_keys_and_gateway_defaults_distinct() {
         let presets = default_provider_presets();
         let preset = |id: &str| presets.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(preset("poe").env_keys, ["POE_API_KEY"]);
+        assert_eq!(preset("poe").default_url, "https://api.poe.com/v1");
         assert_eq!(preset("kimi").env_keys, ["KIMI_API_KEY"]);
         assert_eq!(preset("moonshot").env_keys, ["MOONSHOT_API_KEY"]);
         assert_eq!(preset("litellm").default_url, "http://127.0.0.1:4000/v1");
