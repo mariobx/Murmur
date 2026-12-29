@@ -7321,6 +7321,9 @@ async fn vendor_hooks_persist_hierarchical_traces_and_link_proxied_llm_calls() {
     );
 }
 
+#[path = "router_integration/cut_off.rs"]
+mod cut_off;
+
 #[path = "router_integration/private.rs"]
 mod private;
 
