@@ -220,7 +220,7 @@ An agent waits, marked **NEEDS YOU**, until you answer its request. **Stop** end
 - **Approve everything**, when you start an agent, lets it run any command and change any file you can, without asking. It is off each time, it only counts for that agent, and it can only be used on the machine `murmurd` runs on. The agent can also approve requests of your other agents then. Questions still wait for you, and **Stop** still works.
 - An allowed command can do something else later, because the agent may change the files it uses. Be careful when you allow both edits and a command such as `npm test`.
 - Claude Code asks before it runs commands, changes files, uses the web, or calls MCP tools. It can read files in the folder without asking. Murmur doesn't make other agents ask: their own settings decide that.
-- Close a saved chat in the terminal or editor before you continue it in Murmur. Two open copies don't see each other's messages. What you allowed in it before is asked again.
+- Close a saved chat in the terminal or editor before you continue it in Murmur. Two open copies don't see each other's messages. If Murmur can't check whether a Claude Code or Codex chat is still open, it doesn't continue it and says so. What you allowed in it before is asked again.
 - The live reader keeps recent chat text in memory. Native hooks can separately send content to local traces. Review hook settings before enabling them.
 
 ---

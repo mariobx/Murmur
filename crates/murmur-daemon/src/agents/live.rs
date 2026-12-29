@@ -159,59 +159,44 @@ async fn query(req: &mut Request, secrets_env: &Path) -> Result<Value, String> {
     Ok(json!({"threads":threads,"notice":"View only. Read and reply in the original client."}))
 }
 
+/// Whether another program has this saved chat open. An error means that this can't be known, so
+/// the chat must not be continued: two programs would write to it without seeing each other.
 pub(super) async fn already_open(
     name: &str, folder: &Path, id: &str, account: Option<&murmur_core::AgentAccount>,
 ) -> Result<bool, String> {
     if name.eq_ignore_ascii_case("antigravity") {
         return super::antigravity::is_open(id, account.map(|a| a.home.as_path()));
     }
-    if let Some(account) = account {
-        // Never inspect the default profile's server when resuming a named account.
-        match account.vendor.as_str() {
-            "claude" => {
-                let rows = super::claude_live::discover_for(folder, Some(account)).await?;
-                return Ok(rows.iter().any(|row| row["id"] == id));
-            }
-            #[cfg(unix)]
-            "codex" => {
-                let socket = account.home.join("app-server-control/app-server-control.sock");
-                if !socket.try_exists().map_err(|_| "Cannot check this account's Codex server.")? {
-                    return Ok(false);
-                }
-                let req = Request {
-                    harness: "codex".into(), folder: folder.into(), id: None, instance: None,
-                    text: None, images: Images::default(), delivery: Delivery::Queue, focused: false,
-                };
-                let data = tokio::time::timeout(Duration::from_secs(5), codex::query(&req, &socket))
-                    .await.map_err(|_| "Cannot check which Codex chats are open.")??;
-                return Ok(data["threads"].as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == id)));
-            }
-            // These adapters have no profile-specific live server in Murmur.
-            // The selected ACP process still has to confirm the chat via session/list.
-            _ => return Ok(false),
+    let vendor = account.map_or_else(
+        || murmur_core::normalize_harness_name(name).to_lowercase(),
+        |account| account.vendor.to_string(),
+    );
+    match vendor.as_str() {
+        "claude" | "claude code" => {
+            let claude = crate::cli_bridge::find_in_path("claude");
+            super::claude_live::is_open(claude.as_deref(), folder, id, account).await
         }
-    }
-    let harness = match murmur_core::normalize_harness_name(name).to_lowercase().as_str() {
-        "codex" => "codex",
-        "claude code" => "claude-code",
-        "opencode" | "poe" => {
+        #[cfg(unix)]
+        "codex" => {
+            // A named account has its own server. Never ask the default one about it.
+            let socket = match account {
+                Some(account) => account.home.join("app-server-control/app-server-control.sock"),
+                None => codex::socket()?,
+            };
+            codex::is_open(&socket, folder, id).await
+        }
+        "opencode" | "poe" if account.is_none() => {
             let address = match std::env::var("MURMUR_OPENCODE_ADDR") {
                 Ok(value) => value,
                 Err(std::env::VarError::NotPresent) => return Ok(false),
                 Err(_) => return Err("Invalid OpenCode server address.".into()),
             };
-            return super::vendor_live::opencode_running(&address, id).await;
+            super::vendor_live::opencode_running(&address, id).await
         }
-        _ => return Ok(false),
-    };
-    let mut req = Request {
-        harness: harness.into(), folder: folder.into(), id: None, instance: None, text: None,
-        images: Images::default(), delivery: Delivery::Queue, focused: false,
-    };
-    let Ok(Ok(data)) = tokio::time::timeout(Duration::from_secs(5), query(&mut req, Path::new(""))).await else {
-        return Ok(false);
-    };
-    Ok(data["threads"].as_array().is_some_and(|rows| rows.iter().any(|row| row["id"] == id)))
+        // The other adapters have no live server that Murmur knows. The ACP
+        // process still has to confirm the chat via session/list.
+        _ => Ok(false),
+    }
 }
 
 #[cfg(unix)]
@@ -220,6 +205,7 @@ mod codex {
     #[cfg(test)]
     mod tests;
     use super::*;
+    use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     use futures_util::{SinkExt, StreamExt};
     use tokio::net::UnixStream;
@@ -462,6 +448,30 @@ mod codex {
         let id = message["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 256)?;
         let text = message["text"].as_str().filter(|s| !s.is_empty() && s.len() <= 128 * 1024)?;
         Some((id.into(), text.into()))
+    }
+
+    /// Whether this server has the chat open. Without a running server there is none to ask.
+    pub(super) async fn is_open(path: &Path, folder: &Path, id: &str) -> Result<bool, String> {
+        const UNKNOWN: &str = "Murmur can't check whether this chat is open in Codex, so it was not continued. \
+            Try again, or continue it in Codex.";
+        let search = async {
+            match UnixStream::connect(path).await {
+                Ok(_) => {}
+                // A socket file can outlive the server that made it.
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                    return Ok(false);
+                }
+                Err(_) => return Err(UNKNOWN.to_string()),
+            }
+            let req = Request {
+                harness: "codex".into(), folder: folder.into(), id: None, instance: None,
+                text: None, images: Images::default(), delivery: Delivery::Queue, focused: false,
+            };
+            let data = query(&req, path).await.map_err(|_| UNKNOWN)?;
+            let threads = data["threads"].as_array().ok_or(UNKNOWN)?;
+            Ok(threads.iter().any(|thread| thread["id"] == id))
+        };
+        tokio::time::timeout(Duration::from_secs(5), search).await.map_err(|_| UNKNOWN)?
     }
 
     pub(super) async fn query(req: &Request, path: &Path) -> Result<Value, String> {
