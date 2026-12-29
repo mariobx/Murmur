@@ -988,7 +988,7 @@ impl App for MurmurApp {
                     }
                     if let Some(removed) = removed_cfg {
                         if self.client.is_some() {
-                            pending_cmds.push(ClientCommand::DeleteRemoteNode(removed.name));
+                            pending_cmds.push(ClientCommand::DeleteRemoteNode(removed.name.clone(), Some(removed)));
                         } else if let Some(ref mut demo) = self.demo_state
                             && let Some(ref mut snap) = demo.snapshot
                         {

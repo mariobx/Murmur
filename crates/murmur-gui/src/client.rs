@@ -334,7 +334,8 @@ pub enum ClientCommand {
         req: ProviderTestRequest,
     },
     SaveRemoteNode(RemoteNode, Option<murmur_core::SecretString>),
-    DeleteRemoteNode(String),
+    /// The name, and the entry to list again if the removal fails.
+    DeleteRemoteNode(String, Option<RemoteNode>),
     CompleteOnboarding,
     AutoConfigure {
         target: String,
@@ -1486,19 +1487,28 @@ async fn delete_remote_node_task(
     http: reqwest::Client,
     base_url: String,
     name: String,
+    hidden: Option<RemoteNode>,
     state: Arc<Mutex<LiveDataState>>,
     waker: Arc<Mutex<Option<Waker>>>,
 ) {
     let encoded = percent_encode_query(&name);
+    let mut removed = false;
     let toast = match http
         .delete(format!("{base_url}/api/v1/providers/nodes/{encoded}"))
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => format!("Removed endpoint '{name}'"),
+        Ok(resp) if resp.status().is_success() => {
+            removed = true;
+            format!("Removed endpoint '{name}'")
+        }
         Ok(resp) => format!("Failed removing '{name}' (HTTP {})", resp.status().as_u16()),
         Err(_) => "Daemon offline while removing endpoint".to_string(),
     };
+    // The list drops the row at once, so a failed removal brings it back.
+    if !removed && let Ok(mut g) = state.lock() {
+        g.saved_nodes.extend(hidden);
+    }
     let _ = fetch_providers_and_onboarding_inner(&http, &base_url, &state).await;
     if let Ok(resp) = http.get(format!("{base_url}/api/v1/snapshot")).send().await
         && resp.status().is_success()
@@ -3051,11 +3061,12 @@ async fn worker_loop(
                                         Arc::clone(&waker),
                                     ));
                                 }
-                                Some(ClientCommand::DeleteRemoteNode(name)) => {
+                                Some(ClientCommand::DeleteRemoteNode(name, hidden)) => {
                                     platform::spawn(delete_remote_node_task(
                                         http.clone(),
                                         base_url.clone(),
                                         name,
+                                        hidden,
                                         Arc::clone(&state),
                                         Arc::clone(&waker),
                                     ));
@@ -3348,7 +3359,7 @@ async fn worker_loop(
                     | Some(ClientCommand::DeleteSecret { .. })
                     | Some(ClientCommand::TestProvider { .. })
                     | Some(ClientCommand::SaveRemoteNode(..))
-                    | Some(ClientCommand::DeleteRemoteNode(_))
+                    | Some(ClientCommand::DeleteRemoteNode(..))
                     | Some(ClientCommand::CompleteOnboarding)
                     | Some(ClientCommand::AutoConfigure { .. })
                     | Some(ClientCommand::FetchGoogleStatus)
@@ -3540,6 +3551,37 @@ mod tests {
             assert_eq!(live.saved_nodes.len(), usize::from(saved));
             let toast = live.status_toast.as_deref().unwrap();
             assert!(toast.contains(if saved { "Added endpoint" } else { "Environment overrides" }));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_removal_brings_the_provider_back() {
+        for (status, removed) in [("500 Internal Server Error", false), ("200 OK", true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let state = Arc::new(Mutex::new(LiveDataState::default()));
+            let node = RemoteNode {
+                name: "laptop".into(),
+                url: "http://192.168.1.20:11434".into(),
+                api_key_env: None,
+                ephemeral: false,
+                protocol: murmur_core::RemoteProtocol::OpenAi,
+            };
+            let job = tokio::spawn(delete_remote_node_task(
+                reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap(),
+                base, node.name.clone(), Some(node.clone()), state.clone(), Arc::new(Mutex::new(None)),
+            ));
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await.unwrap().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"DELETE /api/v1/providers/nodes/laptop "));
+            stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            drop(listener);
+            job.await.unwrap();
+            let live = state.lock().unwrap();
+            assert_eq!(live.saved_nodes, if removed { vec![] } else { vec![node] });
+            let toast = live.status_toast.as_deref().unwrap();
+            assert!(toast.contains(if removed { "Removed endpoint" } else { "Failed removing" }));
         }
     }
 

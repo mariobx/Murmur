@@ -165,6 +165,66 @@ impl RemoteNode {
     }
 }
 
+fn invalid(err: impl std::fmt::Display) -> CoreError {
+    CoreError::InvalidConfig(err.to_string())
+}
+
+/// Applies `change` to the text of the file at `path`, so comments and unknown settings survive.
+/// Writes only if `change` reports one and the result is still a valid configuration.
+fn edit_file(
+    path: &Path,
+    change: impl FnOnce(&mut toml_edit::DocumentMut) -> CoreResult<bool>,
+) -> CoreResult<bool> {
+    let raw = match fs::read_to_string(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        raw => raw?,
+    };
+    let mut file: toml_edit::DocumentMut = raw.parse().map_err(invalid)?;
+    if !change(&mut file)? {
+        return Ok(false);
+    }
+    let text = file.to_string();
+    toml::from_str::<AppConfig>(&text)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, text)?;
+    Ok(true)
+}
+
+/// Keeps a comment behind the value.
+fn set_value(table: &mut dyn toml_edit::TableLike, key: &str, mut value: toml_edit::Value) {
+    match table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+        Some(old) => {
+            *value.decor_mut() = old.decor().clone();
+            *old = value;
+        }
+        None => {
+            table.insert(key, toml_edit::value(value));
+        }
+    }
+}
+
+fn new_node_list() -> toml_edit::Item {
+    toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new())
+}
+
+fn is_node(table: &dyn toml_edit::TableLike, name: &str) -> bool {
+    table.get("name").and_then(toml_edit::Item::as_str)
+        .is_some_and(|own| own.trim().eq_ignore_ascii_case(name.trim()))
+}
+
+fn update_node(table: &mut dyn toml_edit::TableLike, fresh: &toml_edit::DocumentMut) {
+    for (key, value) in fresh.iter() {
+        if let Some(value) = value.as_value() {
+            set_value(table, key, value.clone());
+        }
+    }
+    if !fresh.contains_key("api_key_env") {
+        table.remove("api_key_env");
+    }
+}
+
 /// Raw entry format for an optional external dynamic `nodes.json` file.
 #[derive(Debug, Clone, Deserialize)]
 struct DynamicNodeFileEntry {
@@ -539,26 +599,62 @@ impl AppConfig {
     /// Changes only `agent_control` in the file at `path`. Everything else in it stays as it is,
     /// and a file that cannot be read is left alone.
     pub fn save_agent_control(path: &Path, on: bool) -> CoreResult<()> {
-        let raw = match fs::read_to_string(path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-            raw => raw?,
-        };
-        let mut file: toml_edit::DocumentMut =
-            raw.parse().map_err(|err| CoreError::InvalidConfig(format!("{err}")))?;
-        match file.get_mut("agent_control").and_then(toml_edit::Item::as_value_mut) {
-            // Keeps a comment behind the value.
-            Some(value) => {
-                let decor = value.decor().clone();
-                *value = on.into();
-                *value.decor_mut() = decor;
-            }
-            None => file["agent_control"] = toml_edit::value(on),
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, file.to_string())?;
+        edit_file(path, |file| {
+            set_value(file.as_table_mut(), "agent_control", on.into());
+            Ok(true)
+        })?;
         Ok(())
+    }
+
+    /// Adds or updates one entry of `remote_nodes` in the file at `path`, with the same care.
+    pub fn save_remote_node(path: &Path, node: &RemoteNode) -> CoreResult<()> {
+        let text = toml::to_string(node)?;
+        let fresh: toml_edit::DocumentMut = text.parse().map_err(invalid)?;
+        edit_file(path, |file| {
+            let nodes = file.entry("remote_nodes").or_insert_with(new_node_list);
+            if nodes.as_array().is_some_and(toml_edit::Array::is_empty) {
+                *nodes = new_node_list();
+            }
+            if let Some(tables) = nodes.as_array_of_tables_mut() {
+                let own = tables.iter().position(|table| is_node(table, &node.name));
+                match own.and_then(|at| tables.get_mut(at)) {
+                    Some(table) => update_node(table, &fresh),
+                    None => tables.push(fresh.as_table().clone()),
+                }
+            } else if let Some(array) = nodes.as_array_mut() {
+                let own = array.iter()
+                    .position(|entry| entry.as_inline_table().is_some_and(|table| is_node(table, &node.name)));
+                match own.and_then(|at| array.get_mut(at)?.as_inline_table_mut()) {
+                    Some(table) => update_node(table, &fresh),
+                    None => array.push(fresh.as_table().clone().into_inline_table()),
+                }
+            } else {
+                return Err(CoreError::InvalidConfig("remote_nodes is not a list".into()));
+            }
+            Ok(true)
+        })?;
+        Ok(())
+    }
+
+    /// Removes the entry `name` from `remote_nodes` in the file at `path`, with the same care.
+    /// Returns whether it was there.
+    pub fn delete_remote_node(path: &Path, name: &str) -> CoreResult<bool> {
+        edit_file(path, |file| {
+            let Some(nodes) = file.get_mut("remote_nodes") else {
+                return Ok(false);
+            };
+            let count = |nodes: &toml_edit::Item| match nodes {
+                toml_edit::Item::ArrayOfTables(tables) => tables.len(),
+                nodes => nodes.as_array().map_or(0, toml_edit::Array::len),
+            };
+            let before = count(nodes);
+            if let Some(tables) = nodes.as_array_of_tables_mut() {
+                tables.retain(|table| !is_node(table, name));
+            } else if let Some(array) = nodes.as_array_mut() {
+                array.retain(|entry| !entry.as_inline_table().is_some_and(|table| is_node(table, name)));
+            }
+            Ok(count(nodes) < before)
+        })
     }
 
     pub fn effective_wake_lock_mode(&self, is_laptop: bool) -> WakeLockMode {
@@ -766,6 +862,67 @@ mod tests {
         fs::write(&path, "port = = 1").unwrap();
         assert!(AppConfig::save_agent_control(&path, true).is_err());
         assert_eq!(read(), "port = = 1");
+    }
+
+    #[test]
+    fn saving_or_removing_a_node_changes_only_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("murmur/config.toml");
+        let read = || fs::read_to_string(&path).unwrap();
+        let nodes = || toml::from_str::<AppConfig>(&read()).unwrap().remote_nodes;
+        let node = |name: &str, port: u16, key: Option<&str>| RemoteNode {
+            name: name.into(),
+            url: format!("http://192.168.1.20:{port}"),
+            ephemeral: false,
+            api_key_env: key.map(Into::into),
+            protocol: RemoteProtocol::OpenAi,
+        };
+
+        // Nothing to remove, so no file appears.
+        assert!(!AppConfig::delete_remote_node(&path, "laptop").unwrap());
+        assert!(!path.exists());
+        AppConfig::save_remote_node(&path, &node("laptop", 1, None)).unwrap();
+        assert_eq!(nodes(), [node("laptop", 1, None)]);
+
+        let mine = "# mine\nport = 12345 # why\nown = 1\n\n[[remote_nodes]]\nname = \"desk\"\n\
+                    url = \"http://192.168.1.20:1\" # upstairs\napi_key_env = \"DESK\"\nnote = 1\n\n\
+                    # the old one\n[[remote_nodes]]\nname = \"laptop\"\nurl = \"http://192.168.1.20:2\"\n\n\
+                    # looks\n[ui]\nsetup_completed = true\n";
+        fs::write(&path, mine).unwrap();
+        assert!(!AppConfig::delete_remote_node(&path, "nobody").unwrap());
+        assert_eq!(read(), mine);
+        assert!(AppConfig::delete_remote_node(&path, "LAPTOP").unwrap());
+        let (before, rest) = mine.split_once("# the old one").unwrap();
+        let after = rest.split_once("\n\n").unwrap().1;
+        assert_eq!(read(), format!("{before}{after}"));
+
+        AppConfig::save_remote_node(&path, &node("Desk", 3, None)).unwrap();
+        assert_eq!(nodes(), [node("Desk", 3, None)]);
+        for kept in ["# mine", "# why", "own = 1", ":3\" # upstairs", "note = 1", "# looks\n[ui]"] {
+            assert!(read().contains(kept), "{kept} in\n{}", read());
+        }
+        AppConfig::save_remote_node(&path, &node("laptop", 4, Some("KEY"))).unwrap();
+        assert_eq!(nodes(), [node("Desk", 3, None), node("laptop", 4, Some("KEY"))]);
+        assert!(toml::from_str::<AppConfig>(&read()).unwrap().ui.setup_completed);
+
+        // Lists can also be written on one line, and Murmur itself writes an empty one that way.
+        for list in ["[]", "[{ name = \"desk\", url = \"http://192.168.1.20:1\" }]"] {
+            fs::write(&path, format!("remote_nodes = {list}\nport = 12345\n\n[ui]\nsetup_completed = true\n")).unwrap();
+            AppConfig::save_remote_node(&path, &node("laptop", 4, None)).unwrap();
+            AppConfig::save_remote_node(&path, &node("laptop", 5, None)).unwrap();
+            assert_eq!(nodes().last(), Some(&node("laptop", 5, None)));
+            assert!(AppConfig::delete_remote_node(&path, "laptop").unwrap());
+            assert_eq!(nodes().len(), usize::from(list != "[]"));
+            let kept: AppConfig = toml::from_str(&read()).unwrap();
+            assert!(kept.port == 12345 && kept.ui.setup_completed);
+        }
+
+        for broken in ["port = = 1", "port = \"no\"\n[[remote_nodes]]\nname = \"desk\"\nurl = \"http://a\"\n"] {
+            fs::write(&path, broken).unwrap();
+            assert!(AppConfig::save_remote_node(&path, &node("laptop", 4, None)).is_err());
+            assert!(AppConfig::delete_remote_node(&path, "desk").is_err());
+            assert_eq!(read(), broken);
+        }
     }
 
     #[test]
