@@ -365,6 +365,14 @@ async fn test_provider_handler(
     }).into_response()
 }
 
+fn provider_config_failure() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"ok": false, "error": "Could not update provider configuration"})),
+    )
+        .into_response()
+}
+
 async fn save_remote_node_handler(
     peer: OptionalPeerAddr,
     headers: HeaderMap,
@@ -407,25 +415,11 @@ async fn save_remote_node_handler(
     }
 
     let node_name = node.name.clone();
-    if let Some(ref cfg_path) = state.config_path {
-        let failure = || (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"ok": false, "error": "Could not update provider configuration"})),
-        ).into_response();
-        let Ok(mut disk_cfg) = AppConfig::load_or_default(Some(cfg_path)) else {
-            return failure();
-        };
-        if let Some(existing) = disk_cfg.remote_nodes.iter_mut()
-            .find(|n| n.name.eq_ignore_ascii_case(&node.name))
-        {
-            *existing = node.clone();
-        } else {
-            disk_cfg.remote_nodes.push(node.clone());
-        }
-        if let Err(err) = disk_cfg.save(cfg_path) {
-            warn!(error = %err, "failed to persist remote node to config.toml");
-            return failure();
-        }
+    if let Some(ref cfg_path) = state.config_path
+        && let Err(err) = AppConfig::save_remote_node(cfg_path, &node)
+    {
+        warn!(error = %err, "failed to persist remote node to config.toml");
+        return provider_config_failure();
     }
     state.upsert_remote_node(node);
     state.remote_prober.invalidate().await;
@@ -455,19 +449,19 @@ async fn delete_remote_node_handler(
         )
             .into_response();
     }
-    let removed = state.remove_remote_node(trimmed);
-    state.remote_prober.invalidate().await;
-
+    // A node that is still in the file would be back after a restart, so it stays until it is gone there.
+    let mut removed = false;
     if let Some(ref cfg_path) = state.config_path {
-        let mut disk_cfg = AppConfig::load_or_default(Some(cfg_path))
-            .unwrap_or_else(|_| state.effective_config());
-        disk_cfg
-            .remote_nodes
-            .retain(|n| !n.name.eq_ignore_ascii_case(trimmed));
-        if let Err(err) = disk_cfg.save(cfg_path) {
-            warn!(error = %err, "failed to persist remote node removal to config.toml");
+        match AppConfig::delete_remote_node(cfg_path, trimmed) {
+            Ok(found) => removed = found,
+            Err(err) => {
+                warn!(error = %err, "failed to persist remote node removal to config.toml");
+                return provider_config_failure();
+            }
         }
     }
+    removed |= state.remove_remote_node(trimmed);
+    state.remote_prober.invalidate().await;
 
     Json(serde_json::json!({
         "ok": true,
@@ -695,21 +689,10 @@ async fn google_colab_connect_handler(
     };
 
     state.upsert_remote_node(node.clone());
-    if let Some(ref cfg_path) = state.config_path {
-        let mut disk_cfg = AppConfig::load_or_default(Some(cfg_path))
-            .unwrap_or_else(|_| state.effective_config());
-        if let Some(existing) = disk_cfg
-            .remote_nodes
-            .iter_mut()
-            .find(|n| n.name.eq_ignore_ascii_case(&node.name))
-        {
-            *existing = node.clone();
-        } else {
-            disk_cfg.remote_nodes.push(node.clone());
-        }
-        if let Err(err) = disk_cfg.save(cfg_path) {
-            warn!(error = %err, "failed to persist colab node to config.toml");
-        }
+    if let Some(ref cfg_path) = state.config_path
+        && let Err(err) = AppConfig::save_remote_node(cfg_path, &node)
+    {
+        warn!(error = %err, "failed to persist colab node to config.toml");
     }
     sync_dynamic_node_if_present(
         &state.config.storage.dynamic_nodes_path,

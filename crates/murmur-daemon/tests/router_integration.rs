@@ -5277,6 +5277,45 @@ async fn google_colab_one_paste_connect_saves_secret_probes_and_updates_status()
     assert_eq!(bad_stop.status(), StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn a_provider_is_removed_only_if_the_settings_file_can_be_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    let mine = "# mine\nport = 11435\n";
+    std::fs::write(&path, mine).unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.storage.dynamic_nodes_path = tmp.path().join("nodes.json");
+    let store = TelemetryStore::open_in_memory().unwrap();
+    let state = Arc::new(
+        DaemonState::new(cfg, store, TelemetryCollector::new()).with_config_path(path.clone()),
+    );
+    let (daemon_url, _task) = spawn_axum(build_router(Arc::clone(&state))).await;
+    let nodes = format!("{daemon_url}/api/v1/providers/nodes");
+    let client = reqwest::Client::new();
+    let listed = || state.effective_config().remote_nodes.iter().any(|n| n.name == "laptop");
+    let node = json!({ "name": "laptop", "url": "http://127.0.0.1:9" });
+    assert_eq!(client.post(&nodes).json(&node).send().await.unwrap().status(), StatusCode::OK);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(listed() && saved.starts_with(mine) && saved.contains("laptop"));
+
+    let remove = || client.delete(format!("{nodes}/laptop")).send();
+    std::fs::write(&path, "port = = 1").unwrap();
+    let failed = remove().await.unwrap();
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(failed.json::<Value>().await.unwrap()["ok"], false);
+    assert!(listed(), "a failed removal must not look done");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "port = = 1");
+
+    std::fs::write(&path, &saved).unwrap();
+    for removed in [true, false] {
+        let done = remove().await.unwrap();
+        assert_eq!(done.status(), StatusCode::OK);
+        assert_eq!(done.json::<Value>().await.unwrap()["removed"], removed);
+        assert!(!listed());
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+}
+
 fn shell_task_args(marker: &std::path::Path) -> Value {
     json!({
         "name": "guard-check",

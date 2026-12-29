@@ -1530,7 +1530,7 @@ fn draw_step2_cloud_byok(
                 let rm_r = Rect::from_min_size(vec2(rr.max.x - 68.0, rr.min.y + 3.0), vec2(62.0, 22.0));
                 ui.in_rect(("wiz_rm_node", rn.name.as_str()), rm_r, |ui| {
                     if wizard_mini_button(ui, "Remove", false) {
-                        pending_cmds.push(ClientCommand::DeleteRemoteNode(rn.name.clone()));
+                        pending_cmds.push(ClientCommand::DeleteRemoteNode(rn.name.clone(), None));
                     }
                 });
             }
