@@ -1717,6 +1717,7 @@ struct SseStreamTracker {
     prompt_tokens: u64,
     completion_tokens: u64,
     finish_reason: Option<String>,
+    done: bool,
 }
 
 impl SseStreamTracker {
@@ -1821,6 +1822,7 @@ impl SseStreamTracker {
             return;
         };
         let payload = payload.trim();
+        self.done |= payload == "[DONE]";
         if payload.is_empty() || payload == "[DONE]" {
             return;
         }
@@ -2255,6 +2257,10 @@ async fn call_loopback(
         if !pending.is_empty() {
             let line = String::from_utf8_lossy(&pending);
             tracker.accumulate_sse_line(&line);
+        }
+        // Servers end an answer with a finish reason, [DONE] or both. Never write half a file.
+        if !tracker.done && tracker.finish_reason.is_none() {
+            return Err(CallError::Transient("the answer broke off before it was finished".into()));
         }
         let completion_tokens = tracker.estimated_completion_tokens();
         return Ok(ModelCallResult {

@@ -7332,3 +7332,6 @@ mod borrow;
 
 #[path = "router_integration/vendor_accounts.rs"]
 mod vendor_accounts;
+
+#[path = "router_integration/delegate_cut_off.rs"]
+mod delegate_cut_off;
