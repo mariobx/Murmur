@@ -2,6 +2,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod accounts;
+mod machine;
 mod shared;
 
 use std::cmp::Ordering;
@@ -76,6 +77,7 @@ pub struct ModelsSettingsState {
     pub new_node_protocol_idx: usize,
     pub copied_sdk_idx: Option<usize>,
     pub node_action: Option<NodeEditAction>,
+    machine: machine::MachineForm,
     pub open_wizard_requested: bool,
     pub test_pulse_requested: bool,
     pub agent_token: TokenField,
@@ -123,6 +125,7 @@ impl Default for ModelsSettingsState {
             new_node_protocol_idx: 0,
             copied_sdk_idx: None,
             node_action: None,
+            machine: machine::MachineForm::default(),
             open_wizard_requested: false,
             test_pulse_requested: false,
             agent_token: TokenField::default(),
@@ -1298,6 +1301,7 @@ fn draw_remote_nodes_section(
             draw_nodes(ui);
         }
         shared::show(ui, live);
+        machine::show(ui, state, config, live, pending_cmds);
 
         // Vendor Presets (with full-color vendor logos!)
         ui.space(6.0);
@@ -1686,12 +1690,6 @@ fn draw_add_remote_node_form(
         }
     }
 
-    ui.styled_text(
-        "Add machines on your own network here. Use Thisbe for machines elsewhere or other people's.",
-        TextStyle::new(10.5).wrap(avail_w),
-        TEXT_MUTED,
-    );
-
     let old_spacing = ui.spacing;
     ui.spacing = 6.0;
 
@@ -1958,8 +1956,15 @@ fn draw_add_remote_node_form(
         );
     }
 
+    let name = state.new_node_name.trim();
+    draw_test_result(ui, live, if name.is_empty() { "custom" } else { name });
+
+    ui.spacing = old_spacing;
+}
+
+fn draw_test_result(ui: &mut Ui, live: &LiveDataState, name: &str) {
     if let Some((ref label, ref res)) = live.provider_test_result
-        && (label == state.new_node_name.trim() || (label == "custom" && state.new_node_name.trim().is_empty()))
+        && label == name
     {
         let msg = if res.ok {
             format!(
@@ -1980,8 +1985,6 @@ fn draw_add_remote_node_form(
             ui.styled_text(&msg, TextStyle::new(12.0), DOT_BAD);
         }
     }
-
-    ui.spacing = old_spacing;
 }
 
 const PROTOCOL_LABELS: [&str; 3] = ["OpenAI", "Anthropic", "Gemini"];
