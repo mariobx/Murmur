@@ -271,15 +271,20 @@ fn add_offers(snapshot: &mut LendingSnapshot, offers: Vec<PeerModel>) {
                 .filter(|(_, device)| !device.trim().is_empty())
                 .map_or(person, |(name, _)| name)
         });
-        if let Some(peer) = snapshot.peers.iter_mut().find(|p| p.person == owner) {
-            peer.borrowed.push(murmur_core::swarm::BorrowedModel {
-                machine: offer.person,
-                model: offer.model,
-                project: offer.project,
-                available: offer.available,
-            });
+        let peer = snapshot.peers.iter_mut().find(|p| p.person == owner);
+        let offer = murmur_core::swarm::BorrowedModel {
+            machine: offer.person,
+            model: offer.model,
+            project: offer.project,
+            available: offer.available,
+        };
+        if let Some(peer) = peer {
+            peer.borrowed.push(offer.clone());
         }
+        snapshot.offers.push(offer);
     }
+    snapshot.offers.sort();
+    snapshot.offers.dedup();
     for peer in &mut snapshot.peers {
         peer.borrowed.sort();
         peer.borrowed.dedup();
@@ -318,6 +323,7 @@ async fn lending_at(path: PathBuf) -> Result<LendingSnapshot, StatusCode> {
     // Serialize only the typed projection, never the local service's headers,
     // error text, or unrecognized fields.
     let mut snapshot: LendingSnapshot = json(response, 1024 * 1024).await.ok_or(FAILED)?;
+    snapshot.offers.clear();
     snapshot.peers.retain_mut(|peer| {
         peer.borrowed.clear();
         peer.grants.retain(|grant| {
@@ -463,6 +469,10 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].machine, "Alex (desktop)");
         assert_eq!(rows[1].machine, "Laptop");
+        // Someone who gets nothing from here still shows up with what they offer.
+        let machines: Vec<_> = snapshot.offers.iter().map(|o| o.machine.as_str()).collect();
+        assert_eq!(machines, ["Alex (desktop)", "Alex (wrong)", "Alexander (laptop)", "Laptop"]);
+        assert!(snapshot.offers.iter().all(|o| o.project == "work" && o.model == "a"));
     }
 
     #[tokio::test]
@@ -470,7 +480,9 @@ mod tests {
         let app = Router::new().route("/v1/lending", get(|headers: HeaderMap| async move {
             assert_eq!(headers[AUTHORIZATION], "Bearer fixture-only");
             assert!(!headers.contains_key("x-thisbe-folder"));
-            Json(json!({"key":"omit", "peers":[
+            Json(json!({"key":"omit", "offers":[
+                {"machine":"omit", "model":"a", "project":"work", "available":true}
+            ], "peers":[
                 {"person":"Alex", "connected_at":10, "last_seen":20, "machine":"omit", "grants":[
                     {"project":"work", "model":"local/one", "state":"ready", "extra":"omit"},
                     {"project":"work", "model":"", "state":"paused"}

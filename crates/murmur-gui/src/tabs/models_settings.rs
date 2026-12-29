@@ -2,6 +2,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod accounts;
+mod shared;
 
 use std::cmp::Ordering;
 
@@ -1296,6 +1297,7 @@ fn draw_remote_nodes_section(
         } else {
             draw_nodes(ui);
         }
+        shared::show(ui, live);
 
         // Vendor Presets (with full-color vendor logos!)
         ui.space(6.0);
