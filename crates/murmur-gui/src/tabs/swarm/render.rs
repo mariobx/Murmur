@@ -3600,8 +3600,14 @@ pub(super) struct FleetDockEntry {
     pub(super) primary_pod_pos: Option<Vec2>,
     pub(super) is_selected: bool,
     pub(super) order_idx: u64,
-    /// Models of a computer that is lent to projects here, with whether each is ready now.
-    shared: Option<std::collections::BTreeMap<String, bool>>,
+    shared: Option<SharedMachine>,
+}
+
+#[derive(Debug, Clone)]
+struct SharedMachine {
+    name: String,
+    /// Each model with whether it is ready now.
+    models: std::collections::BTreeMap<String, bool>,
 }
 
 impl FleetDockEntry {
@@ -3843,6 +3849,28 @@ pub(super) fn collect_fleet_dock_entries(
     list
 }
 
+/// Short chip labels. Several computers of one person start with the same name, as in
+/// `Alex (laptop)`, so equal labels show the computer instead, or else how the names end.
+fn shared_labels(names: &[&str]) -> Vec<String> {
+    let short = |text: &str| truncate_chars(&text.to_uppercase(), 9);
+    let device = |name: &str| {
+        name.strip_suffix(')').and_then(|name| name.rsplit_once('('))
+            .map_or_else(|| short(name), |(_, device)| short(device.trim()))
+    };
+    let ending = |name: &str| {
+        let name: Vec<char> = name.to_uppercase().chars().collect();
+        format!("…{}", name[name.len().saturating_sub(8)..].iter().collect::<String>())
+    };
+    let first: Vec<String> = names.iter().map(|name| short(name)).collect();
+    let taken = |labels: &[String], label: &String| labels.iter().filter(|other| *other == label).count() > 1;
+    let second: Vec<String> = names.iter().zip(&first)
+        .map(|(name, label)| if taken(&first, label) { device(name) } else { label.clone() })
+        .collect();
+    names.iter().zip(&second)
+        .map(|(name, label)| if taken(&second, label) { ending(name) } else { label.clone() })
+        .collect()
+}
+
 /// Computers lent to projects here, shown also while nobody uses them. They have no
 /// pods or probes of their own, so they stay out of node counts and core lights.
 pub(super) fn add_shared_machines(entries: &mut Vec<FleetDockEntry>, live: &LiveDataState) {
@@ -3853,13 +3881,14 @@ pub(super) fn add_shared_machines(entries: &mut Vec<FleetDockEntry>, live: &Live
     for offer in &lending.offers {
         *machines.entry(&offer.machine).or_default().entry(offer.model.clone()).or_default() |= offer.available;
     }
-    for (name, models) in machines {
+    let labels = shared_labels(&machines.keys().copied().collect::<Vec<_>>());
+    for ((name, models), display_name) in machines.into_iter().zip(labels) {
         let known = live.connected && !live.lending_interrupted;
         let online = known && models.values().any(|ready| *ready);
         entries.push(FleetDockEntry {
             // A direct machine may have the same name, and no node name contains a slash.
             node_key: format!("shared/{name}"),
-            display_name: truncate_chars(&name.to_uppercase(), 9),
+            display_name,
             color: SEMANTIC_TEAL,
             active_threads: 0,
             live_tps: 0.0,
@@ -3869,7 +3898,7 @@ pub(super) fn add_shared_machines(entries: &mut Vec<FleetDockEntry>, live: &Live
             primary_pod_pos: None,
             is_selected: false,
             order_idx: u64::MAX,
-            shared: Some(models),
+            shared: Some(SharedMachine { name: name.to_owned(), models }),
         });
     }
     // Ready computers go before direct machines that are offline. Everything else keeps its place.
@@ -4214,7 +4243,7 @@ pub(super) fn build_swarm_hover_tooltip(
                 status_parts.push(format_compact_tps(dock.live_tps));
             }
         }
-        if let Some(models) = &dock.shared {
+        if let Some(SharedMachine { models, .. }) = &dock.shared {
             let ready = models.values().filter(|ready| **ready).count();
             status_parts.push("SHARED WITH YOU".into());
             if dock.online {
@@ -4281,7 +4310,8 @@ pub(super) fn build_swarm_hover_tooltip(
             } else {
                 dock.standby.to_ascii_uppercase()
             },
-            title: dock.display_name.clone(),
+            title: dock.shared.as_ref()
+                .map_or_else(|| dock.display_name.clone(), |shared| truncate_chars(&shared.name, 42)),
             subtitle: status_parts.join(" · "),
             detail: model_detail,
             hint: dock.primary_pod_id.is_some().then_some("Click to focus pod"),
@@ -5231,6 +5261,20 @@ mod fleet_health_tests {
     }
 
     #[test]
+    fn computers_of_one_person_get_different_labels() {
+        for (names, labels) in [
+            (&["Alexandra (desktop)", "Alexandra (lab-mac)", "Sam"][..], &["DESKTOP", "LAB-MAC", "SAM"][..]),
+            // Nothing to tell apart, so the person stays visible.
+            (&["Alexandra (desktop)", "Sam (lab-mac)"], &["ALEXANDRA…", "SAM (LAB-…"]),
+            (&["workstation-1", "workstation-2"], &["…TATION-1", "…TATION-2"]),
+            (&["Alexandra (workstation-1)", "Alexandra (workstation-2)"], &["…ATION-1)", "…ATION-2)"]),
+            (&["Alexandra", "Alexandra (desktop)"], &["ALEXANDRA", "ALEXANDRA…"]),
+        ] {
+            assert_eq!(shared_labels(names), labels, "{names:?}");
+        }
+    }
+
+    #[test]
     fn shared_computers_are_listed_while_idle_and_never_counted_as_nodes() {
         let graph = SwarmGraph::default();
         let mut live = crate::app::build_demo_live_state();
@@ -5273,6 +5317,7 @@ mod fleet_health_tests {
             AccentPreset::default(), SwarmMode::Live, false, true,
         ).unwrap();
         assert_eq!((tip.tag.as_str(), tip.subtitle.as_str()), ("READY", "SHARED WITH YOU · 2 models"));
+        assert_eq!(tip.title, "laptop");
         assert_eq!((tip.detail.as_deref(), tip.hint), (Some("coder, writer"), None));
         // Old information must not look current.
         live.lending_interrupted = true;
