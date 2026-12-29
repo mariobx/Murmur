@@ -3600,6 +3600,8 @@ pub(super) struct FleetDockEntry {
     pub(super) primary_pod_pos: Option<Vec2>,
     pub(super) is_selected: bool,
     pub(super) order_idx: u64,
+    /// Models of a computer that is lent to projects here, with whether each is ready now.
+    shared: Option<std::collections::BTreeMap<String, bool>>,
 }
 
 impl FleetDockEntry {
@@ -3680,6 +3682,7 @@ pub(super) fn collect_fleet_dock_entries(
             primary_pod_pos: Some(pod.pos),
             is_selected: selected_node_key.as_deref() == Some(key.as_str()),
             order_idx: pod.order_idx,
+            shared: None,
         });
         entry.active_threads = entry.active_threads.saturating_add(threads);
         entry.live_tps += combined_tps;
@@ -3733,6 +3736,7 @@ pub(super) fn collect_fleet_dock_entries(
                 primary_pod_pos: None,
                 is_selected: selected_node_key.as_deref() == Some(key.as_str()),
                 order_idx: run.order_idx,
+                shared: None,
                 node_key: key,
             }
         });
@@ -3759,6 +3763,7 @@ pub(super) fn collect_fleet_dock_entries(
                 primary_pod_pos: None,
                 is_selected: false,
                 order_idx: u64::MAX - 2,
+                shared: None,
             }
         });
 
@@ -3797,6 +3802,7 @@ pub(super) fn collect_fleet_dock_entries(
                     primary_pod_pos: None,
                     is_selected: false,
                     order_idx: u64::MAX,
+                    shared: None,
                 }
             });
             entry.online = rn.online;
@@ -3837,6 +3843,39 @@ pub(super) fn collect_fleet_dock_entries(
     list
 }
 
+/// Computers lent to projects here, shown also while nobody uses them. They have no
+/// pods or probes of their own, so they stay out of node counts and core lights.
+pub(super) fn add_shared_machines(entries: &mut Vec<FleetDockEntry>, live: &LiveDataState) {
+    let Some(lending) = live.lending.as_deref() else {
+        return;
+    };
+    let mut machines: std::collections::BTreeMap<&str, std::collections::BTreeMap<String, bool>> = Default::default();
+    for offer in &lending.offers {
+        *machines.entry(&offer.machine).or_default().entry(offer.model.clone()).or_default() |= offer.available;
+    }
+    for (name, models) in machines {
+        let known = live.connected && !live.lending_interrupted;
+        let online = known && models.values().any(|ready| *ready);
+        entries.push(FleetDockEntry {
+            // A direct machine may have the same name, and no node name contains a slash.
+            node_key: format!("shared/{name}"),
+            display_name: truncate_chars(&name.to_uppercase(), 9),
+            color: SEMANTIC_TEAL,
+            active_threads: 0,
+            live_tps: 0.0,
+            online,
+            standby: if !known { "Unconfirmed" } else if online { "Ready" } else { "Unavailable" },
+            primary_pod_id: None,
+            primary_pod_pos: None,
+            is_selected: false,
+            order_idx: u64::MAX,
+            shared: Some(models),
+        });
+    }
+    // Ready computers go before direct machines that are offline. Everything else keeps its place.
+    entries.sort_by_key(|e| e.active_threads == 0 && e.primary_pod_id.is_none() && !e.online);
+}
+
 /// One smooth pulse per observed recovery. Repaints never restart it.
 fn fleet_recovery_rim(age: Duration, reduce_motion: bool) -> Option<f32> {
     if reduce_motion || age >= Duration::from_millis(700) {
@@ -3854,11 +3893,12 @@ pub(super) fn draw_live_fleet_dock(
     state: &mut SwarmCanvasState,
     live: &LiveDataState,
 ) -> Option<(FleetDockEntry, Rect)> {
-    let entries = collect_fleet_dock_entries(
+    let mut entries = collect_fleet_dock_entries(
         &state.live_graph,
         live.snapshot.as_ref(),
         state.selection.as_ref(),
     );
+    add_shared_machines(&mut entries, live);
     if entries.is_empty() {
         return None;
     }
@@ -4174,7 +4214,17 @@ pub(super) fn build_swarm_hover_tooltip(
                 status_parts.push(format_compact_tps(dock.live_tps));
             }
         }
-        if dock.node_key == "local" {
+        if let Some(models) = &dock.shared {
+            let ready = models.values().filter(|ready| **ready).count();
+            status_parts.push("SHARED WITH YOU".into());
+            if dock.online {
+                status_parts.push(format!("{ready} model{}", if ready == 1 { "" } else { "s" }));
+                let names: Vec<String> = models.iter().filter(|(_, ready)| **ready)
+                    .take(2).map(|(model, _)| truncate_chars(model, 34)).collect();
+                let more = if ready > 2 { format!(" +{}", ready - 2) } else { String::new() };
+                model_detail = Some(format!("{}{more}", names.join(", ")));
+            }
+        } else if dock.node_key == "local" {
             status_parts.push(format!("LOCAL · {}", dock.standby));
             if let Some(snap) = snapshot {
                 let mut hw: Vec<String> = Vec::new();
@@ -5178,6 +5228,56 @@ mod fleet_health_tests {
         assert_eq!(entry(graph, &snap, "claude").meta_text(), "no models");
         snap.remote_nodes[0].models.push("one".into());
         assert_eq!(entry(graph, &snap, "claude").meta_text(), "ready");
+    }
+
+    #[test]
+    fn shared_computers_are_listed_while_idle_and_never_counted_as_nodes() {
+        let graph = SwarmGraph::default();
+        let mut live = crate::app::build_demo_live_state();
+        live.connected = true;
+        let snap = live.snapshot.clone().unwrap();
+        let direct = collect_fleet_dock_entries(&graph, Some(&snap), None);
+        let nodes = count_online_nodes(Some(&snap), true);
+        let mut same = direct.clone();
+        live.lending = None;
+        add_shared_machines(&mut same, &live);
+        assert_eq!(same.len(), direct.len(), "nothing changes without a sharing service");
+
+        // One computer has the name of a direct machine.
+        let twin = snap.remote_nodes[0].name.clone();
+        let mut lending = murmur_core::swarm::LendingSnapshot::default();
+        for (machine, model, project, available) in [
+            ("laptop", "coder", "app", true), ("laptop", "coder", "site", false),
+            ("laptop", "writer", "site", true), ("Alex", "coder", "app", false), (&twin, "coder", "app", true),
+        ] {
+            lending.offers.push(murmur_core::swarm::BorrowedModel {
+                machine: machine.into(), model: model.into(), project: project.into(), available,
+            });
+        }
+        live.lending = Some(std::sync::Arc::new(lending));
+        let listed = |live: &LiveDataState| {
+            let mut all = collect_fleet_dock_entries(&graph, Some(&snap), None);
+            add_shared_machines(&mut all, live);
+            all
+        };
+        let all = listed(&live);
+        assert_eq!(all.len(), direct.len() + 3);
+        let find = |all: &[FleetDockEntry], key: &str| all.iter().find(|e| e.node_key == key).unwrap().clone();
+        let laptop = find(&all, "shared/laptop");
+        assert_eq!((laptop.meta_text().as_str(), laptop.online), ("ready", true));
+        assert_eq!(find(&all, "shared/Alex").meta_text(), "unavailable");
+        assert!(all.iter().skip_while(|e| e.online || e.active_threads > 0).all(|e| !e.online));
+        assert_eq!(count_online_nodes(Some(&snap), true), nodes);
+        let tip = build_swarm_hover_tooltip(
+            &graph, &HitTarget::Background, None, Some(&snap), Some(&laptop),
+            AccentPreset::default(), SwarmMode::Live, false, true,
+        ).unwrap();
+        assert_eq!((tip.tag.as_str(), tip.subtitle.as_str()), ("READY", "SHARED WITH YOU · 2 models"));
+        assert_eq!((tip.detail.as_deref(), tip.hint), (Some("coder, writer"), None));
+        // Old information must not look current.
+        live.lending_interrupted = true;
+        let laptop = find(&listed(&live), "shared/laptop");
+        assert_eq!((laptop.meta_text().as_str(), laptop.online), ("unconfirmed", false));
     }
 
     #[test]
