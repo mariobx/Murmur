@@ -3029,10 +3029,10 @@ fn capture_external_task_orb(
         let failed = schedules::failed(payload) || result.is_some_and(schedules::failed);
         let handoff = result.filter(|_| !failed).and_then(commands::handoff);
         let moved = || {
-            let end = format!("-{}", tool_id?);
+            let expected = tool_id?;
             state.list_all_tasks().into_iter().find(|task| {
                 (task.id.starts_with("ext-cmd-") || task.id.starts_with("ext-daemon-"))
-                    && task.id.ends_with(&end) && same_chat(task)
+                    && task.id.splitn(4, '-').nth(3) == Some(expected) && same_chat(task)
             })
         };
         let Some(mut task) = state.get_task(&cmd_id).or_else(|| state.get_task(&daemon_id)).or_else(moved) else {
@@ -3916,6 +3916,13 @@ mod tests {
         assert_eq!(of("-t1"), one(TaskOrbState::Running));
         send("PostToolUse", "a", "/work/two", json!({"tool_use_id": "t1"})).await;
         assert_eq!(of("-t1"), one(TaskOrbState::Done));
+
+        // The folder fallback must compare the whole tool ID, including hyphens.
+        send("PreToolUse", "a", "/work/one", json!({"tool_use_id": "first-123"})).await;
+        send("PostToolUse", "a", "/work/two", json!({"tool_use_id": "123"})).await;
+        assert_eq!(of("-first-123"), one(TaskOrbState::Running));
+        send("PostToolUse", "a", "/work/two", json!({"tool_use_id": "first-123"})).await;
+        assert_eq!(of("-first-123"), one(TaskOrbState::Done));
 
         for (id, more) in [("t2", json!({"error": "Exit code 1"})), ("t3", json!({}))] {
             send("PreToolUse", "a", "/work/one", json!({"tool_use_id": id})).await;
