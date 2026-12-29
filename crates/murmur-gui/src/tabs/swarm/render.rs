@@ -3874,6 +3874,13 @@ fn shared_labels(names: &[&str]) -> Vec<String> {
 /// Computers lent to projects here, shown also while nobody uses them. They have no
 /// pods or probes of their own, so they stay out of node counts and core lights.
 pub(super) fn add_shared_machines(entries: &mut Vec<FleetDockEntry>, live: &LiveDataState) {
+    // A request that Thisbe carries names its computer, so it belongs to that computer's entry.
+    const VIA: &str = "thisbe · ";
+    for entry in entries.iter_mut() {
+        if let Some(name) = entry.node_key.strip_prefix(VIA) {
+            entry.display_name = shared_labels(&[name]).remove(0);
+        }
+    }
     let Some(lending) = live.lending.as_deref() else {
         return;
     };
@@ -3885,6 +3892,16 @@ pub(super) fn add_shared_machines(entries: &mut Vec<FleetDockEntry>, live: &Live
     for ((name, models), display_name) in machines.into_iter().zip(labels) {
         let known = live.connected && !live.lending_interrupted;
         let online = known && models.values().any(|ready| *ready);
+        let standby = if !known { "Unconfirmed" } else if online { "Ready" } else { "Unavailable" };
+        let shared = Some(SharedMachine { name: name.to_owned(), models });
+        let in_use = format!("{VIA}{}", name.to_ascii_lowercase());
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.node_key == in_use) {
+            entry.display_name = display_name;
+            entry.online = online;
+            entry.standby = standby;
+            entry.shared = shared;
+            continue;
+        }
         entries.push(FleetDockEntry {
             // A direct machine may have the same name, and no node name contains a slash.
             node_key: format!("shared/{name}"),
@@ -3893,16 +3910,26 @@ pub(super) fn add_shared_machines(entries: &mut Vec<FleetDockEntry>, live: &Live
             active_threads: 0,
             live_tps: 0.0,
             online,
-            standby: if !known { "Unconfirmed" } else if online { "Ready" } else { "Unavailable" },
+            standby,
             primary_pod_id: None,
             primary_pod_pos: None,
             is_selected: false,
             order_idx: u64::MAX,
-            shared: Some(SharedMachine { name: name.to_owned(), models }),
+            shared,
         });
     }
     // Ready computers go before direct machines that are offline. Everything else keeps its place.
     entries.sort_by_key(|e| e.active_threads == 0 && e.primary_pod_id.is_none() && !e.online);
+}
+
+/// Leaves out this computer if it only runs Murmur: no graphics memory, no model server that
+/// answers and no work. A computer with a graphics card stays visible while its server is down.
+pub(super) fn hide_modelless_host(entries: &mut Vec<FleetDockEntry>, snapshot: Option<&DashboardSnapshot>) {
+    if entries.len() > 1 && snapshot.is_some_and(|snap| local_gpu_memory_gb(snap).1 <= 0.0) {
+        entries.retain(|e| {
+            e.node_key != "local" || e.standby != "Offline" || e.active_threads > 0 || e.primary_pod_id.is_some()
+        });
+    }
 }
 
 /// One smooth pulse per observed recovery. Repaints never restart it.
@@ -3928,6 +3955,7 @@ pub(super) fn draw_live_fleet_dock(
         state.selection.as_ref(),
     );
     add_shared_machines(&mut entries, live);
+    hide_modelless_host(&mut entries, live.snapshot.as_ref());
     if entries.is_empty() {
         return None;
     }
@@ -5258,6 +5286,61 @@ mod fleet_health_tests {
         assert_eq!(entry(graph, &snap, "claude").meta_text(), "no models");
         snap.remote_nodes[0].models.push("one".into());
         assert_eq!(entry(graph, &snap, "claude").meta_text(), "ready");
+    }
+
+    #[test]
+    fn a_shared_computer_in_use_keeps_its_one_entry_and_name() {
+        let mut live = crate::app::build_demo_live_state();
+        live.connected = true;
+        live.lending = None;
+        let mut graph = SwarmGraph::default();
+        graph.ingest_event(&serde_json::from_value(serde_json::json!({
+            "kind": "dispatch", "ts_ms": 1, "request_id": "peer-1", "orchestrator": "Claude Code · app",
+            "node": "Thisbe · Alex (laptop)", "backend": "remote", "model": "coder", "asked_model": "coder",
+            "prompt_preview": "", "stream": true,
+        })).unwrap(), None);
+        let listed = |live: &LiveDataState| {
+            let mut all = collect_fleet_dock_entries(&graph, live.snapshot.as_ref(), None);
+            add_shared_machines(&mut all, live);
+            all
+        };
+        // Without the list of offers the name still says who, not only "Thisbe".
+        let all = listed(&live);
+        let used: Vec<_> = all.iter().filter(|e| e.active_threads > 0 && e.node_key.starts_with("thisbe")).collect();
+        assert_eq!((used.len(), used[0].display_name.as_str()), (1, "ALEX (LAP…"));
+
+        let offer = |machine: &str| murmur_core::swarm::BorrowedModel {
+            machine: machine.into(), model: "coder".into(), project: "app".into(), available: true,
+        };
+        live.lending = Some(std::sync::Arc::new(murmur_core::swarm::LendingSnapshot {
+            offers: vec![offer("Alex (laptop)"), offer("Alex (desktop)")], ..Default::default()
+        }));
+        let all = listed(&live);
+        let shared: Vec<_> = all.iter().filter(|e| e.shared.is_some())
+            .map(|e| (e.display_name.as_str(), e.active_threads, e.online)).collect();
+        assert_eq!(shared, [("ALEX (LAP…", 1, true), ("ALEX (DES…", 0, true)]);
+        assert!(!all.iter().any(|e| e.display_name.contains("THISBE")));
+    }
+
+    #[test]
+    fn a_host_without_models_is_left_out_of_the_bar() {
+        let mut snap = crate::app::build_demo_live_state().snapshot.unwrap();
+        snap.local_engines.clear();
+        snap.backends.values_mut().for_each(|b| b.online = false);
+        let has_host = |snap: &DashboardSnapshot| {
+            let mut all = collect_fleet_dock_entries(&SwarmGraph::default(), Some(snap), None);
+            hide_modelless_host(&mut all, Some(snap));
+            all.iter().any(|e| e.node_key == "local")
+        };
+        assert!(has_host(&snap), "a graphics card is there, so the outage stays visible");
+        snap.headroom.total_gpu_pool_gb = 0.0;
+        snap.hardware.vram_total_bytes = 0;
+        assert!(!has_host(&snap));
+        snap.backends.values_mut().next().unwrap().online = true;
+        assert!(has_host(&snap));
+        snap.backends.values_mut().for_each(|b| b.online = false);
+        snap.remote_nodes.clear();
+        assert!(has_host(&snap), "the bar is never emptied");
     }
 
     #[test]
