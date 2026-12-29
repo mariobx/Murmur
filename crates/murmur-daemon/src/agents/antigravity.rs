@@ -61,7 +61,8 @@ fn held(id: &str, home: &Path) -> Result<bool, String> {
         return Ok(false);
     };
     match file.try_lock() {
-        Ok(()) => Ok(false), // The file is dropped immediately, releasing the lock.
+        // Closing the file isn't enough: a program started meanwhile may have inherited it.
+        Ok(()) => file.unlock().map(|()| false).map_err(|_| UNAVAILABLE.into()),
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(_) => Err(UNAVAILABLE.into()),
     }
@@ -207,8 +208,31 @@ mod tests {
         assert_eq!(view["lines"], json!([{"role":"user","text":"hello"},{"role":"agent","text":"reply"}]));
         assert_eq!(read(OTHER)["lines"], json!([]));
         assert_eq!(snapshot(home, home, &[], Some(ID)).unwrap()["lines"], json!([]));
-        drop(lock);
+        lock.unlock().unwrap();
         assert_eq!(read(ID)["lines"], json!([]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checking_a_closed_chat_never_leaves_it_locked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let presence = tmp.path().join(".gemini/antigravity-cli/presence");
+        fs::create_dir_all(&presence).unwrap();
+        File::create(presence.join(format!("{ID}.lock"))).unwrap();
+        let done = AtomicBool::new(false);
+        let wrong = std::thread::scope(|scope| {
+            // A program that starts during a check inherits the open file for a moment.
+            for _ in 0..3 {
+                scope.spawn(|| while !done.load(Ordering::Relaxed) {
+                    let _ = std::process::Command::new("true").status();
+                });
+            }
+            let wrong = (0..2000).filter(|_| held(ID, tmp.path()) != Ok(false)).count();
+            done.store(true, Ordering::Relaxed);
+            wrong
+        });
+        assert_eq!(wrong, 0);
     }
 
     #[test]
