@@ -163,7 +163,7 @@ One Murmur is enough. The other machines only need to run the models.
 
 | The machine is | Connect it with |
 | --- | --- |
-| Yours, on your home network or VPN, such as Tailscale | **Providers → Add Provider**. Enter a name and its address, such as `http://192.168.1.20:11434` for Ollama |
+| Yours, on your home network or VPN, such as Tailscale | **Providers → Add a machine**. Enter a name and its address, such as `192.168.1.20` for Ollama or `192.168.1.20:8000` for another server |
 | Yours, but often on other networks | Thisbe |
 | Someone else's | Thisbe |
 
