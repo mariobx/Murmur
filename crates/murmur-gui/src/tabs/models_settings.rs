@@ -1684,6 +1684,12 @@ fn draw_add_remote_node_form(
         }
     }
 
+    ui.styled_text(
+        "Add machines on your own network here. Use Thisbe for machines elsewhere or other people's.",
+        TextStyle::new(10.5).wrap(avail_w),
+        TEXT_MUTED,
+    );
+
     let old_spacing = ui.spacing;
     ui.spacing = 6.0;
 

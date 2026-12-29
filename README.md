@@ -157,6 +157,20 @@ send these arguments to `delegate_parallel` if both accounts offer `coder`.
 The prefix chooses the API connection. It does not switch the login used by
 an installed coding agent. Keep API keys out of prompts and tool arguments.
 
+### Use models on other machines
+
+One Murmur is enough. The other machines only need to run the models.
+
+| The machine is | Connect it with |
+| --- | --- |
+| Yours, on your home network or VPN, such as Tailscale | **Providers → Add Provider**. Enter a name and its address, such as `http://192.168.1.20:11434` for Ollama |
+| Yours, but often on other networks | Thisbe |
+| Someone else's | Thisbe |
+
+**Directly.** The model server has to accept connections from the network. Ollama has no login, so everyone who can reach it can use and delete its models. Never open it to the internet.
+
+**Through [Thisbe](https://github.com/nypoet/thisbe).** The machine with the models needs only Thisbe and Ollama. No ports are opened and no VPN is needed. Its owner chooses who may use which model in which project, can set hours and a daily limit, and can pause sharing at any time. Machines that you add directly are never passed on to others. See [Share hardware through Thisbe](docs/project-accounts.md#share-hardware-through-thisbe) for the model names to use.
+
 ### Delegate to a local coding agent
 
 From a loopback MCP client, use `antigravity-cli/default`, `codex-cli/default` or `claude-cli/default` in
