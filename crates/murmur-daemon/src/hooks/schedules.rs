@@ -5,10 +5,18 @@ use super::{DaemonState, Value, non_empty_str, truncate_utf8};
 use murmur_core::{ScheduledTaskRecord, TaskActionKind, TaskOrbState, TaskTriggerKind};
 use sha2::{Digest, Sha256};
 
-pub(super) fn scope_key(orchestrator: &str, workspace: Option<&str>, payload: &Value) -> String {
-    let session = ["session_id", "sessionId", "conversation_id", "conversationId"]
+fn session(payload: &Value) -> Option<String> {
+    ["session_id", "sessionId", "conversation_id", "conversationId"]
         .iter()
-        .find_map(|key| non_empty_str(payload.get(key)));
+        .find_map(|key| non_empty_str(payload.get(key)))
+}
+
+pub(super) fn has_session(payload: &Value) -> bool {
+    session(payload).is_some()
+}
+
+pub(super) fn scope_key(orchestrator: &str, workspace: Option<&str>, payload: &Value) -> String {
+    let session = session(payload);
     // Frame fields explicitly. Two checkouts may have the same basename and orchestrator label.
     let fields = serde_json::json!([orchestrator, workspace, session]);
     format!("{:x}", Sha256::digest(fields.to_string()))
