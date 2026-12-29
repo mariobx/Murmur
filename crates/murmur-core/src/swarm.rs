@@ -173,6 +173,9 @@ pub fn is_thisbe_peer(name: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LendingSnapshot {
     pub peers: Vec<LendingPeer>,
+    /// Every model that a project here may use on other computers, also of people who get nothing in return.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<BorrowedModel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

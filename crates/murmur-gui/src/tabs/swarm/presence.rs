@@ -427,6 +427,7 @@ mod tests {
                     grants,
                     borrowed: Vec::new(),
                 }],
+                ..Default::default()
             })),
             ..Default::default()
         }

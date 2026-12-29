@@ -870,9 +870,7 @@ async fn swarm_lending_handler(
     } else {
         match crate::thisbe::lending().await {
             Ok(mut snapshot) => {
-                if !snapshot.peers.is_empty() {
-                    crate::thisbe::include_offers(&mut snapshot, state.swarm_workspaces()).await;
-                }
+                crate::thisbe::include_offers(&mut snapshot, state.swarm_workspaces()).await;
                 Json(snapshot).into_response()
             }
             Err(status) => status.into_response(),
