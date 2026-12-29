@@ -1214,9 +1214,36 @@ pub async fn claude_code_hook(
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
     delegate.scope(&mut payload);
+    // Claude Code reports a failed tool call as an event of its own.
+    if payload_event_name(&payload) == "PostToolUseFailure" && let Some(fields) = payload.as_object_mut() {
+        let error = non_empty_str(fields.get("error")).unwrap_or_else(|| "failed".into());
+        fields.insert("error".into(), json!(error));
+        fields.insert("hook_event_name".into(), json!("PostToolUse"));
+    }
     capture_vendor_task_orb(&state, &delegate, "Claude Code", "cc-sub-", &payload, now_ms);
     let mut events = normalize_claude_code_hook(&payload, now_ms);
     delegate.route(&mut events, &payload, now_ms);
+    // Some subagents never announce their start. Without one, nothing would close them, and they
+    // would belong to whichever project was active last.
+    if let Some(SwarmEvent::Token { request_id, .. }) = events.first()
+        && delegate.id() != Some(request_id.as_str())
+        && state.touch_external_subagent(&format!("cc:{request_id}"), now_ms).is_none()
+    {
+        if payload_event_name(&payload) == "PreToolUse" {
+            let start = json!({
+                "hook_event_name": "SubagentStart", "session_id": payload["session_id"], "cwd": payload["cwd"],
+                "agent_id": payload["agent_id"], "agent_type": payload["agent_type"], "model": payload["model"],
+            });
+            let mut dispatch = normalize_claude_code_hook(&start, now_ms);
+            delegate.route(&mut dispatch, &start, now_ms);
+            record_vendor_hook_traces(
+                &state, &delegate, "Claude Code", "anthropic", "Claude Code", "cc-sub-", &start, &mut dispatch, now_ms,
+            );
+            record_events_and_sync_external_subagents(&state, "cc", dispatch, now_ms);
+        } else {
+            events.clear();
+        }
+    }
     record_vendor_hook_traces(
         &state,
         &delegate,
@@ -2905,7 +2932,17 @@ fn capture_external_task_orb(
         return;
     }
 
-    let suffix = tool_id.map(str::trim).filter(|s| !s.is_empty())
+    // A command can change the chat's folder, and so its project, before it ends. The scope of the
+    // task's own project still proves that it belongs to this chat.
+    let same_chat = |task: &ScheduledTaskRecord| observation.in_scope(task)
+        || (task.is_external && schedules::has_session(payload)
+            && task.parent_request_id.as_deref() == parent_request_id
+            && murmur_core::split_orchestrator_id(&task.orchestrator).0
+                == murmur_core::split_orchestrator_id(orchestrator).0
+            && task.id.split('-').nth(2)
+                == Some(&schedules::scope_key(&task.orchestrator, task.workspace.as_deref(), payload)));
+    let tool_id = tool_id.map(str::trim).filter(|s| !s.is_empty());
+    let suffix = tool_id
         .map(|s| format!("{scope}-{s}"))
         .unwrap_or_else(|| format!("{scope}-{now_ms}"));
     // Serialize observed updates with reconciliation and task deletion.
@@ -2991,7 +3028,14 @@ fn capture_external_task_orb(
         let daemon_id = format!("ext-daemon-{suffix}");
         let failed = schedules::failed(payload) || result.is_some_and(schedules::failed);
         let handoff = result.filter(|_| !failed).and_then(commands::handoff);
-        let Some(mut task) = state.get_task(&cmd_id).or_else(|| state.get_task(&daemon_id)) else {
+        let moved = || {
+            let end = format!("-{}", tool_id?);
+            state.list_all_tasks().into_iter().find(|task| {
+                (task.id.starts_with("ext-cmd-") || task.id.starts_with("ext-daemon-"))
+                    && task.id.ends_with(&end) && same_chat(task)
+            })
+        };
+        let Some(mut task) = state.get_task(&cmd_id).or_else(|| state.get_task(&daemon_id)).or_else(moved) else {
             // The daemon can restart between the shell request and its handoff.
             if let Some(remote) = handoff
                 && !is_murmur_orchestrate_cmd(&extract_shell_command_arg(args).unwrap_or_default())
@@ -3000,7 +3044,7 @@ fn capture_external_task_orb(
             }
             return;
         };
-        if tool_id.is_some() && observation.in_scope(&task)
+        if tool_id.is_some() && same_chat(&task)
             && task.state == TaskOrbState::Running && task.vendor_task_id.is_none()
         {
             let error = non_empty_str(payload.get("error"));
@@ -3011,7 +3055,7 @@ fn capture_external_task_orb(
                 state.upsert_scheduled_task(&task, true);
                 return;
             }
-            if task.id == daemon_id && !failed {
+            if task.id.starts_with("ext-daemon-") && !failed {
                 return;
             }
             let wait_ms = args
@@ -3045,7 +3089,7 @@ fn capture_external_task_orb(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         for mut task in state.list_all_tasks() {
-            if !observation.in_scope(&task)
+            if !same_chat(&task)
                 || !task.id.starts_with("ext-cmd-")
                 || task.state != TaskOrbState::Running
             {
@@ -3848,6 +3892,73 @@ mod tests {
         event["toolCall"] = json!({"id":"other-rpc","name":"manage_task","args":{"Action":action,"TaskId":id}});
         event["result"] = result;
         event
+    }
+
+    #[tokio::test]
+    async fn claude_commands_end_even_if_they_fail_or_change_the_folder() {
+        let state = test_state();
+        let send = async |event: &str, session: &str, cwd: &str, more: Value| {
+            let mut payload = json!({
+                "hook_event_name": event, "session_id": session, "cwd": cwd,
+                "tool_name": "Bash", "tool_input": {"command": "make"}
+            });
+            payload.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let _ = claude_code_hook(State(Arc::clone(&state)), Delegation::default(), Json(payload)).await;
+        };
+        let of = |id: &str| state.list_all_tasks().into_iter().filter(|t| t.id.ends_with(id))
+            .map(|t| (t.orchestrator, t.state)).collect::<Vec<_>>();
+        let one = |state| vec![("Claude Code · one".to_string(), state)];
+
+        send("PreToolUse", "a", "/work/one", json!({"tool_use_id": "t1"})).await;
+        // The same id from another chat, or from a subagent, is another command.
+        send("PostToolUse", "b", "/work/two", json!({"tool_use_id": "t1"})).await;
+        send("PostToolUse", "a", "/work/two", json!({"tool_use_id": "t1", "agent_id": "x"})).await;
+        assert_eq!(of("-t1"), one(TaskOrbState::Running));
+        send("PostToolUse", "a", "/work/two", json!({"tool_use_id": "t1"})).await;
+        assert_eq!(of("-t1"), one(TaskOrbState::Done));
+
+        for (id, more) in [("t2", json!({"error": "Exit code 1"})), ("t3", json!({}))] {
+            send("PreToolUse", "a", "/work/one", json!({"tool_use_id": id})).await;
+            let mut more = more;
+            more["tool_use_id"] = json!(id);
+            send("PostToolUseFailure", "a", "/work/one", more).await;
+            assert_eq!(of(&format!("-{id}")), one(TaskOrbState::Failed));
+        }
+
+        // The end of a turn also ends a command from the folder before, but only in the same chat.
+        send("PreToolUse", "a", "/work/one", json!({"tool_use_id": "t4"})).await;
+        send("Stop", "b", "/work/two", json!({})).await;
+        assert_eq!(of("-t4"), one(TaskOrbState::Running));
+        send("Stop", "a", "/work/two", json!({})).await;
+        assert_eq!(of("-t4"), one(TaskOrbState::Done));
+    }
+
+    #[tokio::test]
+    async fn an_unannounced_claude_subagent_gets_its_project_and_an_end() {
+        let state = test_state();
+        let send = async |payload: Value| {
+            let _ = claude_code_hook(State(Arc::clone(&state)), Delegation::default(), Json(payload)).await;
+        };
+        let call = |event: &str| json!({
+            "hook_event_name": event, "session_id": "a", "cwd": "/work/one", "agent_id": "helper",
+            "agent_type": "reader", "tool_name": "WebFetch", "tool_input": {"url": "https://example.com"}
+        });
+        let runs = || state.swarm_snapshot().runs;
+        let mut late = call("PostToolUseFailure");
+        late["error"] = json!("timeout");
+        send(late).await;
+        assert!(runs().is_empty(), "a late message starts nothing");
+
+        send(call("PreToolUse")).await;
+        // Another project becomes the most recent one.
+        send(json!({"hook_event_name": "UserPromptSubmit", "session_id": "b", "cwd": "/work/two"})).await;
+        send(call("PreToolUse")).await;
+        let run = runs().pop().unwrap();
+        assert_eq!((runs().len(), run.request_id.as_str()), (1, "cc-sub-helper"));
+        assert_eq!(run.orchestrator, "Claude Code · one");
+        assert!(!run.phase.is_terminal());
+        assert_eq!(state.expire_stale_subagents(now_epoch_ms() + 300_001, 300_000), 1);
+        assert!(runs().iter().all(|run| run.phase.is_terminal()));
     }
 
     #[tokio::test]

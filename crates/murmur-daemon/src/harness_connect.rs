@@ -90,6 +90,7 @@ fn claude_code_hooks(port: u16) -> Value {
         "SessionStart": entry,
         "PreToolUse": entry,
         "PostToolUse": entry,
+        "PostToolUseFailure": entry,
         "SubagentStart": entry,
         "SubagentStop": entry,
         "TeammateIdle": entry,
@@ -1165,6 +1166,7 @@ mod tests {
         assert!(settings["hooks"]["SubagentStart"].is_array());
         assert!(settings["hooks"]["SubagentStop"].is_array());
         assert!(settings["hooks"]["TeammateIdle"].is_array());
+        assert!(settings["hooks"]["PostToolUseFailure"].is_array());
         assert!(settings["hooks"]["TaskCreated"].is_array());
     }
 
