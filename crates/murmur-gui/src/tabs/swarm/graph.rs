@@ -557,20 +557,29 @@ impl SwarmGraph {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            let parent_id = self.req_alias.get(parent_id).map_or(parent_id, String::as_str);
             if self.petals.contains_key(parent_id) {
                 return TaskOrbAnchor::Petal(parent_id.to_string());
             }
             if let Some(run) = self.runs.get(parent_id)
-                && self.pods.contains_key(&run.endpoint_id)
+                && !run.is_petal
+                && self.pods.get(&run.endpoint_id).is_some_and(|p| p.run_ids.contains(&run.request_id))
             {
                 return TaskOrbAnchor::Pod(run.endpoint_id.clone());
             }
             if self.pods.contains_key(parent_id) {
                 return TaskOrbAnchor::Pod(parent_id.to_string());
             }
+            // The worker may have acquired a qualified project name since dispatch.
+            if let Some(run) = self.runs.get(parent_id) {
+                let owner = Self::normalize_orch_key(&run.orchestrator);
+                if self.orchestrators.contains_key(&owner) {
+                    return TaskOrbAnchor::Core(owner);
+                }
+            }
         }
         let core_key = Self::normalize_orch_key(&task.orchestrator);
-        if self.orchestrators.contains_key(&core_key) {
+        if task.parent_request_id.is_some() || self.orchestrators.contains_key(&core_key) {
             return TaskOrbAnchor::Core(core_key);
         }
         // Match by workspace folder basename only (never steal an unrelated project's Core!)
@@ -604,15 +613,19 @@ impl SwarmGraph {
         TaskOrbAnchor::Core(core_key)
     }
 
-    pub(super) fn task_orb_anchor_pos(&self, anchor: &TaskOrbAnchor) -> Vec2 {
+    pub(super) fn task_orb_anchor_pos(&self, anchor: &TaskOrbAnchor) -> Option<Vec2> {
         match anchor {
-            TaskOrbAnchor::Core(k) => self.core_pos_for_key(k),
-            TaskOrbAnchor::Pod(id) => self.pods.get(id).map(|p| p.pos).unwrap_or(Vec2::ZERO),
-            TaskOrbAnchor::Petal(id) => self.petals.get(id).map(|p| p.pos).unwrap_or(Vec2::ZERO),
+            TaskOrbAnchor::Core(k) => Some(self.core_pos_for_key(k)),
+            TaskOrbAnchor::Pod(id) => self.pods.get(id).map(|p| p.pos),
+            TaskOrbAnchor::Petal(id) => self.petals.get(id).map(|p| p.pos),
         }
     }
 
     pub(super) fn upsert_task_orb(&mut self, task: ScheduledTaskRecord, heartbeat: bool) {
+        self.update_task_orb(task, heartbeat, false);
+    }
+
+    fn update_task_orb(&mut self, task: ScheduledTaskRecord, heartbeat: bool, reanchor: bool) {
         if task.id.trim().is_empty() {
             return;
         }
@@ -654,6 +667,7 @@ impl SwarmGraph {
         if let Some(existing) = self.task_orbs.get_mut(&task.id) {
             existing.task = task;
             existing.anchor = anchor;
+            if reanchor { return; }
             if is_pulse {
                 existing.heartbeat_t = 1.0;
                 existing.cooldown_elapsed = 0.0;
@@ -669,7 +683,7 @@ impl SwarmGraph {
         }
         let order_idx = self.next_order_idx;
         self.next_order_idx += 1;
-        let anchor_pos = self.task_orb_anchor_pos(&anchor);
+        let Some(anchor_pos) = self.task_orb_anchor_pos(&anchor) else { return };
         let initial_pos = anchor_pos + vec2(-120.0, 128.0);
         let id = task.id.clone();
         self.task_orbs.insert(
@@ -730,6 +744,19 @@ impl SwarmGraph {
 
     fn position_task_orbs(&mut self, alpha: f32) {
         if self.task_orbs.is_empty() { return; }
+
+        // Hooks and snapshots can arrive in either order. Workers also fade
+        // independently of their background tasks, even with no new task event.
+        let changes: Vec<_> = self.task_orbs.values().filter_map(|orb| {
+            orb.task.parent_request_id.as_ref()?;
+            let anchor = self.resolve_task_orb_anchor(&orb.task);
+            (orb.anchor != anchor).then(|| orb.task.clone())
+        }).collect();
+        for task in changes {
+            // Reuse the same standby core creation as a fresh task, without
+            // turning a layout change into a new command or heartbeat.
+            self.update_task_orb(task, false, true);
+        }
 
         // Rectangles are expanded by the task card dimensions, so a point test
         // on its center checks the entire card. Keep the current and destination
@@ -814,18 +841,11 @@ impl SwarmGraph {
             let (base_pos, drop_y) = if let Some(k) = anchor_key.strip_prefix("core:") {
                 (self.core_pos_for_key(k), CORE_SIZE.y * 0.5 + 132.0)
             } else if let Some(id) = anchor_key.strip_prefix("pod:") {
-                (
-                    self.pods.get(id).map(|p| p.target_pos).unwrap_or(Vec2::ZERO),
-                    POD_SIZE.y * 0.5 + 88.0,
-                )
+                let Some(pod) = self.pods.get(id) else { continue };
+                (pod.target_pos, POD_SIZE.y * 0.5 + 88.0)
             } else if let Some(id) = anchor_key.strip_prefix("petal:") {
-                (
-                    self.petals
-                        .get(id)
-                        .map(|p| p.target_pos)
-                        .unwrap_or(Vec2::ZERO),
-                    PETAL_SIZE.y * 0.5 + 76.0,
-                )
+                let Some(petal) = self.petals.get(id) else { continue };
+                (petal.target_pos, PETAL_SIZE.y * 0.5 + 76.0)
             } else {
                 continue;
             };

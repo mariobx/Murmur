@@ -1093,6 +1093,10 @@ impl SwarmRunGuard {
             error,
             trace_id: self.trace_id.clone(),
         });
+        // Both MCP and orchestrated CLI runs finish here, including on drop.
+        if self.request_id.starts_with("cli-") && self.correlation_id == self.request_id {
+            self.state.retire_cli_commands(&self.request_id);
+        }
     }
 }
 

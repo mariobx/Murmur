@@ -2852,3 +2852,52 @@ fn recovered_prompt_belongs_only_to_the_original_local_worker() {
     assert!(peer.prompt_preview.is_empty());
     assert!(endpoint_inspector_copy_text(peer, InspectorStreamFilter::Prompt).is_none());
 }
+
+#[test]
+fn command_anchors_follow_late_workers_and_survive_their_exit() {
+    let mut graph = SwarmGraph::default();
+    let owner = "Antigravity · Studio";
+    let key = SwarmGraph::normalize_orch_key(owner);
+    let mut other = sample_dispatch("other", "codex", "m", None, None);
+    if let SwarmEvent::Dispatch { orchestrator, .. } = &mut other {
+        *orchestrator = "Codex · Studio".into();
+    }
+    graph.ingest_event(&other, None);
+    let task = |id: &str, parent: &str| ScheduledTaskRecord {
+        id: id.into(), name: "cd".into(), workspace: Some("/work/Studio".into()),
+        orchestrator: owner.into(), parent_request_id: Some(parent.into()),
+        is_external: true, ephemeral_oneshot: true, state: TaskOrbState::Running,
+        action_kind: TaskActionKind::Shell, trigger_kind: TaskTriggerKind::OneShot,
+        updated_at_ms: 1_700_000_000_000, ..Default::default()
+    };
+    graph.sync_tasks(&[task("a", "cli-1"), task("b", "nested")]);
+    assert_eq!(graph.task_orbs["a"].anchor, TaskOrbAnchor::Core(key.clone()));
+    for (id, parent) in [("cli-1", None), ("nested", Some("cli-1"))] {
+        let mut event = sample_dispatch(id, "codex-cli", "m", parent, Some(id));
+        if let SwarmEvent::Dispatch { task_type, orchestrator, .. } = &mut event {
+            *task_type = Some("subagent".into());
+            *orchestrator = owner.into();
+        }
+        graph.ingest_event(&event, None);
+    }
+    graph.layout_task_orbs(true);
+    let pod = graph.task_orbs["a"].anchor.clone();
+    let petal = graph.task_orbs["b"].anchor.clone();
+    assert!(matches!(pod, TaskOrbAnchor::Pod(_)));
+    assert_eq!(petal, TaskOrbAnchor::Petal("nested".into()));
+    for id in ["cli-1", "nested"] {
+        graph.runs.get_mut(id).unwrap().phase = SwarmPhase::Done;
+    }
+    let mut selection = None;
+    let mut focused = None;
+    for _ in 0..120 {
+        graph.tick(0.25, 0.0, 1.0, None, &HitTarget::Background, &mut selection, &mut focused);
+    }
+    assert!(graph.task_orb_anchor_pos(&pod).is_none());
+    assert!(graph.task_orb_anchor_pos(&petal).is_none());
+    for orb in graph.task_orbs.values() {
+        assert_eq!(orb.anchor, TaskOrbAnchor::Core(key.clone()));
+        assert_eq!(graph.task_orb_anchor_pos(&orb.anchor), Some(graph.core_pos_for_key(&key)));
+        assert_ne!(graph.core_pos_for_key(&key), Vec2::ZERO);
+    }
+}

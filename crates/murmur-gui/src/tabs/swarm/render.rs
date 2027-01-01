@@ -534,7 +534,7 @@ pub(super) fn draw_task_orb_conduits(
             .unwrap_or(1.0);
         let fade = fade * focus_dim;
         let sc = ease_out_cubic(orb.spawn_t).max(0.25);
-        let anchor_c = graph.task_orb_anchor_pos(&orb.anchor);
+        let Some(anchor_c) = graph.task_orb_anchor_pos(&orb.anchor) else { continue };
         let anchor_s = graph.task_orb_anchor_size(&orb.anchor);
         let anchor_r = match &orb.anchor {
             TaskOrbAnchor::Core(_) => CORE_SIZE.x * 0.5,
@@ -2760,7 +2760,7 @@ pub(super) fn draw_task_orbs(
         let sub_lay = ui.layout_text(&truncate_chars(&detail_sub, 20), &sub_st);
         let ring_lay = ui.layout_text(&ring_txt, &ring_st);
 
-        let anchor_c = graph.task_orb_anchor_pos(&orb.anchor);
+        let Some(anchor_c) = graph.task_orb_anchor_pos(&orb.anchor) else { continue };
         let (o_port_w, _) =
             rounded_rect_rim_port(orb.pos, TASK_ORB_SIZE * sc, 13.0 * sc, anchor_c);
         let entry_port = state.camera.world_to_screen(o_port_w, vp_center);

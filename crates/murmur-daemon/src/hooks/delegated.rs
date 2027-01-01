@@ -186,4 +186,57 @@ mod tests {
             assert_eq!(child.orchestrator, OWNER);
         }
     }
+
+    #[tokio::test]
+    async fn cli_exit_retires_only_its_unconfirmed_foreground_commands() {
+        use murmur_core::{TaskOrbState, ScheduledTaskRecord};
+        for outcome in ["success", "timeout", "cancel"] {
+            let state = super::super::tests::test_state();
+            start(&state, "codex-cli");
+            let mut guard = crate::router::SwarmRunGuard::new(
+                state.clone(), "cli-7".into(), "cli-7".into(), "codex-cli".into(),
+                "model".into(), None, std::time::Instant::now(),
+            );
+            let pre = json!({"hook_event_name":"PreToolUse","session_id":"session",
+                "tool_name":"Bash","tool_use_id":"exec-123","tool_input":{"toolSummary":"cd"}});
+            let delegate = || extract(&state, "codex", Some([127,0,0,1]), "cli-7");
+            let _ = codex_hook(State(state.clone()), delegate().await, Json(pre.clone())).await;
+            let original = state.running_external_commands().pop().unwrap();
+            assert_eq!(original.parent_request_id.as_deref(), Some("cli-7"));
+            let add = |id: &str, parent: &str, bg: bool| {
+                let mut task = ScheduledTaskRecord {
+                    id: format!("ext-cmd-scope-{id}"), parent_request_id: Some(parent.into()),
+                    ..original.clone()
+                };
+                if bg { task.last_output = "background".into(); }
+                state.upsert_scheduled_task(&task, true);
+                task
+            };
+            let sibling = add("cli-70/exec-123", "cli-70", false);
+            let child = add("cli-7/exec-child", "codex-sub-cli-7/nested", false);
+            let bg = add("cli-7/exec-bg", "cli-7", true);
+            let mut confirmed = add("cli-7/exec-confirmed", "cli-7", false);
+            confirmed.vendor_task_id = Some("conv/task-7".into());
+            state.upsert_scheduled_task(&confirmed, true);
+            let stale = delegate().await;
+            let mut rx = state.local_swarm_tx.subscribe();
+            match outcome {
+                "success" => guard.set_status(200),
+                "timeout" => guard.set_error(Some(500), "timeout"),
+                _ => {}
+            }
+            drop(guard);
+            assert!(state.get_task(&original.id).is_none());
+            assert!(state.get_task(&child.id).is_none());
+            for survivor in [sibling, bg, confirmed] {
+                assert_eq!(state.get_task(&survivor.id).unwrap(), survivor);
+            }
+            assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).filter(|e| matches!(
+                e, SwarmEvent::TaskOrb { task, heartbeat: false, .. }
+                    if task.state == TaskOrbState::Killed && task.last_ok.is_none()
+            )).count(), 2);
+            let _ = codex_hook(State(state.clone()), stale, Json(pre)).await;
+            assert!(state.get_task(&original.id).is_none());
+        }
+    }
 }

@@ -2145,6 +2145,41 @@ impl DaemonState {
             .cloned().collect()
     }
 
+    /// The CLI process has ended. A foreground hook without a matching post
+    /// no longer represents live work. Retire the observation like a deletion,
+    /// without signalling a process or guessing the shell's exit code.
+    pub(crate) fn retire_cli_commands(&self, worker: &str) {
+        let _guard = self.task_runs.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = {
+            let Ok(mut tasks) = self.external_tasks.lock() else { return };
+            let mut removed = Vec::new();
+            tasks.retain(|_, task| {
+                let scoped = task.id.splitn(4, '-').nth(3).and_then(|id| id.split_once('/'));
+                let owned = match scoped {
+                    Some((owner, _)) => owner == worker,
+                    None => task.parent_request_id.as_deref() == Some(worker),
+                };
+                if owned && task.is_external && task.ephemeral_oneshot
+                    && task.id.starts_with("ext-cmd-") && task.state == TaskOrbState::Running
+                    && task.vendor_task_id.is_none() && task.last_output != "background"
+                {
+                    removed.push(task.clone());
+                    return false;
+                }
+                true
+            });
+            removed
+        };
+        for mut task in removed {
+            task.state = TaskOrbState::Killed;
+            task.last_ok = None;
+            task.updated_at_ms = now_epoch_ms();
+            self.record_swarm_event(SwarmEvent::TaskOrb {
+                ts_ms: task.updated_at_ms, task: Box::new(task), heartbeat: false,
+            });
+        }
+    }
+
     pub fn get_task(&self, id: &str) -> Option<ScheduledTaskRecord> {
         if let Ok(ext) = self.external_tasks.lock()
             && let Some(t) = ext.get(id)
@@ -2445,6 +2480,11 @@ impl DaemonState {
         {
             let _ = self.local_swarm_tx.send(event);
         }
+    }
+
+    pub(crate) fn cli_run_active(&self, id: &str) -> bool {
+        self.hive.lock().is_ok_and(|h| h.runs.get(id).is_some_and(|r|
+            r.correlation_id.as_deref() == Some(id) && !r.phase.is_terminal() && r.ended_at_ms.is_none()))
     }
 
     /// A local CLI's hook carries the request label minted by the MCP bridge.

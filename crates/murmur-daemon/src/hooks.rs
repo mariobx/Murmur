@@ -2981,6 +2981,15 @@ fn capture_external_task_orb(
     let _guard = state.task_runs.lock().unwrap_or_else(|e| e.into_inner());
     if hook_event == "PreToolUse" {
         if is_shell_tool(tool_name) {
+            // A delegated hook can have been accepted just before its worker
+            // ended. Recheck under the lock used by retire_cli_commands.
+            if let Some((owner, _)) = tool_id.and_then(|id| id.split_once('/'))
+                && owner.strip_prefix("cli-").is_some_and(|n| n.parse::<u64>().is_ok())
+                && parent_request_id.is_some()
+                && !state.cli_run_active(owner)
+            {
+                return;
+            }
             let is_daemon = args
                 .and_then(|a| a.get("IsDaemon"))
                 .and_then(Value::as_bool)
