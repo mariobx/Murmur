@@ -610,7 +610,7 @@ async fn only_requested_terminal_commands_in_the_right_turn_are_returned() {
             other, hidden, tool
         ]})).await;
     };
-    let (results, ()) = tokio::join!(command_results(&f.socket, "open", "turn", &ids), mock);
+    let (results, ()) = tokio::join!(command_results(&f.socket, "open", Some("turn"), &ids), mock);
     assert_eq!(results.unwrap(), vec![
         ("ok".into(), true), ("failed".into(), false),
         ("nonzero".into(), false), ("declined".into(), false),
@@ -633,4 +633,33 @@ fn initial_prompt_never_uses_hidden_content_or_a_later_steer() {
     assert_eq!(worker_prompt(&turn), None);
     turn["items"][0]["content"][0] = json!({"type":"image","text":"image data"});
     assert_eq!(worker_prompt(&turn), None);
+}
+
+#[tokio::test]
+async fn missing_turn_fetches_one_id_without_loading_messages() {
+    let f = Fixture::new();
+    let mock = async {
+        let (socket, _) = f.listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        let init = receive(&mut ws, "initialize").await;
+        reply(&mut ws, &init, json!({})).await;
+        receive(&mut ws, "initialized").await;
+        let list = receive(&mut ws, "thread/loaded/list").await;
+        reply(&mut ws, &list, json!({"data":["open"]})).await;
+        let latest = receive(&mut ws, "thread/turns/list").await;
+        assert_eq!(latest["params"], json!({
+            "threadId":"open", "limit":1, "itemsView":"notLoaded", "deferImages":true
+        }));
+        reply(&mut ws, &latest, json!({"data":[{"id":"current"}]})).await;
+        let read = receive(&mut ws, "thread/items/read").await;
+        assert_eq!(read["params"]["turnId"], "current");
+        assert_eq!(read["params"]["itemIds"], json!(["wanted"]));
+        reply(&mut ws, &read, json!({"data":[
+            {"turnId":"current","item":{"type":"commandExecution","id":"other","status":"completed"}},
+            {"turnId":"current","item":{"type":"commandExecution","id":"wanted","status":"completed"}}
+        ]})).await;
+    };
+    let ids = ["wanted".to_owned()];
+    let (result, ()) = tokio::join!(command_results(&f.socket, "open", None, &ids), mock);
+    assert_eq!(result, Some(vec![("wanted".to_owned(), true)]));
 }

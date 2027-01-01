@@ -6,7 +6,7 @@ use murmur_core::{ScheduledTaskRecord, TaskOrbState};
 use std::collections::HashMap;
 use std::time::Duration;
 
-type Turn = (String, String);
+type Turn = (String, Option<String>);
 type Batch = HashMap<String, (String, i64)>; // exec ID -> (orb ID, creation time)
 pub(crate) type Pending = HashMap<Turn, Batch>;
 
@@ -21,9 +21,12 @@ pub(super) fn watch(state: &Arc<DaemonState>, payload: &Value) {
     if !payload_event_name(payload).eq_ignore_ascii_case("PreToolUse")
         || !is_shell_tool(&payload_tool_name(payload)) { return; }
     let uuid = |key: &str| payload[key].as_str().filter(|id| output::thread_id(id));
-    let (Some(owner), Some(turn), Some(exec)) = (uuid("session_id"), uuid("turn_id"),
+    let (Some(owner), Some(exec)) = (uuid("session_id"),
         payload["tool_use_id"].as_str().filter(|id| id.strip_prefix("exec-").is_some_and(output::thread_id)))
     else { return };
+    // A metadata-only bridge can omit the turn. Never reinterpret a malformed ID.
+    let turn = if payload["turn_id"].is_null() { None }
+        else if let Some(id) = uuid("turn_id") { Some(id.to_owned()) } else { return };
     let thread = if payload["agent_id"].is_null() { owner }
         else if let Some(child) = uuid("agent_id") { child } else { return };
     let workspace = extract_workspace_from_payload(payload);
@@ -34,7 +37,7 @@ pub(super) fn watch(state: &Arc<DaemonState>, payload: &Value) {
     let Some(task) = state.get_task(&id) else { return };
     if !running(&task) { return; }
 
-    let key = (thread.to_owned(), turn.to_owned());
+    let key = (thread.to_owned(), turn);
     {
         let Ok(mut pending) = state.codex_commands.lock() else { return };
         if pending.len() >= 32 && !pending.contains_key(&key) { return; }
@@ -54,7 +57,7 @@ pub(super) fn watch(state: &Arc<DaemonState>, payload: &Value) {
             let Some(state) = weak.upgrade() else { break };
             let Some(batch) = active(&state, &key) else { break };
             let ids: Vec<_> = batch.keys().cloned().collect();
-            let results = crate::agents::codex_command_results(&key.0, &key.1, &ids).await;
+            let results = crate::agents::codex_command_results(&key.0, key.1.as_deref(), &ids).await;
             delay = (delay * 2).min(8);
             if let Some(results) = results {
                 unavailable = 0;
@@ -135,7 +138,7 @@ mod tests {
         let state = enabled();
         send(&state, shell(A));
         send(&state, shell(B));
-        let key = (OWNER.into(), TURN.into());
+        let key = (OWNER.into(), Some(TURN.into()));
         let batch = active(&state, &key).unwrap();
         assert_eq!(batch.len(), 2);
         let task = |id: &str| state.get_task(&batch[id].0).unwrap();
@@ -156,7 +159,7 @@ mod tests {
         let state = enabled();
         send(&state, shell(A));
         send(&state, shell(B));
-        let batch = active(&state, &(OWNER.into(), TURN.into())).unwrap();
+        let batch = active(&state, &(OWNER.into(), Some(TURN.into()))).unwrap();
         let mut post = shell(A);
         post["hook_event_name"] = json!("PostToolUse");
         send(&state, post);
@@ -166,7 +169,7 @@ mod tests {
         finish(&state, &batch, vec![(A.into(), false), (B.into(), true)]);
         assert_eq!(state.get_task(&batch[A].0).unwrap().state, TaskOrbState::Done);
         assert_eq!(state.get_task(&batch[B].0).unwrap(), newer);
-        assert!(active(&state, &(OWNER.into(), TURN.into())).is_none());
+        assert!(active(&state, &(OWNER.into(), Some(TURN.into()))).is_none());
     }
 
     #[tokio::test]
@@ -176,8 +179,8 @@ mod tests {
         let mut pre = shell(A);
         pre["agent_id"] = json!(child);
         send(&state, pre);
-        assert!(active(&state, &(OWNER.into(), TURN.into())).is_none());
-        let batch = active(&state, &(child.into(), TURN.into())).unwrap();
+        assert!(active(&state, &(OWNER.into(), Some(TURN.into()))).is_none());
+        let batch = active(&state, &(child.into(), Some(TURN.into()))).unwrap();
         let mut task = state.get_task(&batch[A].0).unwrap();
         task.state = TaskOrbState::Killed;
         state.upsert_scheduled_task(&task, false);
@@ -186,11 +189,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_or_incomplete_hooks_never_start_a_lookup() {
+    async fn metadata_only_bridge_keeps_the_execution_scoped_to_its_thread() {
+        let state = enabled();
+        let mut pre = shell(A);
+        pre.as_object_mut().unwrap().remove("turn_id");
+        pre["tool_input"] = json!({"toolSummary":"cd"});
+        send(&state, pre);
+        let batch = active(&state, &(OWNER.into(), None)).unwrap();
+        let id = &batch[A].0;
+        assert_eq!(state.get_task(id).unwrap().name, "cd");
+        finish(&state, &batch, vec![(B.into(), true)]);
+        assert!(running(&state.get_task(id).unwrap()));
+        finish(&state, &batch, vec![(A.into(), true)]);
+        assert_eq!(state.get_task(id).unwrap().state, TaskOrbState::Done);
+    }
+
+    #[tokio::test]
+    async fn remote_or_malformed_hooks_never_start_a_lookup() {
         let state = enabled();
         let _ = codex_hook_inner(state.clone(), Delegation::default(), shell(A), false);
         let mut missing = shell(B);
-        missing["turn_id"] = Value::Null;
+        missing["turn_id"] = json!("bad-id");
         send(&state, missing);
         assert!(state.codex_commands.lock().unwrap().is_empty());
     }

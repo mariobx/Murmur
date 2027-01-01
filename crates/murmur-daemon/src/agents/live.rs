@@ -401,11 +401,24 @@ mod codex {
     // Read only explicitly tracked executions. Never resume a thread, page through
     // conversation history, or return command text/output to the caller.
     pub(super) async fn command_results(
-        path: &Path, thread: &str, turn: &str, ids: &[String],
+        path: &Path, thread: &str, turn: Option<&str>, ids: &[String],
     ) -> Option<Vec<(String, bool)>> {
         let server = instance(path).ok()?;
         let (mut ws, loaded) = connect(path, &server).await.ok()?;
         if !loaded.iter().any(|id| id == thread) { return None; }
+        // Some hook bridges forward session_id and tool_use_id only. Ask the same
+        // loaded thread for one turn ID without loading any messages or outputs.
+        // Even if the turn advances, only exact requested execution IDs can finish.
+        let latest;
+        let turn = match turn {
+            Some(id) => id,
+            None => {
+                latest = rpc(&mut ws, "thread/turns/list", json!({
+                    "threadId":thread, "limit":1, "itemsView":"notLoaded", "deferImages":true
+                })).await.ok()?;
+                latest["data"][0]["id"].as_str().filter(|s| !s.is_empty())?
+            }
+        };
         let response = rpc(&mut ws, "thread/items/read", json!({
             "threadId":thread, "turnId":turn, "itemIds":ids, "deferImages":true,
             "deferOutput":{"commandExecution":true}
@@ -596,7 +609,7 @@ mod codex {
 
 #[cfg(unix)]
 pub(crate) async fn codex_command_results(
-    thread: &str, turn: &str, ids: &[String],
+    thread: &str, turn: Option<&str>, ids: &[String],
 ) -> Option<Vec<(String, bool)>> {
     let path = codex::socket().ok()?;
     tokio::time::timeout(Duration::from_secs(2), codex::command_results(&path, thread, turn, ids)).await.ok()?
