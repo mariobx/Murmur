@@ -391,6 +391,35 @@ mod codex {
         Ok((ws, ids.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
     }
 
+    // Read only explicitly tracked executions. Never resume a thread, page through
+    // conversation history, or return command text/output to the caller.
+    pub(super) async fn command_results(
+        path: &Path, thread: &str, turn: &str, ids: &[String],
+    ) -> Option<Vec<(String, bool)>> {
+        let server = instance(path).ok()?;
+        let (mut ws, loaded) = connect(path, &server).await.ok()?;
+        if !loaded.iter().any(|id| id == thread) { return None; }
+        let response = rpc(&mut ws, "thread/items/read", json!({
+            "threadId":thread, "turnId":turn, "itemIds":ids, "deferImages":true,
+            "deferOutput":{"commandExecution":true}
+        })).await.ok()?;
+        if instance(path).ok()? != server { return None; }
+        let mut results = Vec::new();
+        for entry in response["data"].as_array()? {
+            let item = &entry["item"];
+            if entry["turnId"] != turn || item["type"] != "commandExecution" || !visible(item) { continue; }
+            let Some(id) = item["id"].as_str() else { continue };
+            if !ids.iter().any(|asked| asked == id) { continue; }
+            let ok = match item["status"].as_str() {
+                Some("completed") => item["exitCode"].is_null() || item["exitCode"] == 0,
+                Some("failed" | "declined") => false,
+                _ => continue,
+            };
+            results.push((id.to_owned(), ok));
+        }
+        Some(results)
+    }
+
     /// Recover an already-open session after a daemon restart, when the first
     /// hook may be from a tool running in another checkout. No turn data.
     pub(super) async fn project(path: &Path, session: &str) -> Option<(String, PathBuf)> {
@@ -537,6 +566,14 @@ mod codex {
         result["lines"] = json!(lines(&turns));
         Ok(result)
     }
+}
+
+#[cfg(unix)]
+pub(crate) async fn codex_command_results(
+    thread: &str, turn: &str, ids: &[String],
+) -> Option<Vec<(String, bool)>> {
+    let path = codex::socket().ok()?;
+    tokio::time::timeout(Duration::from_secs(2), codex::command_results(&path, thread, turn, ids)).await.ok()?
 }
 
 #[cfg(unix)]

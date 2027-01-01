@@ -1742,6 +1742,8 @@ pub struct DaemonState {
     hive: Mutex<SwarmTracker>,
     pub(crate) hook_output: Mutex<crate::hooks::HookOutput>,
     pub(crate) codex_projects: Mutex<crate::hooks::CodexProjects>,
+    #[cfg(unix)]
+    pub(crate) codex_commands: Mutex<crate::hooks::codex_commands::Pending>,
     coding_eval_cache: Mutex<CodingEvalCache>,
     /// Tracks Antigravity background `invoke_subagent`/`swarm`/`run_workflow` launches until the
     /// spawned subagent conversation fires its first hook (`SessionStart`/`PreInvocation`/`PreToolUse`).
@@ -1905,6 +1907,8 @@ impl DaemonState {
             hive: Mutex::new(initial_hive),
             hook_output: Mutex::default(),
             codex_projects: Mutex::default(),
+            #[cfg(unix)]
+            codex_commands: Mutex::default(),
             coding_eval_cache: Mutex::new(CodingEvalCache::default()),
             pending_subagent_launches: Mutex::new(Vec::new()),
             subagent_convs: Mutex::new(HashMap::new()),

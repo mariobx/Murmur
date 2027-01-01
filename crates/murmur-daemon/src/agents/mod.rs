@@ -44,7 +44,7 @@ mod report;
 mod vendor_live;
 mod live;
 #[cfg(unix)]
-pub(crate) use live::{codex_project, codex_public_output};
+pub(crate) use live::{codex_command_results, codex_project, codex_public_output};
 mod antigravity;
 mod claude_live;
 mod claude_messages;

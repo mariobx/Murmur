@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod codex_projects;
+#[cfg(unix)]
+pub(crate) mod codex_commands;
 mod output;
 pub(crate) use output::HookOutput;
 mod delegated;
@@ -1364,6 +1366,7 @@ fn codex_hook_inner(
     record_events_and_sync_external_subagents(&state, "codex", events, now_ms);
     #[cfg(unix)]
     if _local {
+        codex_commands::watch(&state, &payload);
         output::watch_codex(&state, &payload);
     }
     (StatusCode::OK, Json(json!({})))

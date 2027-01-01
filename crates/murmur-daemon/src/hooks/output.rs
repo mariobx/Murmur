@@ -329,7 +329,7 @@ pub(super) fn antigravity(
 }
 
 #[cfg(unix)]
-fn thread_id(id: &str) -> bool {
+pub(super) fn thread_id(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(idx, b)| {
             if matches!(idx, 8 | 13 | 18 | 23) {

@@ -572,3 +572,45 @@ async fn a_chat_that_cannot_be_checked_does_not_count_as_closed() {
     std::fs::remove_file(&socket).unwrap();
     assert_eq!(is_open(&socket, &project, "open").await, Ok(false));
 }
+
+#[tokio::test]
+async fn only_requested_terminal_commands_in_the_right_turn_are_returned() {
+    let f = Fixture::new();
+    let ids = ["ok", "failed", "nonzero", "declined", "busy", "other-turn", "hidden", "tool"]
+        .map(String::from);
+    let mock = async {
+        let (socket, _) = f.listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        let request = receive(&mut ws, "initialize").await;
+        reply(&mut ws, &request, json!({})).await;
+        receive(&mut ws, "initialized").await;
+        let list = receive(&mut ws, "thread/loaded/list").await;
+        reply(&mut ws, &list, json!({"data":["open"]})).await;
+        let read = receive(&mut ws, "thread/items/read").await;
+        assert_eq!(read["params"], json!({
+            "threadId":"open", "turnId":"turn", "itemIds":ids, "deferImages":true,
+            "deferOutput":{"commandExecution":true}
+        }));
+        let entry = |id: &str, status: &str, code: Option<i32>| json!({
+            "turnId":"turn","item":{"type":"commandExecution","id":id,"status":status,
+                "exitCode":code,"aggregatedOutput":"must not be copied"}
+        });
+        let mut other = entry("other-turn", "completed", Some(0));
+        other["turnId"] = json!("different");
+        let mut hidden = entry("hidden", "completed", Some(0));
+        hidden["item"]["hidden"] = json!(true);
+        let mut tool = entry("tool", "completed", Some(0));
+        tool["item"]["type"] = json!("mcpToolCall");
+        reply(&mut ws, &read, json!({"data":[
+            entry("ok","completed",Some(0)), entry("failed","failed",None),
+            entry("nonzero","completed",Some(1)), entry("declined","declined",None),
+            entry("busy","inProgress",None), entry("not-requested","completed",Some(0)),
+            other, hidden, tool
+        ]})).await;
+    };
+    let (results, ()) = tokio::join!(command_results(&f.socket, "open", "turn", &ids), mock);
+    assert_eq!(results.unwrap(), vec![
+        ("ok".into(), true), ("failed".into(), false),
+        ("nonzero".into(), false), ("declined".into(), false),
+    ]);
+}
