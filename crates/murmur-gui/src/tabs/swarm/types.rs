@@ -197,6 +197,7 @@ pub(super) enum SwarmSelection {
 pub(super) enum InspectorStreamFilter {
     #[default]
     Split,
+    Prompt,
     Thinking,
     Output,
 }

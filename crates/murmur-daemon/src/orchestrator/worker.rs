@@ -2318,8 +2318,9 @@ impl CliWorkerRun {
             None,
             Instant::now(),
         );
+        let ts_ms = now_epoch_ms();
         state.record_swarm_event(SwarmEvent::Dispatch {
-            ts_ms: now_epoch_ms(),
+            ts_ms,
             request_id: id.clone(),
             correlation_id: Some(id.clone()),
             parent_request_id: req.parent_request_id.clone(),
@@ -2340,6 +2341,8 @@ impl CliWorkerRun {
             trace_id: None,
             span_id: None,
         });
+        // Show the task the user gave us, excluding assembled files and CLI instructions.
+        crate::hooks::local_prompt(state, &id, ts_ms, &req.spec);
         (id, Self { guard, filter: SseStreamTracker::default() })
     }
 
@@ -2620,6 +2623,11 @@ mod tests {
         assert_eq!(open.task_type.as_deref(), Some("subagent"));
         assert_eq!(open.attempt, Some(1));
         assert!(open.prompt_preview.is_empty() && open.system_preview.is_none());
+        // Opening the desktop mid-run recovers the original assignment, even without a live subscriber.
+        let preview = || state.owner_swarm_snapshot().runs.into_iter()
+            .find(|r| r.request_id == id).unwrap().prompt_preview;
+        assert_eq!(preview(), req.spec);
+        assert!(state.swarm_snapshot().runs.iter().all(|r| r.prompt_preview.is_empty()));
 
         assert_eq!(first.observe(SwarmTokenKind::Thinking, "private"), None);
         assert_eq!(first.observe(SwarmTokenKind::ToolCall, "private"), None);
@@ -2646,6 +2654,7 @@ mod tests {
             .unwrap();
         assert_eq!(done.status_code, 200);
         assert_eq!(done.output_preview, "café");
+        assert!(preview().is_empty());
         assert_eq!((done.prompt_tokens, done.completion_tokens), (12, 5));
         let other = state.open_cli_run(&other_id, kind.node_name()).unwrap();
         assert_eq!(other.attempt, Some(2));

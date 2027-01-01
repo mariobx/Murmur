@@ -1804,6 +1804,15 @@ impl SwarmGraph {
 
                 self.prune_old_runs();
             }
+            SwarmEvent::WorkerPrompt { request_id, started_at_ms, text } => {
+                if let Some(run) = self.runs.get_mut(request_id)
+                    && run.started_at_ms == *started_at_ms && run.prompt_preview.is_empty()
+                    && run.task_type.as_deref() == Some("subagent") && run.peer_access.is_none()
+                    && !presence::is_private_worker(run) && !run.phase.is_terminal()
+                {
+                    run.prompt_preview.clone_from(text);
+                }
+            }
             SwarmEvent::PrivateProgress { request_id, ts_ms, chunks } => {
                 // No orphan route, no guessed owner, no speed calculated from network frames.
                 let Some(run) = self.runs.get_mut(request_id) else { return };

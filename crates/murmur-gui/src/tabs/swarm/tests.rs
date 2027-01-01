@@ -1009,13 +1009,15 @@ use super::*;
         let back = cycle_swarm_selection(&state.live_graph, second.as_ref(), true);
         assert_eq!(back, first);
 
-        // Copy helper respects Split / <think> / Output filters
+        // Copy respects the selected inspector tab.
         let run = state
             .live_graph
             .runs
             .values()
             .find(|r| !r.thinking_buf.is_empty() && !r.output_buf.is_empty())
             .expect("demo burst has a run with both thinking and output");
+        let prompt = endpoint_inspector_copy_text(run, InspectorStreamFilter::Prompt).unwrap();
+        assert_eq!(prompt, run.prompt_preview.trim());
         let th = endpoint_inspector_copy_text(run, InspectorStreamFilter::Thinking).unwrap();
         let out = endpoint_inspector_copy_text(run, InspectorStreamFilter::Output).unwrap();
         let split = endpoint_inspector_copy_text(run, InspectorStreamFilter::Split).unwrap();
@@ -2741,6 +2743,20 @@ fn worker_pod_and_nested_inspectors_show_only_the_selected_stream() {
         assert_eq!(text.len(), 1);
         assert_eq!(text[0].label, format!("text from {id}"));
         assert!(text[0].rect.max.y < 450.0, "worker output should appear above telemetry");
+        let prompt = ctx.access_nodes().iter().find(|n| n.label == format!("Prompt for {id}")).unwrap();
+        assert!(prompt.rect.max.y < text[0].rect.min.y);
+        ctx.end_frame();
+
+        state.inspector_stream_filter = InspectorStreamFilter::Prompt;
+        ctx.begin_frame(vec2(1280.0, 800.0), 1.0, index as f64 * 0.1 + 0.05, &[]);
+        draw_right_inspector_panel(
+            &mut ctx, rect(860.0, 32.0, 320.0, 710.0), Material::THICK, AccentPreset::default(),
+            &brands, &mut state, &LiveDataState::default(), agg,
+        );
+        let prompts: Vec<_> = ctx.access_nodes().iter().filter(|n| n.label.starts_with("Prompt for ")).collect();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].label, format!("Prompt for {id}"));
+        assert!(!ctx.access_nodes().iter().any(|n| n.label.starts_with("text from ") || n.label == "System instructions"));
         ctx.end_frame();
     }
 }
@@ -2802,4 +2818,37 @@ fn benchmark_never_crosses_model_tags_machines_or_failed_retests() {
     assert!(match_model_eval_and_bench(run, &[], &records).is_some());
     records.push(record("coder:7b","remote:NYX","2026-12-02T08:00:00Z","ERROR"));
     assert!(match_model_eval_and_bench(run, &[], &records).is_none());
+}
+
+#[test]
+fn recovered_prompt_belongs_only_to_the_original_local_worker() {
+    let mut graph = SwarmGraph::default();
+    let mut dispatch = sample_dispatch("child", "codex", "m", None, None);
+    if let SwarmEvent::Dispatch { task_type, prompt_preview, .. } = &mut dispatch {
+        *task_type = Some("subagent".into());
+        prompt_preview.clear();
+    }
+    let prompt = |id: &str, started_at_ms, text: &str| SwarmEvent::WorkerPrompt {
+        request_id: id.into(), started_at_ms, text: text.into(),
+    };
+    graph.ingest_event(&dispatch, None);
+    let start = graph.runs["child"].started_at_ms;
+    let phase = graph.runs["child"].phase;
+    graph.ingest_event(&prompt("missing", start, "orphan"), None);
+    graph.ingest_event(&prompt("child", start - 1, "stale"), None);
+    assert_eq!(graph.runs.len(), 1);
+    assert!(graph.runs["child"].prompt_preview.is_empty());
+    graph.ingest_event(&prompt("child", start, "initial"), None);
+    graph.ingest_event(&prompt("child", start, "second"), None);
+    let run = &graph.runs["child"];
+    assert_eq!(run.prompt_preview, "initial");
+    assert_eq!(run.phase, phase);
+    assert_eq!(run.completion_tokens, 0);
+    assert!(run.output_buf.is_empty());
+    graph.ingest_event(&peer_dispatch("private-37", "Alex", None), None);
+    graph.runs.get_mut("private-37").unwrap().prompt_preview.clear();
+    graph.ingest_event(&prompt("private-37", start, "peer"), None);
+    let peer = &graph.runs["private-37"];
+    assert!(peer.prompt_preview.is_empty());
+    assert!(endpoint_inspector_copy_text(peer, InspectorStreamFilter::Prompt).is_none());
 }

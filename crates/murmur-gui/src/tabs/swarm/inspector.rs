@@ -1414,7 +1414,9 @@ pub(super) fn cycle_swarm_selection(
 }
 
 pub(super) fn endpoint_inspector_copy_text(run: &SwarmRun, filter: InspectorStreamFilter) -> Option<String> {
+    if presence::is_private_worker(run) { return None; }
     let text = match filter {
+        InspectorStreamFilter::Prompt => run.prompt_preview.trim().to_owned(),
         InspectorStreamFilter::Thinking => run.thinking_buf.trim().to_string(),
         InspectorStreamFilter::Output => run.output_buf.trim().to_string(),
         InspectorStreamFilter::Split => {
@@ -1546,62 +1548,74 @@ fn draw_worker_stream(
     ui: &mut Ui, run: &SwarmRun, stream_filter: InspectorStreamFilter,
     next_stream_filter: &mut Option<InspectorStreamFilter>, copy_payload: &mut Option<String>,
 ) {
+    let prompt = run.prompt_preview.trim();
     let has_text = match stream_filter {
+        InspectorStreamFilter::Prompt => !prompt.is_empty(),
         InspectorStreamFilter::Thinking => !run.thinking_buf.trim().is_empty(),
         InspectorStreamFilter::Output => !run.output_buf.trim().is_empty(),
         InspectorStreamFilter::Split => !run.output_buf.trim().is_empty() || !run.thinking_buf.trim().is_empty(),
     };
     ui.space(10.0);
     let filt_w = ui.available_width();
+    let compact = filt_w < 308.0;
     let filt_rect = ui.allocate(vec2(filt_w, 28.0));
     ui.row_in_rect("pod_stream_filter_row", filt_rect, |ui| {
-        ui.spacing = 6.0;
-        if swarm_hud_button(
-            ui,
-            "Split",
-            None,
-            58.0,
-            true,
-            stream_filter == InspectorStreamFilter::Split,
-        ) {
-            *next_stream_filter = Some(InspectorStreamFilter::Split);
+        ui.spacing = 4.0;
+        for (mode, label, tint, width) in [
+            (InspectorStreamFilter::Split, "Split", None, 44.0),
+            (InspectorStreamFilter::Prompt, "Prompt", Some(SEMANTIC_TEAL), 68.0),
+            (InspectorStreamFilter::Thinking, "Think", Some(SEMANTIC_PURPLE), 58.0),
+            (InspectorStreamFilter::Output, "Output", Some(DOT_OK), 66.0),
+        ] {
+            let dot = if compact { None } else { tint };
+            let width = if compact { (filt_w - 12.0) / 4.0 } else { width };
+            if swarm_hud_button(ui, label, dot, width, true, stream_filter == mode) {
+                *next_stream_filter = Some(mode);
+            }
         }
-        if swarm_hud_button(
-            ui,
-            "<think>",
-            Some(SEMANTIC_PURPLE),
-            74.0,
-            true,
-            stream_filter == InspectorStreamFilter::Thinking,
-        ) {
-            *next_stream_filter = Some(InspectorStreamFilter::Thinking);
-        }
-        if swarm_hud_button(
-            ui,
-            "Output",
-            Some(DOT_OK),
-            70.0,
-            true,
-            stream_filter == InspectorStreamFilter::Output,
-        ) {
-            *next_stream_filter = Some(InspectorStreamFilter::Output);
-        }
-        let copy_w = 50.0;
-        let spacer = (ui.available_width() - copy_w).max(0.0);
-        if spacer > 0.0 {
-            ui.space(spacer);
-        }
-        if swarm_hud_button(
-            ui,
-            "Copy",
-            None,
-            copy_w,
-            has_text,
-            false,
-        ) {
-            *copy_payload = endpoint_inspector_copy_text(run, stream_filter);
+        if !compact {
+            ui.space((ui.available_width() - 54.0).max(0.0));
+            if swarm_hud_button(ui, "Copy", None, 48.0, has_text, false) {
+                *copy_payload = endpoint_inspector_copy_text(run, stream_filter);
+            }
         }
     });
+    if compact && swarm_hud_button(ui, "Copy", None, filt_w, has_text, false) {
+        *copy_payload = endpoint_inspector_copy_text(run, stream_filter);
+    }
+
+    let prompt_only = stream_filter == InspectorStreamFilter::Prompt;
+    if prompt_only || (stream_filter == InspectorStreamFilter::Split && !prompt.is_empty()) {
+        ui.space(8.0);
+        draw_tinted_card(ui, SEMANTIC_TEAL, |ui| {
+            ui.styled_text("INITIAL PROMPT", TextStyle::new(9.5).weight(Weight::Semibold).mono(), SEMANTIC_TEAL);
+            ui.space(4.0);
+            let width = (ui.available_width() - 12.0).max(10.0);
+            if prompt.is_empty() {
+                ui.styled_text("No prompt was shared for this run.", TextStyle::new(11.5).wrap(width), TEXT_MUTED);
+            } else if prompt_only {
+                // A prompt starts at the top. Streaming panes follow the newest text instead.
+                let style = TextStyle::new(12.5).wrap(width);
+                let key = ui.make_id("prompt_reader");
+                let current = (run.request_id.clone(), run.started_at_ms);
+                if ui.ctx.try_get::<(String, i64)>(key).as_ref() != Some(&current) {
+                    set_scroll_offset(ui, "worker_prompt", Vec2::ZERO);
+                    ui.ctx.set(key, current);
+                }
+                let height = ui.layout_text(prompt, &style).size.y;
+                if height > 340.0 {
+                    ScrollArea::new().id("worker_prompt").height(340.0).fade(4.0, 6.0).show(ui, |ui| {
+                        ui.styled_text(prompt, style, TEXT_PRIMARY);
+                    });
+                } else {
+                    ui.styled_text(prompt, style, TEXT_PRIMARY);
+                }
+            } else {
+                let preview = truncate_chars(&collapse_whitespace(prompt), (width / 6.5) as usize * 2);
+                ui.styled_text(&preview, TextStyle::new(11.5).wrap(width), TEXT_PRIMARY);
+            }
+        });
+    }
 
     let show_think = matches!(
         stream_filter,
@@ -2005,17 +2019,6 @@ pub(super) fn draw_endpoint_inspector_body(
             );
             ui.space(5.0);
             draw_stream_timing(ui, run, node_col);
-            if !run.prompt_preview.trim().is_empty() {
-                ui.space(5.0);
-                ui.styled_text(
-                    &format!(
-                        "Prompt: {}",
-                        truncate_chars(&collapse_whitespace(&run.prompt_preview), 140)
-                    ),
-                    TextStyle::new(10.5),
-                    TEXT_SECONDARY,
-                );
-            }
         });
     }
 

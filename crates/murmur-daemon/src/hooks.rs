@@ -4,7 +4,9 @@ mod codex_projects;
 #[cfg(unix)]
 pub(crate) mod codex_commands;
 mod output;
-pub(crate) use output::HookOutput;
+#[cfg(unix)]
+pub(crate) use output::public as public_hook_content;
+pub(crate) use output::{HookOutput, local_prompt};
 mod delegated;
 pub use delegated::Delegation;
 mod schedules;
@@ -328,6 +330,8 @@ fn build_antigravity_subagent_launches(
         workers.push((base_suffix.clone(), role, prompt));
     }
 
+    let share_prompt = output::public(payload) && output::public(&payload["toolCall"])
+        && args.is_none_or(output::public);
     for (suffix, role, prompt) in workers {
         let req_id = format!("agy-sub-{suffix}");
         launches.push(PendingSubagentLaunch {
@@ -344,6 +348,8 @@ fn build_antigravity_subagent_launches(
             started_at_ms: now_ms,
         });
 
+        // The matching prefix stays internal. Never put a suppressed assignment on the card.
+        let prompt = if share_prompt && !output::sensitive(&prompt) { prompt } else { String::new() };
         if parent_request_id.is_none() {
             events.push(SwarmEvent::OrchestratorPulse {
                 ts_ms: now_ms,
@@ -1005,7 +1011,7 @@ fn record_events_and_sync_external_subagents(
             SwarmEvent::Complete { request_id, .. } => {
                 let _ = state.complete_external_subagent(&format!("{vendor_prefix}:{request_id}"));
             }
-            SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } | SwarmEvent::PrivateProgress { .. } => {}
+            SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } | SwarmEvent::WorkerPrompt { .. } | SwarmEvent::PrivateProgress { .. } => {}
         }
         state.record_swarm_event(ev);
     }
@@ -1910,6 +1916,8 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
                 .unwrap_or_else(|| "claude-subagent".to_string());
             let prompt = non_empty_str(payload.get("prompt"))
                 .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("prompt"))))
+                .filter(|text| output::public(payload) && tool_input.is_none_or(output::public)
+                    && !output::sensitive(text))
                 .unwrap_or_default();
             let model = non_empty_str(payload.get("model"))
                 .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("model"))))
@@ -2229,6 +2237,8 @@ fn normalize_vendor_hook_common(
                 .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("prompt"))))
                 .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("message"))))
                 .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("task"))))
+                .filter(|text| output::public(payload) && tool_input.is_none_or(output::public)
+                    && !output::sensitive(text))
                 .unwrap_or_default();
 
             if parent_req.is_none() {
@@ -2753,7 +2763,7 @@ pub fn normalize_generic_hook(payload: &GenericHookPayload, now_ms: i64) -> Vec<
                     peer_access: None,
                     route_reason: Some("Agent lifecycle hook".to_string()),
                     attempt: Some(1),
-                    prompt_preview: truncate_utf8(text.as_deref().unwrap_or(""), 1024),
+                    prompt_preview: truncate_utf8(text.as_deref().filter(|t| !output::sensitive(t)).unwrap_or(""), 1024),
                     system_preview: None,
                     stream: true,
                     trace_id: session_id,
@@ -3210,6 +3220,15 @@ mod tests {
             }
             other => panic!("expected Dispatch, got {other:?}"),
         }
+
+        assert!(matches!(&evs[1], SwarmEvent::Dispatch { prompt_preview, .. }
+            if prompt_preview == "Build multi-core swarm layout"));
+        let mut hidden = start.clone();
+        hidden["toolCall"]["args"]["private"] = json!(true);
+        let private = normalize_antigravity_hook(&hidden, 1000);
+        assert!(matches!(&private[1], SwarmEvent::Dispatch { prompt_preview, .. }
+            if prompt_preview.is_empty()));
+        assert!(matches!(&private[0], SwarmEvent::OrchestratorPulse { detail: None, .. }));
 
         // Background PostToolUse without error does NOT prematurely close the subagent!
         let post_ok = json!({

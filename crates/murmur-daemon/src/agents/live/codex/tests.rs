@@ -448,14 +448,16 @@ async fn only_the_verified_childs_public_output_is_read() {
                 let read = receive(&mut ws, "thread/turns/list").await;
                 assert_eq!(read["params"]["threadId"], "child");
                 reply(&mut ws, &read, json!({"data":[{"status":"inProgress","items":[
-                    {"type":"userMessage","text":"user"},
+                    {"type":"userMessage","content":[{"type":"text","text":"assignment"}]},
                     {"type":"agentMessage","id":"part","text":"public"},
                     {"type":"reasoning","text":"private"}
                 ]}]})).await;
             }
         };
         let (result, ()) = tokio::join!(public_output(&f.socket, "open", "child"), serve);
-        assert_eq!(result, correct.then(|| ("part".into(), "public".into())));
+        assert_eq!(result, correct.then(|| WorkerUpdate {
+            prompt: Some("assignment".into()), message: Some(("part".into(), "public".into())),
+        }));
     }
     for message in [json!({"type":"agentMessage","hidden":true}), json!({"type":"reasoning"}),
         json!({"type":"agentMessage","phase":"analysis"})] {
@@ -613,4 +615,22 @@ async fn only_requested_terminal_commands_in_the_right_turn_are_returned() {
         ("ok".into(), true), ("failed".into(), false),
         ("nonzero".into(), false), ("declined".into(), false),
     ]);
+}
+
+#[test]
+fn initial_prompt_never_uses_hidden_content_or_a_later_steer() {
+    let original = json!({"type":"userMessage","content":[{"type":"text","text":"Review UI"}]});
+    let mut turn = json!({"items":[original, {"type":"userMessage",
+        "content":[{"type":"text","text":"Later input"}]}]});
+    assert_eq!(worker_prompt(&turn).as_deref(), Some("Review UI"));
+    for field in ["isSteer", "hidden", "redacted", "private"] {
+        turn["items"][0] = original.clone();
+        turn["items"][0][field] = json!(true);
+        assert_eq!(worker_prompt(&turn), None);
+    }
+    turn["items"][0] = original;
+    turn["items"][0]["content"][0]["internal"] = json!(true);
+    assert_eq!(worker_prompt(&turn), None);
+    turn["items"][0]["content"][0] = json!({"type":"image","text":"image data"});
+    assert_eq!(worker_prompt(&turn), None);
 }

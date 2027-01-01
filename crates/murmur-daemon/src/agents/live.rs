@@ -200,6 +200,13 @@ pub(super) async fn already_open(
 }
 
 #[cfg(unix)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct WorkerUpdate {
+    pub prompt: Option<String>,
+    pub message: Option<(String, String)>,
+}
+
+#[cfg(unix)]
 mod codex {
     mod questions;
     #[cfg(test)]
@@ -446,7 +453,7 @@ mod codex {
 
     // Read only a currently loaded child of this exact parent. Never resume a
     // conversation or fall back to the parent's messages or an earlier turn.
-    pub(super) async fn public_output(path: &Path, parent: &str, child: &str) -> Option<(String, String)> {
+    pub(super) async fn public_output(path: &Path, parent: &str, child: &str) -> Option<WorkerUpdate> {
         if parent == child || parent.is_empty() || child.is_empty() { return None; }
         let server = instance(path).ok()?;
         let (mut ws, ids) = connect(path, &server).await.ok()?;
@@ -466,7 +473,26 @@ mod codex {
         let turns = rpc(&mut ws, "thread/turns/list",
             json!({"threadId":child,"limit":1,"itemsView":"full","deferImages":true})).await.ok()?;
         if instance(path).ok()? != server { return None; }
-        public_message(&turns["data"][0])
+        let turn = &turns["data"][0];
+        if turn["status"] != "inProgress" { return None; }
+        Some(WorkerUpdate { prompt: worker_prompt(turn), message: public_message(turn) })
+    }
+
+    // Use only the first user item of this verified child's current turn.
+    // An invisible prompt must never fall through to a later steer or tool output.
+    fn worker_prompt(turn: &Value) -> Option<String> {
+        let item = turn["items"].as_array()?.iter().find(|v| v["type"] == "userMessage")?;
+        let allowed = |v: &Value| visible(v) && crate::hooks::public_hook_content(v);
+        if !allowed(item) || item["isSteer"] == true || !allowed(turn) { return None; }
+        let parts = item["content"].as_array()?;
+        let mut text = String::new();
+        for part in parts {
+            if part["type"] != "text" || !allowed(part) { return None; }
+            let chunk = part["text"].as_str()?;
+            if text.len() + chunk.len() > 128 * 1024 { return None; }
+            text.push_str(chunk);
+        }
+        (!text.trim().is_empty() && !questions::tagged(&text)).then_some(text)
     }
 
     fn public_message(turn: &Value) -> Option<(String, String)> {
@@ -583,7 +609,7 @@ pub(crate) async fn codex_project(id: &str) -> Option<(String, PathBuf)> {
 }
 
 #[cfg(unix)]
-pub(crate) async fn codex_public_output(parent: &str, child: &str) -> Option<(String, String)> {
+pub(crate) async fn codex_public_output(parent: &str, child: &str) -> Option<WorkerUpdate> {
     let path = codex::socket().ok()?;
     tokio::time::timeout(Duration::from_millis(750), codex::public_output(&path, parent, child)).await.ok()?
 }

@@ -23,6 +23,8 @@ struct Worker {
     item: Option<String>,
     #[cfg(unix)]
     watcher: Option<Arc<()>>,
+    #[cfg(unix)]
+    prompt_pending: Option<i64>,
 }
 
 impl HookOutput {
@@ -53,6 +55,8 @@ impl HookOutput {
                 item: None,
                 #[cfg(unix)]
                 watcher: None,
+                #[cfg(unix)]
+                prompt_pending: None,
             },
         );
     }
@@ -114,7 +118,16 @@ impl Worker {
     }
 }
 
-fn public(data: &Value) -> bool {
+/// Restrict recovered prompts to the owner’s desktop. The public
+/// snapshot, trace store and peer feeds must never receive these additions.
+pub(crate) fn local_prompt(state: &DaemonState, id: &str, started_at_ms: i64, text: &str) {
+    let text = text.trim();
+    if text.is_empty()
+        || text.len() > 128 * 1024 || sensitive(text) { return; }
+    state.record_local_prompt(id, started_at_ms, truncate_utf8(text, 8192));
+}
+
+pub(crate) fn public(data: &Value) -> bool {
     ![
         "private",
         "hidden",
@@ -142,7 +155,7 @@ fn public(data: &Value) -> bool {
 
 // Refuse the entire message on recognizable credential or hidden-reasoning
 // markers, including when embedded inside otherwise public, formatted prose.
-fn sensitive(text: &str) -> bool {
+pub(super) fn sensitive(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
         "<think",
@@ -260,6 +273,13 @@ pub(super) fn vendor(
         {
             if let Some(owner) = owner.filter(|_| public(payload)) {
                 output.start(request_id, owner, node, model);
+                #[cfg(unix)]
+                if let SwarmEvent::Dispatch { ts_ms, prompt_preview, peer_access: None, .. } = event
+                    && request_id.starts_with("codex-sub-") && prompt_preview.is_empty()
+                    && let Some(worker) = output.active.get_mut(request_id)
+                {
+                    worker.prompt_pending = Some(*ts_ms);
+                }
             } else {
                 output.active.remove(request_id);
             }
@@ -400,7 +420,7 @@ pub(super) fn watch_codex(state: &Arc<DaemonState>, payload: &Value) {
             let Ok(_slot) = SLOTS.try_acquire() else {
                 continue;
             };
-            let Some((item, text)) = crate::agents::codex_public_output(&owner, &child).await
+            let Some(update) = crate::agents::codex_public_output(&owner, &child).await
             else {
                 continue;
             };
@@ -413,7 +433,14 @@ pub(super) fn watch_codex(state: &Arc<DaemonState>, payload: &Value) {
             let Some(worker) = output.active.get_mut(&request).filter(|w| active(w)) else {
                 break;
             };
-            worker.emit(&state, &request, Some(&item), &text, now_epoch_ms());
+            if let Some(prompt) = update.prompt
+                && let Some(start) = worker.prompt_pending.take()
+            {
+                local_prompt(&state, &request, start, &prompt);
+            }
+            if let Some((item, text)) = update.message {
+                worker.emit(&state, &request, Some(&item), &text, now_epoch_ms());
+            }
         }
     });
 }
@@ -423,6 +450,25 @@ mod tests {
     use super::super::tests::test_state;
     use super::*;
     use tokio::sync::broadcast::Receiver;
+
+    #[tokio::test]
+    async fn recovered_prompt_only_reaches_local_stream_and_rejects_sensitive_text() {
+        let state = test_state();
+        let payload = json!({"event":"SubagentStart","session_id":"owner","agent_id":"child"});
+        let _ = cursor_hook(State(state.clone()), Json(payload)).await;
+        let run = state.swarm_snapshot().runs.remove(0);
+        let mut local = state.local_swarm_tx.subscribe();
+        let mut shared = state.events_tx.subscribe();
+        for text in ["", "Bearer credential", "<think>hidden", "password: private"] {
+            local_prompt(&state, &run.request_id, run.started_at_ms, text);
+        }
+        local_prompt(&state, &run.request_id, run.started_at_ms, "Review the UI");
+        assert!(matches!(local.try_recv(), Ok(SwarmEvent::WorkerPrompt {
+            request_id, started_at_ms, text,
+        }) if request_id == run.request_id && started_at_ms == run.started_at_ms && text == "Review the UI"));
+        assert!(local.try_recv().is_err());
+        assert!(shared.try_recv().is_err());
+    }
 
     fn outputs(feed: &mut Receiver<SwarmEvent>) -> Vec<(String, String)> {
         let mut values = Vec::new();

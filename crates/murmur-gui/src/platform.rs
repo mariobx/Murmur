@@ -14,8 +14,17 @@ mod imp {
     type Socket =
         tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-    pub async fn connect_ws(url: &str) -> Result<Socket, String> {
-        tokio_tungstenite::connect_async(url)
+    pub async fn connect_ws(url: &str, owner: bool) -> Result<Socket, String> {
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::header};
+        let mut request = url.into_client_request().map_err(|e| e.to_string())?;
+        if owner && request.uri().host() == Some("127.0.0.1")
+            && let Some(key) = agent_key().filter(|k| !k.is_empty())
+            && let Ok(mut value) = header::HeaderValue::from_str(&format!("Bearer {key}"))
+        {
+            value.set_sensitive(true);
+            request.headers_mut().insert(header::AUTHORIZATION, value);
+        }
+        tokio_tungstenite::connect_async(request)
             .await
             .map(|(ws, _)| ws)
             .map_err(|e| e.to_string())
@@ -147,7 +156,7 @@ mod imp {
         Task(handle)
     }
 
-    pub async fn connect_ws(url: &str) -> Result<WebSocketStream, String> {
+    pub async fn connect_ws(url: &str, _owner: bool) -> Result<WebSocketStream, String> {
         tokio_tungstenite_wasm::connect(url)
             .await
             .map_err(|e| e.to_string())

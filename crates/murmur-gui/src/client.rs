@@ -1981,7 +1981,7 @@ fn prefix_peer_request_id(id: &str, peer_name: &str) -> String {
 fn rewrite_peer_event(event: SwarmEvent, peer_name: &str) -> SwarmEvent {
     let mut rewritten = event.with_peer_node(peer_name);
     match &mut rewritten {
-        SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } | SwarmEvent::PrivateProgress { .. } => {}
+        SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } | SwarmEvent::WorkerPrompt { .. } | SwarmEvent::PrivateProgress { .. } => {}
         SwarmEvent::Dispatch {
             request_id,
             parent_request_id,
@@ -2060,7 +2060,7 @@ fn push_swarm_event(
         Some(peer_name) => {
             // Only accept peer Dispatch/Token/Complete so peer heartbeats never overwrite
             // the primary orchestrator's name, goal, or active status.
-            if matches!(event, SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } | SwarmEvent::PrivateProgress { .. }) {
+            if matches!(event, SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } | SwarmEvent::WorkerPrompt { .. } | SwarmEvent::PrivateProgress { .. }) {
                 return false;
             }
             // Drop cross-host proxied duplicates already observed from the primary daemon.
@@ -2196,9 +2196,14 @@ fn apply_peer_swarm_hydration(
     true
 }
 
-async fn hydrate_primary_swarm_state(ctx: HiveSharedContext, base_url: String, epoch: u64) {
+async fn hydrate_primary_swarm_state(ctx: HiveSharedContext, base_url: String, epoch: u64, owner: bool) {
     let url = format!("{base_url}/api/v1/swarm/state");
-    let Ok(resp) = ctx.http.get(&url).send().await else {
+    let request = if owner && let Some(key) = platform::agent_key().filter(|k| !k.is_empty()) {
+        platform::local_http_client().get(&url).bearer_auth(key)
+    } else {
+        ctx.http.get(&url)
+    };
+    let Ok(resp) = request.send().await else {
         return;
     };
     if !resp.status().is_success() {
@@ -2435,7 +2440,7 @@ async fn run_peer_aggregator_task(
 
         match platform::time::timeout(
             PEER_WS_CONNECT_TIMEOUT,
-            platform::connect_ws(&ws_url),
+            platform::connect_ws(&ws_url, false),
         )
         .await
         {
@@ -2791,13 +2796,14 @@ async fn worker_loop(
             peer_mgr.sync_from_state(&base_url, current_epoch, &swarm_ctx);
             let ws_url = ws_stream_url(&base_url);
             if let Some(Ok(mut ws)) = rx.during(
-                platform::connect_ws(&ws_url),
+                platform::connect_ws(&ws_url, owner_url.as_ref() == Some(&base_url)),
                 |cmd| agents.handle(&base_url, cmd),
             ).await {
                 platform::spawn(hydrate_primary_swarm_state(
                     swarm_ctx.clone(),
                     base_url.clone(),
                     current_epoch,
+                    owner_url.as_ref() == Some(&base_url),
                 ));
                 loop {
                     tokio::select! {
@@ -3250,6 +3256,7 @@ async fn worker_loop(
                                         swarm_ctx.clone(),
                                         base_url.clone(),
                                         current_epoch,
+                                        owner_url.as_ref() == Some(&base_url),
                                     ));
                                 }
                             }

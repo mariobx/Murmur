@@ -23,7 +23,7 @@ use murmur_core::{
     ProviderTestRequest, ProviderTestResponse, ProvidersResponse, RemoteNode, RemoteProtocol,
     RouteDecision, RoutingScope, SecretActionResponse, SecretSaveRequest, SecretsListResponse,
     StreamEvent, SwarmEvent, SwarmEventIngestRequest, SwarmEventIngestResponse,
-    SwarmSnapshotResponse, TaskKind, TraceFilter, TracePruneResponse, append_coding_eval,
+    TaskKind, TraceFilter, TracePruneResponse, append_coding_eval,
     delete_secret_env_var, evaluate_provider_statuses, list_secret_env_keys, save_secret_env_var,
     scan_folder_readiness,
 };
@@ -834,8 +834,18 @@ async fn snapshot_handler(State(state): State<Arc<DaemonState>>) -> Json<Dashboa
     Json(state.current_snapshot().await)
 }
 
-async fn swarm_state_handler(State(state): State<Arc<DaemonState>>) -> Json<SwarmSnapshotResponse> {
-    Json(state.swarm_snapshot())
+async fn swarm_state_handler(
+    State(state): State<Arc<DaemonState>>, peer: OptionalPeerAddr, headers: HeaderMap,
+) -> Response {
+    let snapshot = if peer.is_loopback()
+        && crate::agents::control::check_page(&axum::http::Method::GET, &headers).is_ok()
+        && state.agents.local.check(&headers).is_ok()
+    {
+        state.owner_swarm_snapshot()
+    } else {
+        state.swarm_snapshot()
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(snapshot)).into_response()
 }
 
 /// Owner-only detail. Keep names and project grants out of shared snapshots and events.
@@ -1555,10 +1565,11 @@ async fn stream_ws_handler(
 ) -> Response {
     let local = peer.is_loopback()
         && crate::agents::control::check_page(&axum::http::Method::GET, &headers).is_ok();
-    ws.on_upgrade(move |socket| handle_ws_client(socket, state, local))
+    let owner = local && state.agents.local.check(&headers).is_ok();
+    ws.on_upgrade(move |socket| handle_ws_client(socket, state, local, owner))
 }
 
-async fn handle_ws_client(mut socket: WebSocket, state: Arc<DaemonState>, local: bool) {
+async fn handle_ws_client(mut socket: WebSocket, state: Arc<DaemonState>, local: bool, owner: bool) {
     let mut local_rx = local.then(|| state.local_swarm_tx.subscribe());
     let mut rx = state.events_tx.subscribe();
 
@@ -1576,6 +1587,7 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<DaemonState>, local:
         tokio::select! {
             result = async { local_rx.as_mut().unwrap().recv().await }, if local_rx.is_some() => {
                 match result {
+                    Ok(SwarmEvent::WorkerPrompt { .. }) if !owner => continue,
                     Ok(event) => {
                         let Ok(json) = serde_json::to_string(&StreamEvent::Swarm { event }) else { continue };
                         if socket.send(Message::Text(json.into())).await.is_err() { break; }

@@ -443,6 +443,8 @@ pub struct SwarmTracker {
     /// events from the same chat tab ALWAYS merge into the exact same Project Core.
     session_to_orch: HashMap<String, String>,
     runs: HashMap<String, SwarmRunSummary>,
+    /// Assignments missing from public dispatches. Only for the local owner, while active.
+    local_prompts: HashMap<String, (i64, String)>,
     /// Live fractional `(completion_tokens_est, reasoning_tokens_est)` accumulators
     /// for active streaming runs so `/api/v1/swarm/state` exposes real-time token counts
     /// before `SwarmEvent::Complete` delivers exact server `usage`.
@@ -841,7 +843,7 @@ impl SwarmTracker {
     pub fn apply(&mut self, event: &SwarmEvent, now_ms: i64) -> Option<SwarmEvent> {
         match event {
             // Private progress is live-only and never part of the shared feed.
-            SwarmEvent::PrivateProgress { .. } => return None,
+            SwarmEvent::WorkerPrompt { .. } | SwarmEvent::PrivateProgress { .. } => return None,
             SwarmEvent::OrchestratorPulse {
                 ts_ms,
                 orchestrator,
@@ -1037,6 +1039,7 @@ impl SwarmTracker {
                     trace_id: trace_id.clone(),
                 };
                 self.live_token_acc.remove(request_id);
+                self.local_prompts.remove(request_id);
                 self.runs.insert(request_id.clone(), summary);
                 let mut ev_out = event.clone();
                 if let SwarmEvent::Dispatch {
@@ -1318,6 +1321,9 @@ impl SwarmTracker {
             }
         }
         self.live_token_acc.retain(|k, _| self.runs.contains_key(k));
+        self.local_prompts.retain(|id, (start, _)| self.runs.get(id).is_some_and(|run|
+            !run.phase.is_terminal() && run.started_at_ms == *start && run.peer_access.is_none()
+                && run.task_type.as_deref() == Some("subagent")));
 
         // Auto-decay stale Orchestrator active states back to "idle" after 90s with no active
         // routes and no fresh heartbeat so an idle dashboard never stays stuck on "orchestrating".
@@ -2395,6 +2401,30 @@ impl DaemonState {
             }
             let _ = self.events_tx.send(StreamEvent::Swarm { event: ev });
         }
+    }
+
+    pub(crate) fn record_local_prompt(&self, id: &str, start: i64, text: String) {
+        let Ok(mut hive) = self.hive.lock() else { return };
+        let Some(run) = hive.runs.get(id) else { return };
+        if run.started_at_ms != start || run.phase.is_terminal() || run.peer_access.is_some()
+            || run.task_type.as_deref() != Some("subagent") || !run.prompt_preview.is_empty()
+            || murmur_core::swarm::is_thisbe_peer(&run.orchestrator)
+            || hive.local_prompts.contains_key(id) { return; }
+        hive.local_prompts.insert(id.into(), (start, text.clone()));
+        let _ = self.local_swarm_tx.send(SwarmEvent::WorkerPrompt {
+            request_id: id.into(), started_at_ms: start, text,
+        });
+    }
+
+    pub(crate) fn owner_swarm_snapshot(&self) -> SwarmSnapshotResponse {
+        let mut hive = self.hive.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut snapshot = hive.snapshot(now_epoch_ms());
+        for run in &mut snapshot.runs {
+            if let Some((_, text)) = hive.local_prompts.get(&run.request_id) {
+                run.prompt_preview.clone_from(text);
+            }
+        }
+        snapshot
     }
 
     pub(crate) fn record_local_output(&self, event: SwarmEvent) {

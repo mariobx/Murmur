@@ -2886,6 +2886,7 @@ async fn swarm_proxy_headers_sse_tokens_remote_correlation_and_error_completion(
                 }
                 SwarmEvent::TaskOrb { .. } => {}
                 SwarmEvent::PrivateProgress { .. } => panic!("ordinary request emitted private progress"),
+                SwarmEvent::WorkerPrompt { .. } => panic!("local prompt leaked into shared stream"),
             }
         }
     }
