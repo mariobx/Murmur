@@ -1935,6 +1935,7 @@ async fn handle_report_status(state: &Arc<DaemonState>, args: &Value, local: boo
                 && ts_ms.saturating_sub(task.updated_at_ms) > 300_000;
             if is_cmd || is_stale_daemon {
                 task.state = murmur_core::TaskOrbState::Done;
+                task.ephemeral_oneshot = true;
                 task.last_ok = Some(true);
                 task.updated_at_ms = ts_ms;
                 state.upsert_scheduled_task(&task, false);

@@ -1761,6 +1761,7 @@ pub struct DaemonState {
     tasks_global_paused: AtomicBool,
     /// Serializes scheduler claims, cancellations and completion writes. Never held over await.
     pub(crate) task_runs: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
+    pub(crate) agy_watchers: Mutex<std::collections::HashSet<String>>,
     external_tasks: Mutex<HashMap<String, ScheduledTaskRecord>>,
     pub orchestrate_jobs: Arc<crate::orchestrator::jobs::OrchestrateJobRegistry>,
     pub agents: crate::agents::control::Agents,
@@ -1923,6 +1924,7 @@ impl DaemonState {
             vendor_traces: Mutex::new(VendorTraceTracker::default()),
             tasks_global_paused: AtomicBool::new(false),
             task_runs: Mutex::new(HashMap::new()),
+            agy_watchers: Mutex::default(),
             external_tasks: Mutex::new(initial_external_tasks),
             orchestrate_jobs: Arc::new(crate::orchestrator::jobs::OrchestrateJobRegistry::new()),
             agents,
@@ -2134,6 +2136,13 @@ impl DaemonState {
                 && task.id.split('-').nth(2) == Some(scope)
                 && (task.id.starts_with("ext-cmd-") || task.id.starts_with("ext-daemon-"))
         }).cloned()
+    }
+
+    pub(crate) fn running_external_commands(&self) -> Vec<ScheduledTaskRecord> {
+        let Ok(tasks) = self.external_tasks.lock() else { return Vec::new() };
+        tasks.values().filter(|task| task.state == TaskOrbState::Running
+            && (task.id.starts_with("ext-cmd-") || task.id.starts_with("ext-daemon-")))
+            .cloned().collect()
     }
 
     pub fn get_task(&self, id: &str) -> Option<ScheduledTaskRecord> {

@@ -31,6 +31,32 @@ pub(super) fn handoff(result: &Value) -> Option<&str> {
     task_paths(&text[start..]).next()
 }
 
+pub(super) fn exit_line(line: &str) -> Option<TaskOrbState> {
+    let code = line.trim().strip_prefix("Command exited with code ")?
+        .trim_end_matches('.').parse::<i32>().ok()?;
+    Some(if code == 0 { TaskOrbState::Done } else { TaskOrbState::Failed })
+}
+
+pub(super) fn exit_status(result: &Value) -> Option<TaskOrbState> {
+    let text = text_of(result)?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    exit_line(if first.starts_with("Duration: ") { lines.next()? } else { first })
+}
+
+pub(super) fn finish(state: &DaemonState, mut task: ScheduledTaskRecord, next: TaskOrbState, now_ms: i64) {
+    task.state = next;
+    task.updated_at_ms = now_ms;
+    task.ephemeral_oneshot = true;
+    task.last_ok = match next {
+        TaskOrbState::Done => Some(true),
+        TaskOrbState::Failed => Some(false),
+        _ => None,
+    };
+    task.last_output = next.as_str().into();
+    state.upsert_scheduled_task(&task, false);
+}
+
 fn status(word: &str) -> Option<TaskOrbState> {
     TaskOrbState::parse(word).filter(|s| *s == TaskOrbState::Running || s.is_terminal())
 }
@@ -59,18 +85,21 @@ pub(super) fn notification(payload: &Value) -> Option<(&str, TaskOrbState)> {
     let prefix = "task id \"";
     let header = lower.find(prefix).and_then(|i| {
         let start = i + prefix.len();
-        let (field, _) = lower[start..].split_once("\" finished with result:")?;
-        path(&input[start..start + field.len()])
+        let (field, suffix) = lower[start..].split_once('"')?;
+        let canceled = suffix.starts_with(" was canceled with result:") || suffix.starts_with(" was cancelled with result:");
+        if !canceled && !suffix.starts_with(" finished with result:") { return None; }
+        Some((path(&input[start..start + field.len()])?, canceled))
     });
     // A prompt quoting a completion is not a lifecycle event. Only accept
     // the sender marker or a system-wrapped vendor completion.
     let remote = match sender.or(inline) {
         Some(id) => path(id)?,
-        None if lower.starts_with("<system") || lower.starts_with("[system") => header?,
+        None if lower.starts_with("<system") || lower.starts_with("[system") => header?.0,
         None => return None,
     };
-    if header.is_some_and(|id| id != remote) {
-        return None;
+    if let Some((id, canceled)) = header {
+        if id != remote { return None; }
+        if canceled { return Some((remote, TaskOrbState::Killed)); }
     }
     if lower.contains("background command is still running") && header.is_none() {
         return Some((remote, TaskOrbState::Running));
@@ -136,18 +165,15 @@ impl Observation<'_> {
             }
             _ => return,
         };
+        if next.is_terminal() {
+            finish(state, task, next, self.now_ms);
+            return;
+        }
         task.updated_at_ms = self.now_ms;
         task.state = next;
-        task.last_ok = match next {
-            TaskOrbState::Done => Some(true),
-            TaskOrbState::Failed => Some(false),
-            _ => None,
-        };
-        task.last_output = if next == TaskOrbState::Running { "background" } else { next.as_str() }.into();
-        if next.is_terminal() {
-            task.ephemeral_oneshot = true;
-        }
-        state.upsert_scheduled_task(&task, next == TaskOrbState::Running);
+        task.last_ok = None;
+        task.last_output = "background".into();
+        state.upsert_scheduled_task(&task, true);
     }
 
     pub(super) fn manage_commands(&self, state: &DaemonState, input: &Value, result: &Value, payload: &Value) {

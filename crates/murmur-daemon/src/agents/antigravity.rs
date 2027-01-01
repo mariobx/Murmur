@@ -12,13 +12,13 @@ use super::SavedChat;
 const UNAVAILABLE: &str = "Cannot check Antigravity here. Use agy agentview.";
 const TAIL: u64 = 1024 * 1024;
 
-fn uuid(id: &str) -> bool {
+pub(crate) fn uuid(id: &str) -> bool {
     id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
         if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
     })
 }
 
-fn profile(home: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn profile(home: Option<&Path>) -> Result<PathBuf, String> {
     let home = home.map(Path::to_owned).or_else(dirs::home_dir).ok_or(UNAVAILABLE)?;
     if !home.is_absolute() { return Err(UNAVAILABLE.into()); }
     home.canonicalize().map_err(|_| UNAVAILABLE.into())
@@ -26,9 +26,8 @@ fn profile(home: Option<&Path>) -> Result<PathBuf, String> {
 
 // Only fixed relative components and validated UUIDs. Reject symlinks and
 // special files. Missing presence files are normal for closed sessions.
-fn open(home: &Path, parts: &[&str]) -> Result<Option<File>, String> {
+pub(crate) fn directory(home: &Path, dirs: &[&str]) -> Result<Option<PathBuf>, String> {
     let mut path = home.to_owned();
-    let (leaf, dirs) = parts.split_last().ok_or(UNAVAILABLE)?;
     for part in [".gemini", "antigravity-cli"].into_iter().chain(dirs.iter().copied()) {
         path.push(part);
         let meta = match fs::symlink_metadata(&path) {
@@ -38,6 +37,12 @@ fn open(home: &Path, parts: &[&str]) -> Result<Option<File>, String> {
         };
         if !meta.is_dir() { return Err(UNAVAILABLE.into()); }
     }
+    Ok(Some(path))
+}
+
+pub(crate) fn open(home: &Path, parts: &[&str]) -> Result<Option<File>, String> {
+    let (leaf, dirs) = parts.split_last().ok_or(UNAVAILABLE)?;
+    let Some(mut path) = directory(home, dirs)? else { return Ok(None) };
     path.push(leaf);
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => {}

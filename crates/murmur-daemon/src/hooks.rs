@@ -11,6 +11,7 @@ mod delegated;
 pub use delegated::Delegation;
 mod schedules;
 mod commands;
+mod agy_commands;
 
 pub(crate) use codex_projects::CodexProjects;
 
@@ -402,6 +403,24 @@ fn build_antigravity_subagent_launches(
 /// - Supports multi-hop subagent -> sub-subagent nesting via `parent_request_id`.
 /// - Enforces optional per-workspace Murmur Stage 1 edit guardrails and `PreInvocation` reminders.
 /// - Always returns `200 OK` (default `{}`) so hooks remain fail-open.
+pub(crate) async fn antigravity_endpoint(
+    State(state): State<Arc<DaemonState>>,
+    delegate: Delegation,
+    peer: crate::api::OptionalPeerAddr,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let local = peer.is_loopback() && delegate.id().is_none() && state.agents.is_on();
+    let cid = payload["conversationId"].as_str().filter(|id| local && crate::agents::antigravity::uuid(id))
+        .filter(|_| matches!(payload["hookEventName"].as_str(),
+            Some("PreInvocation" | "SessionStart" | "Stop" | "PostToolUse" | "PreToolUse")))
+        .map(str::to_owned);
+    let response = antigravity_hook(State(state.clone()), delegate, Json(payload)).await;
+    if let Some(cid) = cid {
+        agy_commands::watch(&state, cid);
+    }
+    response
+}
+
 pub async fn antigravity_hook(
     State(state): State<Arc<DaemonState>>,
     delegate: Delegation,
@@ -3068,6 +3087,11 @@ fn capture_external_task_orb(
                 state.upsert_scheduled_task(&task, true);
                 return;
             }
+            // An explicit process exit wins even at the async handoff deadline.
+            if tool_name == "run_command" && let Some(exit) = result.and_then(commands::exit_status) {
+                commands::finish(state, task, if failed { TaskOrbState::Failed } else { exit }, now_ms);
+                return;
+            }
             if task.id.starts_with("ext-daemon-") && !failed {
                 return;
             }
@@ -3088,6 +3112,7 @@ fn capture_external_task_orb(
                 } else {
                     TaskOrbState::Failed
                 };
+                task.ephemeral_oneshot = true;
                 task.last_ok = Some(ok);
                 task.last_output = error
                     .map(|e| truncate_utf8(&e, 240))
@@ -3143,6 +3168,7 @@ fn capture_external_task_orb(
                 if now_ms.saturating_sub(task.updated_at_ms) > ttl {
                     task.state = TaskOrbState::Done;
                     task.last_ok = None;
+                    task.ephemeral_oneshot = true;
                     task.last_output = commands::STALE.into();
                     task.updated_at_ms = now_ms;
                     state.upsert_scheduled_task(&task, false);
@@ -4056,6 +4082,42 @@ mod tests {
         observe(&state, manage("kill", "conv-1/task-17368", json!({"killed":true}))).await;
         assert_eq!(state.get_task(&daemon).unwrap().state, TaskOrbState::Killed);
         assert_eq!(state.get_task(&id).unwrap().state, TaskOrbState::Running);
+    }
+
+    #[tokio::test]
+    async fn explicit_exit_beats_wait_boundary_and_daemon_failure_fades() {
+        for (daemon, result, failed) in [(false, "Duration: 5s\nCommand exited with code 0.", false),
+            (false, "Command exited with code 7.", true), (true, "", true)]
+        {
+            let state = test_state();
+            let mut event = command_event("PreToolUse");
+            event["toolCall"] = json!({"id":"rpc","name":"run_command",
+                "args":{"CommandLine":"build", "WaitMsBeforeAsync":1, "IsDaemon":daemon}});
+            observe(&state, event.clone()).await;
+            event["hookEventName"] = json!("PostToolUse");
+            event["result"] = json!(result);
+            if daemon { event["error"] = json!("failed to start"); }
+            observe(&state, event).await;
+            let task = state.list_all_tasks().remove(0);
+            assert!(task.state.is_terminal() && task.ephemeral_oneshot);
+            assert_eq!(task.last_ok, Some(!failed));
+            state.reconcile_external_scheduled_tasks(task.updated_at_ms + 61_000);
+            assert!(state.get_task(&task.id).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn canceled_notification_closes_only_the_matching_daemon() {
+        let state = test_state();
+        let id = background(&state, 42, true).await;
+        let sibling = background(&state, 421, false).await;
+        let mut event = command_event("PreInvocation");
+        event["lastUserInput"] = json!("[sender=conv-1/task-42] Task id \"conv-1/task-42\" was canceled with result:\nTool execution was canceled");
+        observe(&state, event).await;
+        let task = state.get_task(&id).unwrap();
+        assert_eq!(task.state, TaskOrbState::Killed);
+        assert!(task.ephemeral_oneshot);
+        assert_eq!(state.get_task(&sibling).unwrap().state, TaskOrbState::Running);
     }
 
     #[tokio::test]
